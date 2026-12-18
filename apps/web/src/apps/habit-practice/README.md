@@ -54,7 +54,7 @@ any selected category. The card and its FSRS schedule are shared across those ca
 categories, expand a card in **Browse all cards** and select **Edit categories**. Existing cards
 appear under Uncategorized until the owner assigns a label.
 
-**Choose a set** starts with up to five prompts by default, including eligible check-ins.
+New study sets start with up to 15 prompts by default, including eligible check-ins.
 Due memory reviews take priority over new cards. The separate **New cards per Pacific day**
 setting defaults to five across all sets and categories. An open set reserves its ungraded new cards.
 Changing the limit applies to future sets. A limit of zero gives those sets only existing reviews and eligible check-ins.

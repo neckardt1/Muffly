@@ -44,7 +44,27 @@ async function checkDueRetryAfterReload(db, browser, origin, remote) {
   }
 }
 
+async function checkDefaultSetSize(db, browser, origin, remote) {
+  const owner = randomUUID();
+  await db.query('insert into auth.users(id) values ($1)', [owner]);
+  await rpc(db,owner,'recall_set_new_limit',{p_limit:16});
+  await db.query(`insert into flashcards_private.cards(owner_id,front,back)
+    select $1, 'Default size fixture ' || i, 'Fixture answer' from generate_series(1,16) i`, [owner]);
+  const { page, context } = await openBrowser(browser,origin,remote,db,owner);
+  try {
+    await page.getByRole('button',{ name:'Start 15-prompt set', exact:true }).waitFor();
+    await page.getByRole('button',{ name:'Choose a set', exact:true }).click();
+    const slider = page.getByRole('slider');
+    await slider.waitFor();
+    assert.equal(await slider.inputValue(), '15');
+    assert.equal(await slider.getAttribute('max'), '16');
+  } finally {
+    await context.close();
+  }
+}
+
 export async function checkStudyDesk(db, browser, origin, remote) {
+  await checkDefaultSetSize(db, browser, origin, remote);
   await checkDueRetryAfterReload(db,browser,origin,remote);
   const owner = randomUUID(),
     other = randomUUID();
@@ -105,15 +125,15 @@ export async function checkStudyDesk(db, browser, origin, remote) {
       await page.setViewportSize({ width, height });
       await page.getByRole('heading', { name: 'Study library' }).waitFor();
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-      assert(await button(page, 'Start 5-prompt set').isVisible());
+      assert(await button(page, 'Start 10-prompt set').isVisible());
       if (width <= 430) {
-        await checkBottomAction(page, button(page, 'Start 5-prompt set'));
+        await checkBottomAction(page, button(page, 'Start 10-prompt set'));
         await checkBottomAction(page, button(page, 'Choose a set'));
       }
     }
     await page.getByText('10 recall cards across 3 categories').waitFor();
     fault.switchedOwner=other;
-    await button(page, 'Start 5-prompt set').click();
+    await button(page, 'Start 10-prompt set').click();
     await page.getByRole('alert').filter({hasText:/Could not confirm the set/}).waitFor();
     assert.equal((await home(other)).rounds.length,0);
     assert.equal((await home(owner)).rounds.length,0);
@@ -126,7 +146,7 @@ export async function checkStudyDesk(db, browser, origin, remote) {
     await page.getByRole('dialog').getByText(/10 prompts available/).waitFor();
     await page.setViewportSize({ width: 390, height: 844 });
     const slider = page.getByRole('slider');
-    assert.equal(await slider.inputValue(), '5');
+    assert.equal(await slider.inputValue(), '10');
     const bounds = await slider.boundingBox();
     const y = bounds.y + bounds.height / 2;
     const touch = await page.context().newCDPSession(page);
@@ -142,7 +162,7 @@ export async function checkStudyDesk(db, browser, origin, remote) {
     assert(Number(await slider.inputValue()) > 5);
     await page.keyboard.press('Escape');
     await button(page, 'Choose a set').click();
-    assert.equal(await slider.inputValue(), '5');
+    assert.equal(await slider.inputValue(), '10');
     await page.keyboard.press('Escape');
     assert(await button(page, 'Choose a set').evaluate(el => el === document.activeElement));
     await their.page.getByText('1 recall card across 1 category').waitFor();
@@ -163,10 +183,14 @@ export async function checkStudyDesk(db, browser, origin, remote) {
       },
       { remote, owner }
     );
+    // Cap this fixture's guided set to five new cards so the parallel Green set still has unreserved cards.
+    await rpc(db,owner,'recall_set_new_limit',{p_limit:5});
     await page.goto(origin + '/recall/?plan=' + day);
     await button(page, 'Begin').waitFor();
     assert.equal((await home(owner)).rounds.length, 0);
     await button(page, 'Begin').click();
+    await page.getByRole('heading', { name: 'Fixture prompt 1' }).waitFor();
+    await rpc(db,owner,'recall_set_new_limit',{p_limit:10});
     for (let i = 0; i < 2; i++) {
       await page.getByRole('heading', { name: 'Fixture prompt ' + (i + 1) }).waitFor();
       await button(page, 'Reveal answer').click();
@@ -282,7 +306,9 @@ export async function checkStudyDesk(db, browser, origin, remote) {
 
     // One device rates offline while the other releases the set. The original event
     // must stay in the outbox until its actual FSRS receipt arrives.
-    await button(page,'Start 5-prompt set').click();
+    await button(page,'Choose a set').click();
+    await page.getByRole('slider').fill('5');
+    await page.getByRole('dialog').getByRole('button', { name: 'Start 5-prompt set' }).click();
     const offlineSet=(await home(owner)).rounds[0].id;
     const offlineItems=await rpc(db,owner,'recall_study_manifest',{p_id:offlineSet});
     const [offlineItem]=offlineItems;
