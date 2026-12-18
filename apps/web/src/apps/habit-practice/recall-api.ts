@@ -22,7 +22,7 @@ export interface ActionEvent {
   answered_at: string;
 }
 export type ReviewIntervals = Record<Grade, number>;
-export const defaultReviewLimit = 5;
+export const defaultReviewLimit = 15;
 export interface RoundPreview { due_reviews: number; check_ins: number; next_review_at: string | null }
 export interface CatalogCard {
   card_id: string; front: string; back: string; kind: string; active: boolean; due_at: string;

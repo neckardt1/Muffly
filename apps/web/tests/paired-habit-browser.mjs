@@ -256,7 +256,7 @@ async function checkDeckControls(db, browser, origin, remote) {
   const row = front => page.locator(".catalog-row").filter({ has: page.getByText(front, { exact: true }) });
   try {
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.getByText("1 check-in · 5 of 15 due recall cards").waitFor();
+    await page.getByText("1 check-in · 15 recall cards").waitFor();
     await click("Browse all cards");
     await row("No occasion yet").getByText(/Waiting for an occasion/).waitFor();
     await row("Future recall").getByText(/Next recall/).waitFor();
@@ -278,7 +278,7 @@ async function checkDeckControls(db, browser, origin, remote) {
     await click("Pause 6");
     await page.getByText("Paused 6 cards.").waitFor();
     await page.getByRole("link", { name: "Habits home" }).click();
-    await page.getByText("0 check-ins · 5 of 10 due recall cards").waitFor();
+    await page.getByText("0 check-ins · 10 recall cards").waitFor();
     await click("Browse all cards");
     await page.getByLabel("Status", { exact: true }).selectOption("paused");
     await click("Select cards");
@@ -287,6 +287,7 @@ async function checkDeckControls(db, browser, origin, remote) {
     await page.getByText("No matching cards.").waitFor();
     await page.getByRole("link", { name: "Habits home" }).click();
     const size = page.getByLabel("Recall cards per round");
+    assert.equal(await size.inputValue(), "15");
     await size.selectOption("1");
     await page.getByText("1 check-in · 1 of 15 due recall cards").waitFor();
     await size.selectOption("10");

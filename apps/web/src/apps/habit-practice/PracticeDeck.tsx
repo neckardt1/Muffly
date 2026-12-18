@@ -121,7 +121,7 @@ function Deck({ api, owner }: { api: RecallApi; owner: string }) {
         {empty && next.next_review_at && <p className="status">Next recall <time dateTime={next.next_review_at}>{new Date(next.next_review_at).toLocaleString(undefined, {dateStyle: 'medium', timeStyle: 'short'})}</time></p>}
         {next && next.due_reviews > 0 && <label className="round-size"><span id="recall-size">Recall cards per round</span>
           <select aria-labelledby="recall-size" value={reviewLimit} onChange={event => setReviewLimit(Number(event.target.value))}>
-            {[1, 5, 10, 20].map(size => <option key={size} value={size}>{size}</option>)}
+            {[1, 5, 10, defaultReviewLimit, 20].map(size => <option key={size} value={size}>{size}</option>)}
           </select>
         </label>}
       </div>
