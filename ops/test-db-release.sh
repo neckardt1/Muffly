@@ -38,7 +38,7 @@ cd "$work"
 "${docker[@]}" exec "$box" sh -ec 'i=0; until [ "$(cat /proc/1/comm)" = postgres ] && pg_isready -q; do i=$((i+1)); [ "$i" -lt 60 ]; sleep 1; done'
 port=$("${docker[@]}" port "$box" 5432/tcp)
 export NECKARDT_APPS_RUNNER_DIR="$work/state"
-mkdir -p state/checks repo
+mkdir -p state repo
 "${docker[@]}" cp "$box:/tmp/server.crt" state/root.crt
 "${docker[@]}" cp "$box:/tmp/fixture-passfile" state/passfile
 chmod 0600 state/passfile
@@ -55,8 +55,6 @@ git config user.email fixture@example.invalid
 migrations=apps/backend/supabase/migrations
 mkdir -p apps/backend/supabase/functions/drill
 echo 'export const value = 0;' > apps/backend/supabase/functions/drill/index.ts
-echo '[functions.drill]
-verify_jwt = true' > apps/backend/supabase/config.toml
 mkdir -p "$migrations"
 initial=20260101000000_initial
 change=20260102000000_add_label
@@ -82,8 +80,6 @@ git add .
 git commit -qm candidate
 head=$(git rev-parse HEAD)
 git update-ref refs/remotes/origin/main "$head"
-echo "select array_agg(label order by id) = array['fixture-A', 'fixture-B'] and (select last_value from public.fixture_id_seq) = 2 from public.fixture;" > "../state/checks/$base.restore.sql"
-echo "select array_agg(id order by id) = array[1,2,3]::bigint[] and bool_and(enabled) from public.fixture;" > "../state/checks/$head.smoke.sql"
 "$runner" backup "$base"
 
 # Run the candidate before merge, with the source passfile unavailable.
@@ -112,7 +108,6 @@ echo 'export const value = 1;' > apps/backend/supabase/functions/drill/index.ts
 git commit -qam 'mixed candidate'
 mixed=$(git rev-parse HEAD)
 approve "$mixed" "$base"
-cp "../state/checks/$head.smoke.sql" "../state/checks/$mixed.smoke.sql"
 echo 'select 1;' > "$migrations/20260103000000_unexpected.sql"
 git add .
 git commit -qm 'unexpected extra SQL'
@@ -152,11 +147,17 @@ if "$runner" deploy "$base" "$head" --apply; then exit 1; fi
 "${sql[@]}" -c "update supabase_migrations.schema_migrations set statements = array['select 42']"
 if "$runner" deploy "$base" "$head" --apply; then exit 1; fi
 "${sql[@]}" -c "update supabase_migrations.schema_migrations set statements = array['create table public.fixture (id bigint generated always as identity primary key, label text unique)']"
-mv "../state/checks/$head.smoke.sql" ../good.sql
-echo 'select false' > "../state/checks/$head.smoke.sql"
+
+# Absence is allowed, but either supplied probe must still block a bad release.
+mkdir ../state/checks
+echo 'select false' > "../state/checks/$base.restore.sql"
 if "$runner" deploy "$base" "$head" --apply; then exit 1; fi
 test "$("${sql[@]}" -Atc 'select count(*) from public.fixture')" = 2
-mv ../good.sql "../state/checks/$head.smoke.sql"
+mv "../state/checks/$base.restore.sql" "../state/checks/$head.smoke.sql"
+if "$runner" deploy "$base" "$head" --apply; then exit 1; fi
+test "$("${sql[@]}" -Atc 'select count(*) from public.fixture')" = 2
+echo "select array_agg(label order by id) = array['fixture-A', 'fixture-B'] and (select last_value from public.fixture_id_seq) = 2 from public.fixture;" > "../state/checks/$base.restore.sql"
+echo "select array_agg(id order by id) = array[1,2,3]::bigint[] and bool_and(enabled) from public.fixture;" > "../state/checks/$head.smoke.sql"
 "$runner" deploy "$base" "$head" --apply
 test "$("${sql[@]}" -Atc 'select count(*) from public.fixture where enabled')" = 3
 python3 "$(dirname "$runner")/test-pinned-baseline.py" "$box" "$head" "${plan_file[@]}"
