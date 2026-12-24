@@ -103,7 +103,7 @@ test("Pages serves one routed app and a separate OAuth consent document at both 
     const done = run(out, fixture);
     assert.equal(done.status, 0, done.stderr);
     await assertOwnerValuesAbsent(out, [primaryOwnerId, legacyCanaryId, expectedDigest(legacyCanaryId)]);
-    assert.deepEqual((await readdir(out)).sort(), ["404.html", "assets", "index.html", "oauth", "recall"]);
+    assert.deepEqual((await readdir(out)).sort(), ["404.html", "assets", "audiobooks-sw.js", "index.html", "oauth", "recall"]);
     assert.deepEqual(await readdir(join(out, "oauth")), ["consent"]);
     assert.deepEqual(await readdir(join(out, "oauth", "consent")), ["index.html"]);
     const assets = await readdir(join(out, "assets"));

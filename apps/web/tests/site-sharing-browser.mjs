@@ -225,7 +225,7 @@ export async function checkSiteSharing(origin, remote) {
     await share(regrant, known, "Viewer access granted.");
     await settings(own);
     await confirm(own, person.getByRole("button", { name: "Remove all access" }));
-    await own.getByText("Access to all your shared sites removed.").waitFor();
+    await own.getByText("Access to all your shared sites and books removed.").waitFor();
     await reader.reload();
     await unavailable(reader);
     await reader.goto(base + "/sites/garden");
@@ -259,7 +259,7 @@ export async function checkSiteSharing(origin, remote) {
     await confirm(sameOwner, sameOwner.getByRole("button", { name: "Remove access to Works for " + delayed }));
     await sameOwner.getByText("Viewer access removed.").waitFor();
     await confirm(own, oldGroup.getByRole("button", { name: "Remove all access" }));
-    await own.getByText("Access to all your shared sites removed.").waitFor();
+    await own.getByText("Access to all your shared sites and books removed.").waitFor();
     const delayedReader = await pageAt("/sites/garden");
     await signIn(delayedReader, delayed);
     await unavailable(delayedReader);

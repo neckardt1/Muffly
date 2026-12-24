@@ -6,6 +6,7 @@ type AppId = (typeof apps)[number]["id"];
 
 const artwork: Record<AppId, ReactNode> = {
   recall: null,
+  audiobooks: <path d="M8 27v-6a16 16 0 0 1 32 0v6M8 25h6v12H8zm26 0h6v12h-6zM21 21v10m6-14v18" fill="none" stroke="#fff9ef" strokeWidth="3.4" strokeLinecap="round" strokeLinejoin="round" />,
   sites: <>
     <rect x="6" y="9" width="36" height="29" rx="5" fill="#f4f4ff" />
     <path d="M6 17h36" stroke="#a7b8eb" strokeWidth="2" />

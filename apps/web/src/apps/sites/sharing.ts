@@ -87,3 +87,6 @@ export async function removeItem(recipient: Recipient, item: SharedItem) {
   }).throwOnError();
   return "Viewer access removed.";
 }
+
+export const isBook = (slug: string) => /^audio-[0-9a-f-]{36}$/.test(slug);
+export const itemLink = (slug: string) => isBook(slug) ? "/audiobooks/?book=" + slug : "/sites/" + slug;
