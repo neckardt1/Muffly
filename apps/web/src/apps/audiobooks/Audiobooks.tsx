@@ -1,0 +1,239 @@
+import { useEffect, useRef, useState } from "react";
+import { useSearchParams } from "react-router";
+import { AccountSignIn } from "../../shell/AccountSignIn";
+import { useSiteSession } from "../../shell/session";
+import { SiteSharing } from "../sites/SiteSharing";
+import { audio, download, historyFor, needsSync, offlineAccount, read, record, refresh, removeAudio, saveAudio, shelf, sync, upload,
+  type Book, type Listen } from "./library";
+import "./books.css";
+
+function clock(n: number) {
+  const h = Math.floor(n / 3600);
+  const pad = (v: number) => String(Math.floor(v) % 60).padStart(2, "0");
+  return (h ? h + ":" : "") + pad(n / 60) + ":" + pad(n);
+}
+
+function Player({user, book}: {user: string; book: Book}) {
+  const ref = useRef<HTMLAudioElement>(null);
+  const speedKey = shelf(user) + ":speed";
+  const [speed, setSpeed] = useState(() => read(speedKey, 100));
+  const [log, setLog] = useState(() => historyFor(user,book.slug));
+  const [url, setUrl] = useState("");
+  const [attempt, setAttempt] = useState(0);
+  const [progress, setProgress] = useState<number>();
+  const [message, setMessage] = useState("");
+  const [playing,setPlaying] = useState(false);
+  const [time,setTime] = useState(0);
+  const [length,setLength] = useState(0);
+  const last = useRef(0);
+  const mine = log.find(item => item.listener === user)?.seconds ?? 0;
+  const others = log.filter((item,i) => item.listener !== user && log.findIndex(x => x.listener === item.listener) === i);
+
+  function update() {
+    setLog(historyFor(user,book.slug));
+    if (navigator.onLine) void sync(user,book.slug).then(() => {
+      setLog(historyFor(user,book.slug));
+      setMessage(m => m === "Waiting to sync" ? "" : m);
+    }, () => setMessage("Waiting to sync"));
+  }
+  function save(el: HTMLAudioElement) {
+    if (!el.duration || !Number.isFinite(el.currentTime)) return;
+    last.current = Date.now();
+    try { record(user,book.slug,el.currentTime); update(); }
+    catch { setMessage("Storage full. Position couldn’t be saved."); }
+  }
+  useEffect(() => {
+    let active = true, src = "";
+    setUrl("");
+    void audio(user,book).then(blob => {
+      if (active && blob) setUrl(src = URL.createObjectURL(blob));
+    }, () => setMessage("Device storage unavailable."));
+    return () => { active = false; if (src) URL.revokeObjectURL(src); };
+  }, [attempt,book.slug,user]);
+  useEffect(() => {
+    update();
+    const el = ref.current!;
+    const hide = () => { if (!el.paused) save(el); };
+    window.addEventListener("pagehide",hide);
+    window.addEventListener("focus",update);
+    window.addEventListener("online",update);
+    const interval = setInterval(() => { if (el.paused && !document.hidden) update(); },30000);
+    return () => {
+      window.removeEventListener("pagehide",hide);
+      window.removeEventListener("focus",update);
+      window.removeEventListener("online",update);
+      clearInterval(interval);
+      if (!el.paused) { save(el); el.pause(); }
+    };
+  }, [user,book.slug]);
+  useEffect(() => {
+    const el = ref.current!;
+    if (el.paused && length && Math.abs(mine-el.currentTime) > 0.5) el.currentTime = Math.min(mine,length);
+  }, [mine,length]);
+
+  async function get() {
+    setProgress(0);
+    setMessage("");
+    try { await download(user,book,setProgress); setAttempt(n => n+1); }
+    catch { setMessage("Download failed. Check your connection and free space."); }
+    finally { setProgress(undefined); }
+  }
+  function seek(seconds: number) {
+    const el = ref.current!;
+    if (!el.duration) return;
+    el.currentTime = Math.max(0,Math.min(seconds,el.duration));
+    setTime(el.currentTime);
+    save(el);
+  }
+  function rate(next: number) {
+    ref.current!.playbackRate = next/100;
+    setSpeed(next);
+    localStorage.setItem(speedKey,String(next));
+  }
+  function moment(item: Listen) {
+    const label = item.listener === user ? "You" : item.label + (item.listener === book.owner_id ? " · Owner" : "");
+    return <button className="moment" disabled={!url} key={item.listener+item.at_ms} onClick={() => seek(item.seconds)}>
+      <span>{label}<small>{new Date(item.at_ms).toLocaleString()}</small></span>
+      <strong>{clock(item.seconds)}</strong>
+    </button>;
+  }
+
+  return <article>
+    <h2>{book.title}</h2>
+    <audio ref={ref} src={url || undefined} preload="metadata"
+      onLoadedMetadata={e => {
+        const el = e.currentTarget;
+        el.playbackRate = speed/100;
+        setLength(el.duration);
+        el.currentTime = Math.min(mine,el.duration);
+      }}
+      onError={() => { if (url) setMessage("This browser couldn’t play the file."); }}
+      onPlay={() => { setPlaying(true); last.current = Date.now(); }}
+      onPause={e => { setPlaying(false); save(e.currentTarget); }}
+      onTimeUpdate={e => {
+        const el = e.currentTarget;
+        setTime(el.currentTime);
+        if (!el.paused && Date.now()-last.current >= 10000) save(el);
+      }}/>
+    {url ? <>
+      <input type="range" aria-label="Position" min="0" max={length} value={time} step="0.1"
+        onChange={e => seek(Number(e.target.value))} />
+      <div className="times"><span>{clock(time)}</span><span>−{clock(length-time)}</span></div>
+      <div className="transport">
+        <button aria-label="Back 15 seconds" onClick={() => seek(time-15)}>−15</button>
+        <button className="primary" onClick={() => playing ? ref.current!.pause() :
+          void ref.current!.play().catch(() => setMessage("Playback failed."))}>{playing ? "Pause" : "Play"}</button>
+        <button aria-label="Forward 30 seconds" onClick={() => seek(time+30)}>+30</button>
+      </div>
+      <div className="transport">
+        <button aria-label="Slower" disabled={speed<=50} onClick={() => rate(speed-5)}>−</button>
+        <strong>{(speed/100).toFixed(2)}×</strong>
+        <button aria-label="Faster" disabled={speed>=300} onClick={() => rate(speed+5)}>+</button>
+      </div>
+      <details><summary>Saved offline</summary>
+        <button disabled={playing} onClick={() => void removeAudio(user,book).then(() => setAttempt(n=>n+1))}>Remove download</button>
+      </details>
+    </> : <button className="primary" disabled={progress !== undefined || !navigator.onLine} onClick={get}>
+      {progress === undefined ? "Download to listen" : progress + "%"}</button>}
+    {message && <p role="status">{message}</p>}
+    {others.map(moment)}
+    <details><summary>Listen log</summary>{log.length ? log.map(moment) : "No listens yet"}</details>
+    {book.owner_id === user && <SiteSharing slug={book.slug} title={book.title} />}
+  </article>;
+}
+
+function Library({ user }: {user: string}) {
+  const [params,setParams] = useSearchParams();
+  const key = shelf(user);
+  const [books,setBooks] = useState(() => read<Book[]>(key,[]));
+  const [progress,setProgress] = useState<number>();
+  const [status,setStatus] = useState("");
+  const {isCurrent} = useSiteSession();
+  const selected = books.find(b => b.slug === params.get("book"));
+  useEffect(() => {
+    let active = true;
+    async function load() {
+      if (!navigator.onLine) { setStatus("Offline"); return; }
+      try {
+        const list = await refresh(user);
+        if (!active || !isCurrent()) return;
+        setBooks(list);
+        setStatus("");
+        for (const book of list) if (book.slug !== selected?.slug &&
+          needsSync(user,book.slug)) void sync(user,book.slug).catch(() => {});
+      } catch { if (active) setStatus("Couldn’t refresh library."); }
+    }
+    void load();
+    window.addEventListener("online",load);
+    window.addEventListener("offline",load);
+    window.addEventListener("focus",load);
+    const interval = setInterval(() => { if (!document.hidden && selected && selected.owner_id !== user) void load(); }, 60000);
+    return () => {
+      active = false;
+      clearInterval(interval);
+      window.removeEventListener("online",load);
+      window.removeEventListener("offline",load);
+      window.removeEventListener("focus",load);
+    };
+  },[user,isCurrent,selected?.slug]);
+
+  async function add(file: File) {
+    setProgress(0);
+    try {
+      const book = await upload(user,file,setProgress);
+      if (!isCurrent()) return;
+      const list = [...books,book];
+      localStorage.setItem(key,JSON.stringify(list));
+      setBooks(list);
+      try { await saveAudio(user,book,file); }
+      catch { setStatus("Uploaded. Free space to save offline."); }
+      if (isCurrent()) setParams({book:book.slug});
+    } catch { setStatus("Upload failed. Try an MP3 or M4A online."); }
+    finally { setProgress(undefined); }
+  }
+
+  return <>
+    {status && <p role="status">{status}</p>}
+    {selected ? <>
+      <button onClick={() => setParams({})}>‹ Library</button>
+      <Player key={selected.slug} user={user} book={selected}/>
+    </> : <>
+      <h1>Audiobooks</h1>
+      {books.map(book => <button key={book.slug} className="book" onClick={() => setParams({book:book.slug})}>
+        {book.title}<small>{book.owner_id === user ? "Mine" : "Shared with me"}</small></button>)}
+      <label className="primary">{progress === undefined ? "＋ Add book" : "Uploading " + progress + "%"}
+        <input className="visually-hidden" type="file" accept=".mp3,.m4a,.m4b" disabled={progress !== undefined || !navigator.onLine}
+          onChange={e => { const file = e.target.files?.[0]; if (file) void add(file); e.target.value = ""; }} />
+      </label>
+    </>}
+  </>;
+}
+
+export default function Audiobooks() {
+  const session = useSiteSession();
+  const [cachedUser, setCachedUser] = useState(offlineAccount);
+  const user = session.user?.id ?? cachedUser;
+  useEffect(() => {
+    const check = () => setCachedUser(offlineAccount());
+    window.addEventListener("storage", check);
+    window.addEventListener("online", check);
+    return () => {
+      window.removeEventListener("storage", check);
+      window.removeEventListener("online", check);
+    };
+  }, []);
+  const [offlineError,setOfflineError] = useState(!navigator.serviceWorker);
+  useEffect(() => {
+    document.title = "Audiobooks";
+    if (import.meta.env.PROD) {
+      const base = new URL(/* @vite-ignore */ "..", import.meta.url);
+      navigator.serviceWorker?.register(base + "audiobooks-sw.js").catch(() => setOfflineError(true));
+    }
+    return () => { document.title = "Apps"; };
+  },[]);
+  return <section className="books">
+    {offlineError && <p role="alert">Offline launch unavailable.</p>}
+    {user ? <Library key={user} user={user}/> :
+      session.status === "signed-out" ? <AccountSignIn/> : <p>Checking account…</p>}
+  </section>;
+}

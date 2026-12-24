@@ -1,4 +1,4 @@
-import { copyFile, mkdir } from "node:fs/promises";
+import { copyFile, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -27,3 +27,8 @@ await mkdir(out);
 execFileSync(process.execPath, [vite, "build", "--emptyOutDir", "--outDir", out], { cwd: webRoot, stdio: "inherit", env });
 await copyFile(join(webRoot, "404.html"), join(out, "404.html"));
 console.log("Built the apps SPA, GitHub Pages fallback, and OAuth consent page.");
+
+// Version the offline shell from Vite's hashed assets. No account responses enter this cache.
+const assets = (await readdir(join(out, "assets"))).map(name => "assets/" + name);
+const worker = await readFile(join(webRoot, "scripts/audiobooks-sw.js"), "utf8");
+await writeFile(join(out, "audiobooks-sw.js"), worker.replace("__ASSETS__", JSON.stringify(assets)));

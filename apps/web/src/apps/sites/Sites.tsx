@@ -1,3 +1,4 @@
+import { isBook } from "./sharing";
 import { useEffect, useState } from "react";
 import { AccountSignIn } from "../../shell/AccountSignIn";
 import { SiteSharing } from "./SiteSharing";
@@ -19,7 +20,7 @@ async function load(slug: string | undefined, path: string, userId: string): Pro
   const retry = "Couldn’t check pending shares. Reload to try again.";
   if (!slug) {
     const { data } = await client.from("sites").select("slug,title,owner_id").order("title").throwOnError();
-    return { title: "Private sites", links: data.map(site => ({ href: "/sites/" + site.slug, title: site.title,
+    return { title: "Private sites", links: data.filter(site => !isBook(site.slug)).map(site => ({ href: "/sites/" + site.slug, title: site.title,
       ownedSlug: site.owner_id === userId ? site.slug : undefined })),
       message: claimError ? retry : data.length ? undefined : "Your sites and sites shared with you will appear here." };
   }

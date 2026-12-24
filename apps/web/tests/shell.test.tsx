@@ -58,7 +58,7 @@ function assertPublicLauncher() {
   expect(target.querySelector("h1")?.textContent).toBe("All apps");
   const links = target.querySelectorAll('nav[aria-labelledby="launcher-title"] a');
   expect([...links].map(link => [link.textContent, link.getAttribute("href")])).toEqual([
-    ["Habits", "/recall/"], ["Sites", "/sites"], ["Tasks", "/tasks/"]
+    ["Habits", "/recall/"], ["Sites", "/sites"], ["Tasks", "/tasks/"], ["Audiobooks", "/audiobooks/"]
   ]);
 }
 
@@ -168,7 +168,7 @@ test.each(["/", "/NeckardtApps/"])("the Apps menu links stay inside the site at 
   const links = target.querySelectorAll<HTMLAnchorElement>('nav[aria-label="Apps"] a');
   expect([...links].map(link => [link.textContent, link.getAttribute("href")])).toEqual([
     ["Habits", base + "recall/"], ["Sites", base + "sites"],
-    ["Tasks", base + "tasks/"], ["All apps", base + "apps/"]
+    ["Tasks", base + "tasks/"], ["Audiobooks", base + "audiobooks/"], ["All apps", base + "apps/"]
   ]);
 });
 

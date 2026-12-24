@@ -5,6 +5,7 @@ import { Sites } from "./apps/sites/Sites.tsx";
 import { Launcher } from "./shell/Launcher.tsx";
 import { Home } from "./shell/Home.tsx";
 
+const Audiobooks = lazy(() => import("./apps/audiobooks/Audiobooks"));
 const Tasks = lazy(() => import("./apps/tasks/Tasks.tsx"));
 
 export function AppRoutes({ practice, profile }: { practice: ReactNode; profile: ReactNode }) {
@@ -12,6 +13,7 @@ export function AppRoutes({ practice, profile }: { practice: ReactNode; profile:
     <Route path="/index.html?" element={<Home />} />
     <Route path="/apps/index.html?" element={<Launcher />} />
     <Route path="/recall/index.html?" element={practice} />
+    <Route path="/audiobooks/index.html?" element={<Suspense fallback={<p role="status">Loading Audiobooks…</p>}><Audiobooks /></Suspense>} />
     <Route path="/tasks/index.html?" element={<Suspense fallback={<p role="status">Loading Tasks…</p>}><Tasks /></Suspense>} />
     <Route path="/profile" element={profile} />
     <Route path="/settings/sharing" element={<SharingSettings />} />

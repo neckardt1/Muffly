@@ -1,0 +1,64 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { readFile, readdir } from "node:fs/promises";
+import test from "node:test";
+import { PGlite } from "@electric-sql/pglite";
+
+test("book audio, membership, listener attribution and offline replays", async t => {
+  const db = new PGlite();
+  t.after(() => db.close());
+  await db.exec(`
+    create role authenticated; create role anon; create role service_role; create role supabase_auth_admin;
+    create schema auth;
+    create table auth.oauth_authorizations(id uuid primary key);
+    create table auth.users(id uuid primary key, is_anonymous boolean not null default false);
+    create table auth.sessions(id uuid primary key,user_id uuid,oauth_client_id uuid,not_after timestamptz);
+    create function auth.uid() returns uuid language sql stable as $$
+      select (current_setting('request.jwt.claims', true)::jsonb->>'sub')::uuid
+    $$;
+    create schema storage;
+    create table storage.buckets(id text primary key,name text,public boolean,file_size_limit bigint);
+    create table storage.objects(bucket_id text,name text);
+    alter table storage.objects enable row level security;
+    grant usage on schema auth,storage to authenticated;
+    grant select,insert on storage.objects to authenticated;
+  `);
+  const dir = new URL("../supabase/migrations/",import.meta.url);
+  for (const file of (await readdir(dir)).filter(name=>name.endsWith(".sql")).sort())
+    await db.exec(await readFile(new URL(file,dir),"utf8"));
+  const [a,b,c,id] = Array.from({length:4},()=>randomUUID());
+  for (const user of [a,b,c]) {
+    await db.query("insert into auth.users(id) values ($1)",[user]);
+    await db.query("insert into auth.sessions(id,user_id) values ($1,$1)",[user]);
+  }
+  const run = (user,sql,args) => db.transaction(async tx => {
+    await tx.exec("set local role authenticated");
+    await tx.query("select set_config('request.jwt.claims',$1,true)",[JSON.stringify({
+      sub:user,session_id:user,role:"authenticated",aud:"authenticated",is_anonymous:false
+    })]);
+    return (await tx.query(sql,args)).rows;
+  });
+  const slug = "audio-"+id;
+  const put = who => run(who,"insert into storage.objects values ('audiobooks',$1)",[a+"/"+slug+"/0"]);
+  const get = who => run(who,"select * from storage.objects");
+  const sync = (who,entries=[],actor=who) => run(who,"select * from public.audiobook_sync($1,$2,$3)",
+    [actor,slug,JSON.stringify(entries)]);
+  await assert.rejects(put(c),/row-level security/);
+  await put(a);
+  await run(a,"select public.audiobook_add($1,'Sample',1,'audio/mpeg',$2)",[id,a]);
+  assert.equal((await get(a)).length,1);
+  assert.deepEqual(await get(b),[]);
+  await sync(a,[{at_ms:2000,seconds:5}]);
+  await db.query("insert into public.site_viewers values ($1,$2)",[slug,b]);
+  assert.equal((await get(b)).length,1);
+  assert.deepEqual(await get(c),[]);
+  await assert.rejects(sync(c),/unavailable/);
+  await assert.rejects(sync(b,[],a),/unavailable/);
+  await sync(b,[{at_ms:3000,seconds:45}]);
+  const result = await sync(a,[{at_ms:1000,seconds:80},{at_ms:2000,seconds:99}]);
+  assert.deepEqual(result.map(r=>[r.listener,r.seconds]),[[b,45],[a,5],[a,80]]);
+  await run(a,"select public.revoke_site_viewer($1,$2)",[slug,b]);
+  await assert.rejects(sync(b),/unavailable/);
+  assert.deepEqual(await get(b),[]);
+  assert.equal((await sync(a)).length,2);
+});

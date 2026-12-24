@@ -65,6 +65,7 @@ button:disabled, input:disabled { cursor: not-allowed; opacity: .6; }
 .app-tile-icon svg { width: 88%; height: 88%; }
 .app-tile-icon.recall { background: url("../apps/habit-practice/habits.svg") center / cover; }
 .app-tile-icon.sites { background: linear-gradient(155deg, #929bd9, #455c9d); }
+.app-tile-icon.audiobooks { background: linear-gradient(155deg, #60a8aa, #135459); }
 .app-tile-icon.tasks { background: linear-gradient(155deg, #f3a375, #bb593d); }
 .all-apps-link { display: flex; align-items: center; justify-content: space-between; min-height: 2.75rem; padding: .55rem .65rem; border-top: 1px solid var(--line); color: var(--green); font-size: .875rem; font-weight: 550; text-decoration: none; }
 .all-apps-link svg { width: 1rem; height: 1rem; }

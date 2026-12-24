@@ -1,3 +1,4 @@
+import { isBook, itemLink } from "./sharing";
 import { useState, type FormEvent } from "react";
 import { Link } from "react-router";
 import { recipientDescription, recipientLabel, removeItem, sharingClient, useSharing, type Recipient, type SharedItem, type Sharing } from "./sharing";
@@ -38,13 +39,14 @@ function ShareForm({ slug, title }: { slug: string; title: string }) {
       }).throwOnError();
       setInput("");
       setSelected(null);
-      return data === "granted" ? "Viewer access granted." :
+      return data === "granted" ? "Viewer access granted." : isBook(slug) ? "Pending until they sign in with this email." :
         "Share saved as pending. Give the recipient the site link. They can open it once they sign in with that confirmed login email.";
     });
   }
 
   return <section className="site-sharing" aria-label={`Sharing for ${title}`}>
     {sharing.recipients !== null && <>
+      {isBook(slug) && <p>Everyone with access can see this book’s listening log. Downloads can be kept offline.</p>}
       <form onSubmit={event => void submit(event)}>
         <label>Recipient’s login email<input required autoComplete="off" placeholder="name@example.com" maxLength={338} value={input} disabled={sharing.busy}
           onChange={event => { setInput(event.target.value); setSelected(null); }} /></label>
@@ -56,8 +58,8 @@ function ShareForm({ slug, title }: { slug: string; title: string }) {
       {current.length ? <ul aria-label="People with access or pending invitations">{current.map(({ person, item }) =>
         <li key={item.invitation || person.id}>{recipientDescription(person)} · {item.invitation ? "Pending" : "Viewer"}{" "}
           <RemoveItem recipient={person} item={item} sharing={sharing} /></li>)}</ul>
-        : <p>Only you can view this site.</p>}
-      <Link to={`/sites/${slug}`}>Site link</Link>
+        : <p>{isBook(slug) ? "Private" : "Only you can view this site."}</p>}
+      <Link to={itemLink(slug)}>{isBook(slug) ? "Book link" : "Site link"}</Link>
     </>}
     <SharingStatus sharing={sharing} />
   </section>;
