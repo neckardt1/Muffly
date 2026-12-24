@@ -14,24 +14,39 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      publish: ${{ steps.plan.outputs.publish }}
     permissions:
+      actions: read
       contents: read
       pages: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@v6
         with:
+          fetch-depth: 2
           persist-credentials: false
       - uses: actions/setup-node@v6
         with:
           node-version: "24"
           cache: npm
           cache-dependency-path: package-lock.json
-      - uses: actions/configure-pages@v5
+      - name: Check PR evidence and Pages inputs
+        id: plan
+        env:
+          BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/pages-plan.mjs >> "$GITHUB_OUTPUT"
       - name: Install site and backend test dependencies
+        if: steps.plan.outputs.check != 'false' || steps.plan.outputs.publish == 'true'
         run: npm ci
       - name: Test app and Pages routes
+        if: steps.plan.outputs.check != 'false'
         run: npm run check
+      - uses: actions/configure-pages@v5
+        if: steps.plan.outputs.publish == 'true'
       - name: Build public site
+        if: steps.plan.outputs.publish == 'true'
         env:
           VITE_CANARY_USER_DIGEST: ${{ vars.RECALL_CANARY_USER_DIGEST }}
           RECALL_LEGACY_CANARY_USER_ID: ${{ !vars.RECALL_CANARY_USER_DIGEST && vars.RECALL_CANARY_USER_ID || '' }}
@@ -41,13 +56,14 @@ jobs:
           NECKARDT_APPS_SUPABASE_PUBLISHABLE_KEY: ${{ vars.NECKARDT_APPS_SUPABASE_PUBLISHABLE_KEY }}
           RECALL_SUPABASE_URL: ${{ vars.RECALL_SUPABASE_URL }}
           RECALL_SUPABASE_PUBLISHABLE_KEY: ${{ vars.RECALL_SUPABASE_PUBLISHABLE_KEY }}
-        run: npm run build --workspace @neckardt/web
+        run: npm run build
       - uses: actions/upload-pages-artifact@v4
+        if: steps.plan.outputs.publish == 'true'
         with:
           path: _site
 
   deploy:
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    if: needs.build.outputs.publish == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     needs: build
     runs-on: ubuntu-latest
     permissions:

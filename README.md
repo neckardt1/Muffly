@@ -26,8 +26,8 @@ on their own, run `npm run db:types`. The generator applies the migrations to a 
 in-memory PostgreSQL database (PGlite) and uses Supabase typegen. Both workspaces
 consume the result. No hosted credentials or Docker daemon are required.
 
-Run `npm run check` before a PR. It generates types, checks both workspaces, and runs
-their tests, including builds of the Pages site in temporary directories.
+Run focused tests while editing. PR CI runs `npm run check` to generate types, check both
+workspaces and run their tests, including builds of the Pages site in temporary directories.
 `npm run build` produces a deployable site in `_site/`. Pass a fresh output directory
 with `npm run build -- <directory>` to keep earlier builds.
 
@@ -63,26 +63,16 @@ contexts, and forwards the synthetic origin to loopback. It creates synthetic ta
 
 ## Deployment
 
-### Proposed release procedure
+**Live Beta** has real accounts and persistent data. The [PR owner](.agents/skills/pr/SKILL.md)
+ships routine changes on green CI after applicable reviews, deploys affected Edge Functions
+and verifies the result. For SQL, [check compatibility before merge](ops/README.md#before-merge).
+The VPS runner backs up the database, restores it into private, disposable Rehearsal and
+tests the migration there before applying and verifying it on Live Beta.
 
-**Live Beta** is the persistent environment with real accounts and data.
-**Rehearsal** is a private, disposable environment isolated from Live Beta.
+Pages builds from `main`. It reuses a passing PR check only for the exact tested tree.
+Unverified pushes run the full suite. Unrelated changes can skip publication after a
+successful Pages run. Manual dispatch always checks and rebuilds, including for config changes.
 
-1. Identify the exact reviewed release commit and the behavior to verify. Confirm a fresh,
-   verified [operator backup](ops/README.md) covers the affected Live Beta data.
-2. Restore that backup into Rehearsal using definitions matching Live Beta. Verify the
-   restored data, then apply the release there and exercise the changed behavior.
-3. Once Rehearsal passes and the [PR checks and approvals](.agents/skills/pr/SKILL.md)
-   are complete, deploy the same reviewed release to Live Beta. Verify the affected
-   behavior there and record the commit and result.
-
-If any step fails, stop and report the commit, environment, failed check and what
-already applied. Decide on recovery separately. Restoring Live Beta requires an
-explicit decision.
-
-### Current deployment mechanics
-
-A push to `main` runs the checks and deploys the web workspace to GitHub Pages.
 The launcher and Habit Practice share a React Router entry. The Pages fallback
 preserves direct links on the custom domain and the `/NeckardtApps/` project path.
 OAuth consent has its own HTML entry and sign-in session.

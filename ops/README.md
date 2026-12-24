@@ -1,5 +1,21 @@
 # Database releases
 
+## Before merge
+
+For a migration, fetch `origin/main` and run this Git-only check with the approved runner
+and the last verified **SQL** SHA from the private VPS `live-beta.txt`.
+
+```sh
+ops/db-release.py preflight <deployed-sql-sha> <candidate-sha>
+```
+
+Check that the listed migrations are exactly the intended changes. Resolve unsupported diffs,
+unrelated SQL or missing old-schema compatibility before merging. For mixed releases plan the
+[Edge verification and hold](#sql-with-previously-deployed-edge-functions) below. Preflight
+reads no operator state or hosted data. Live ledger checks, backup and rehearsal still run at deploy.
+
+## Deployment
+
 **One-time setup.** Through a pinned SSH connection to the dedicated release VPS, use the existing VPS owner login (`ubuntu`) and a mode-0700 state directory outside every worktree. Install the trusted runner, Python 3.11+, Git, PostgreSQL 17 clients and Supabase CLI 2.75.0. Prepare the local digest-pinned PostgreSQL 17 rehearsal image, database settings and two read-only checks described below. Pass disposable verification on the same setup before exporting hosted data.
 
 Fetch trusted `origin/main`, confirm the exact reviewed main tip and deployed base, and serialize database deployment writers. Verify backup coverage and the required CI, reviews and approvals under the [PR skill](../.agents/skills/pr/SKILL.md). Run from the trusted operator checkout:
