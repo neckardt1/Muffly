@@ -44,13 +44,14 @@ test("only a successful check of the exact rebased tree can replace the main che
 });
 
 test("an unrelated push skips publication only after a successful predecessor", () => {
-  const files = ["ops/db-release.py", "AGENTS.md", "apps/web/tests/pages.test.mjs",
+  const files = ["ops/db-release.py", "AGENTS.md", "README.md", "integrations/chatgpt/README.md",
+    "apps/web/src/oauth/README.md", "apps/web/tests/pages.test.mjs",
     "apps/backend/supabase/migrations/change.sql", "apps/backend/supabase/functions/recall-grade/index.ts"];
   const f = fixture();
   assert.deepEqual(plan(push, files, f.get), { check: false, publish: false });
   const direct = path => path.startsWith("commits/") ? [] : f.get(path);
   assert.deepEqual(plan(push, files, direct), { check: true, publish: false });
-  for (const input of [...web, "package-lock.json", "unknown", "apps/backend/supabase/functions/_shared/public-config.json"]) {
+  for (const input of [...web, "package-lock.json", "unknown", "README.md.ts", "apps/backend/supabase/functions/_shared/public-config.json"]) {
     assert.deepEqual(plan(push, [...files, input], direct), { check: true, publish: true });
   }
   f.previous.conclusion = "cancelled";

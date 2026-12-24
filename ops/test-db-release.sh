@@ -108,6 +108,11 @@ approve "$head" "$head"
 if "$runner" rehearse-candidate "$base" "$head"; then exit 1; fi
 approve "$head" "$base"
 git checkout -q --detach "$head"
+echo 'export const value = 1;' > apps/backend/supabase/functions/drill/index.ts
+git commit -qam 'mixed candidate'
+mixed=$(git rev-parse HEAD)
+approve "$mixed" "$base"
+cp "../state/checks/$head.smoke.sql" "../state/checks/$mixed.smoke.sql"
 echo 'select 1;' > "$migrations/20260103000000_unexpected.sql"
 git add .
 git commit -qm 'unexpected extra SQL'
@@ -116,6 +121,7 @@ approve "$extra" "$base"
 git checkout -q --detach "$base"
 if "$runner" rehearse-candidate "$base" "$extra"; then exit 1; fi
 "$runner" rehearse-candidate "$base" "$head"
+"$runner" rehearse-candidate "$base" "$mixed"
 test "$(find ../state -maxdepth 1 -name '*.dump' | wc -l)" = 1
 test "$("${sql[@]}" -Atc 'select count(*) from public.fixture')" = 2
 mv ../offline-passfile ../state/passfile

@@ -23,9 +23,9 @@ function tested({ sha, before, tree, repo }, get) {
 
 // Default to publishing. Shared config, build files, dependencies and unknown paths all count.
 const unrelated = [
-  /^(README|AGENTS)\.md$/,
+  /^AGENTS\.md$/,
+  /(^|\/)README\.md$/,
   /^(\.agents|ops|tests|apps\/(web|backend)\/tests)\//,
-  /^apps\/web\/src\/(apps\/habit-practice|oauth)\/README\.md$/,
   /^apps\/backend\/supabase\/(migrations|functions\/(neckardt-apps-mcp|recall-grade))\//,
 ];
 

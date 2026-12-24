@@ -131,8 +131,12 @@ class MixedRelease(unittest.TestCase):
         self.path.symlink_to(sibling)
         self.gate("private exact-release")
 
+    def test_offline_rehearsal_needs_sql_approval_but_no_edge_deployment(self):
+        self.path.unlink()
+        with patch.object(runner, "verify_git_baseline"):
+            self.gate("Missing private exact-head rehearsal approval", command="rehearse-candidate")
+
     def test_main_live_project_and_one_migration(self):
-        self.gate("Mixed releases require", command="rehearse-candidate")
         self.gate("Mixed releases require", base=self.sql)
         self.cfg["host"] = "localhost"
         self.gate("Mixed releases require")

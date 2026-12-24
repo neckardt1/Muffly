@@ -305,10 +305,11 @@ def private_file(path):
     return stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o600
 
 
-def changed_edge_functions(base, head, pending):
+def changed_edge_functions(base, head, pending, *, offline):
     appended = {f"{MIGRATIONS}/{name}" for name in pending}
+    # An offline candidate runs only the approved SQL against an isolated archive.
     changes = git("diff", "--raw", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
-                  base, head, "--", "apps/backend/supabase")
+                  base, head, "--", MIGRATIONS if offline else "apps/backend/supabase")
     fields = iter(changes.decode().split("\0")[:-1])
     functions = set()
     for header, path in zip(fields, fields, strict=True):
@@ -407,7 +408,7 @@ def execute(args, state):
     before, after = migration_files(base), migration_files(head)
     require(list(after.items())[:len(before)] == list(before.items()), "Historical migrations changed")
     pending = list(after)[len(before):]
-    functions = changed_edge_functions(base, head, pending)
+    functions = changed_edge_functions(base, head, pending, offline=offline)
     if functions:
         require(len(pending) == 1, "Mixed releases require one appended migration")
     if args.command == "preflight":
