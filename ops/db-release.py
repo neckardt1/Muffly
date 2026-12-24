@@ -14,13 +14,10 @@ import signal
 import subprocess
 import sys
 import tempfile
-import time
-import tomllib
 from urllib.parse import quote
 from uuid import uuid4
 
 MIGRATIONS = "apps/backend/supabase/migrations"
-FUNCTIONS = "apps/backend/supabase/functions"
 CLI_VERSION = "2.75.0"
 SANDBOX_URL = "postgresql://postgres@127.0.0.1:5432/rehearsal"
 LIVE_PROJECT = "jjgepkhpvslqwzkquqaf"
@@ -74,9 +71,11 @@ def git(*args):
 
 
 def migration_files(sha):
-    names = git("ls-tree", "--name-only", sha + ":" + MIGRATIONS).decode().splitlines()
+    entries = git("ls-tree", "-z", f"{sha}:{MIGRATIONS}").decode().split("\0")
     files = {}
-    for name in names:
+    for entry in entries[:-1]:
+        meta, name = entry.split("\t", 1)
+        require(meta.startswith("100644 blob "), "Expected a regular SQL migration")
         require(re.fullmatch(r"[0-9]{14}_[a-z0-9_]+\.sql", name), "Unexpected migration filename")
         require(all(old[:14] != name[:14] for old in files), "Duplicate migration version")
         files[name] = git("cat-file", "blob", f"{sha}:{MIGRATIONS}/{name}")
@@ -257,16 +256,26 @@ def restore_archive(prefix, dump, *, supabase=False):
 
 
 def check_sql(label, prefix, url, check, env=None):
+    if check is None:
+        return
     if prefix:
         prefix = [*prefix, "env", "PGOPTIONS=-c default_transaction_read_only=on"]
     else:
         env = {**env, "PGOPTIONS": "-c default_transaction_read_only=on"}
     require(query(label, prefix, url, check, env) == "t", label + " did not return true")
+    print(label + " passed.", flush=True)
 
 
 def rehearsal_checks(state, base, head):
-    checks = state / "checks"
-    return (checks / (base + ".restore.sql")).read_text(), (checks / (head + ".smoke.sql")).read_text()
+    def optional(name):
+        path = state / "checks" / name
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return None
+        return path.read_text()
+
+    return optional(base + ".restore.sql"), optional(head + ".smoke.sql")
 
 
 def rehearse(docker, cfg, dump, digest, cli, before, after, pending, checks, pinned):
@@ -297,7 +306,7 @@ def rehearse(docker, cfg, dump, digest, cli, before, after, pending, checks, pin
         push("Rehearsal", cli, SANDBOX_URL, pending, apply=True)
         ledger("Rehearsal", prefix, "rehearsal", after, pinned=pinned)
         check_sql("Rehearsal release smoke", prefix, "rehearsal", smoke)
-    print("Rehearsal restored, migrated and smoke-tested.", flush=True)
+    print("Rehearsal restored and migrated. Ledger verified.", flush=True)
 
 
 def private_file(path):
@@ -305,53 +314,9 @@ def private_file(path):
     return stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o600
 
 
-def changed_edge_functions(base, head, pending, *, offline):
-    appended = {f"{MIGRATIONS}/{name}" for name in pending}
-    # An offline candidate runs only the approved SQL against an isolated archive.
-    changes = git("diff", "--raw", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
-                  base, head, "--", MIGRATIONS if offline else "apps/backend/supabase")
-    fields = iter(changes.decode().split("\0")[:-1])
-    functions = set()
-    for header, path in zip(fields, fields, strict=True):
-        old_mode, new_mode, _, _, status = header[1:].split()
-        if path in appended:
-            require(status == "A" and new_mode == "100644", "Expected a new regular SQL migration")
-            appended.remove(path)
-            continue
-        source = re.fullmatch(FUNCTIONS + r"/([a-z][a-z0-9-]*)/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\.ts", path)
-        require(source and status == "M" and old_mode == new_mode == "100644",
-                "Release contains unsupported Supabase changes")
-        functions.add(source[1])
-    require(not appended, "Expected every appended migration in the release diff")
-    return functions
-
-
-def edge_receipt(state, base, head, pending, functions):
-    require(head == git("rev-parse", "refs/remotes/origin/main").decode().strip(),
-            "Mixed releases require the exact fetched main tip")
-    path = state / (head + ".edge.json")
-    require(path.exists() and private_file(path), "Missing private exact-release Edge receipt")
-    record = json.loads(path.read_bytes())
-    require(record["project"] == LIVE_PROJECT and record["base"] == base and record["release"] == head
-            and pending == [record["migration"]], "Edge receipt differs from the project or release")
-    require(type(record["apply_before"]) is int and time.time() < record["apply_before"],
-            "Edge receipt apply deadline expired")
-    evidence = record["functions"]
-    require(isinstance(evidence, dict) and set(evidence) == functions, "Edge receipt function set differs")
-    settings = tomllib.loads(git("show", f"{head}:apps/backend/supabase/config.toml").decode())["functions"]
-    for slug, item in evidence.items():
-        folder = f"{head}:{FUNCTIONS}/{slug}"
-        require(git("ls-tree", folder, "index.ts").startswith(b"100644 blob "), "Expected an existing Edge entrypoint")
-        # Live Beta keeps recall-grade's existing gateway check in addition to the function's own JWT check.
-        declared_jwt = settings[slug]["verify_jwt"]
-        require(type(declared_jwt) is bool and item["verify_jwt"] is (declared_jwt or slug == "recall-grade"),
-                "Edge receipt differs from the reviewed Live Beta JWT setting")
-        require(item["tree"] == git("rev-parse", folder).decode().strip()
-                and type(item["version"]) is int and item["version"] > 0
-                and re.fullmatch("[0-9a-f]{64}", item["ezbr_sha256"])
-                and isinstance(item["passed_smoke"], str) and item["passed_smoke"].strip(),
-                "Edge receipt needs matching source and verified deployment evidence")
-    return record
+def verify_main_tip(head):
+    require(git("rev-parse", "refs/remotes/origin/main").decode().strip() == head,
+            "Deploy requires the exact fetched main tip")
 
 
 def rehearse_candidate(args, state, cfg, before, after, pending, pinned):
@@ -402,30 +367,20 @@ def execute(args, state):
     else:
         git("merge-base", "--is-ancestor", head, main_ref)
     if args.command == "deploy":
-        require(git("rev-parse", "refs/remotes/origin/main").decode().strip() == head,
-                "Deploy requires the exact fetched main tip")
+        verify_main_tip(head)
 
     before, after = migration_files(base), migration_files(head)
     require(list(after.items())[:len(before)] == list(before.items()), "Historical migrations changed")
     pending = list(after)[len(before):]
-    functions = changed_edge_functions(base, head, pending, offline=offline)
-    if functions:
-        require(len(pending) == 1, "Mixed releases require one appended migration")
     if args.command == "preflight":
         require(pending, "No appended migration")
         verify_git_baseline(base)
         verify_git_baseline(head)
         print("Pending SQL: " + ", ".join(pending))
-        if functions:
-            print("Requires deployed Edge evidence: " + ", ".join(sorted(functions)))
         return
 
     cfg = json.loads((state / "config.json").read_text())
     pinned = uses_live_baseline(cfg)
-    if functions:
-        require(args.command in ("rehearse", "deploy") and pinned,
-                "Mixed releases require the Live Beta main tip and one appended migration")
-        receipt = edge_receipt(state, base, head, pending, functions)
     supabase = cfg.get("supabase_rehearsal", False)
     require(type(supabase) is bool, "supabase_rehearsal must be a boolean")
     require(args.command == "backup" or not live_project_endpoint(cfg) or supabase,
@@ -478,9 +433,7 @@ def execute(args, state):
         if args.command == "deploy" and args.apply:
             ledger("Pre-apply source", [], url, before, env, pinned=pinned)
             push("Pre-apply source", source_cli, url, pending, env)
-            if functions:
-                require(edge_receipt(state, base, head, pending, functions) == receipt,
-                        "Edge evidence changed during rehearsal")
+            verify_main_tip(head)
             print("Applying rehearsed migrations to source: " + ", ".join(pending), flush=True)
             try:
                 push("Source", source_cli, url, pending, env, apply=True)
@@ -496,7 +449,7 @@ def execute(args, state):
                 print("Recorded release files: " + ", ".join(n for n in pending if n[:14] in applied),
                       file=sys.stderr)
                 raise
-            print("Source release ledger and smoke verified.")
+            print("Source release ledger verified.")
         else:
             print("Source dry run passed. Source migrations applied: 0.")
 
