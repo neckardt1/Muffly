@@ -26,9 +26,7 @@ Treat the committed SQL migrations as the source of truth for the database schem
 Use `NECKARDT_APPS_*` for configuration shared across apps. Name feature settings for the feature
 that owns them.
 
-For Habit Practice UI work, use [hosted fixture users](tests/hosted/README.md) on the app’s existing
-Supabase project. Run `npm run test:hosted -- --watch` while editing and `--pair` to check worker
-isolation. Put feature-specific checks in a named hosted scenario and run it with `--scenario <name>`.
-In the saved Cloud environment, use the [documented Chromium filesystem permission](tests/hosted/README.md#run-in-the-saved-neckardtapps-cloud-environment)
-for both modes. Exercise candidate migrations locally. Use a separate hosted target when a change needs
-a hosted backend rehearsal.
+Test the changed behavior through the user's entry point. A local browser check suffices for
+cosmetic UI edits. Use [hosted Habit Practice fixtures](tests/hosted/README.md) when behavior
+depends on the deployed backend, with `--scenario <name>` for the feature or `--pair` for isolation.
+Exercise candidate migrations locally. Use a separate target for hosted backend rehearsal.

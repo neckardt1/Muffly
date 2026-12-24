@@ -88,6 +88,17 @@ class MixedRelease(unittest.TestCase):
         runner.git("update-ref", "refs/remotes/origin/main", self.sql)
         self.gate("scope accepted", head=self.sql)
 
+    def test_git_only_preflight(self):
+        runner.git("update-ref", "refs/remotes/origin/main", self.base)
+        with patch.dict("os.environ", NECKARDT_APPS_RUNNER_DIR="/unused"), \
+             patch.object(runner, "verify_git_baseline"), patch("builtins.print") as output:
+            for head in (self.sql, self.head):
+                runner.release(SimpleNamespace(command="preflight", base=self.base, release=head))
+            output.assert_any_call("Pending SQL: " + MIGRATION)
+            output.assert_called_with("Requires deployed Edge evidence: neckardt-apps-mcp, recall-grade")
+            write(self.functions / "_shared/lib.ts", "export const shared = 1;")
+            self.gate("unsupported Supabase", head=commit(), command="preflight")
+
     def test_exact_evidence(self):
         for key, bad in {"project": "other", "base": self.head, "release": self.sql, "migration": "other.sql",
                          "apply_before": 0, "functions": {}}.items():

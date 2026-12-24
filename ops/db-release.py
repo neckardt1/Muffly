@@ -372,6 +372,8 @@ def rehearse_candidate(args, state, cfg, before, after, pending, pinned):
 
 
 def release(args):
+    if args.command == "preflight":
+        return execute(args, None)  # Git only, before opening any operator state.
     repo = Path(git("rev-parse", "--show-toplevel").decode().strip())
     state = Path(os.environ["NECKARDT_APPS_RUNNER_DIR"]).resolve(strict=True)
     require(state.is_dir() and state.stat().st_uid == os.getuid() and
@@ -390,9 +392,10 @@ def execute(args, state):
     git("merge-base", "--is-ancestor", base, head)
     offline = args.command == "rehearse-candidate"
     main_ref = "refs/remotes/origin/main"
-    if offline:
-        require(git("rev-parse", "HEAD") == git("rev-parse", main_ref),
-                "Use a trusted checkout of fetched main for candidate rehearsal")
+    if offline or args.command == "preflight":
+        if offline:
+            require(git("rev-parse", "HEAD") == git("rev-parse", main_ref),
+                    "Use a trusted checkout of fetched main for candidate rehearsal")
         git("merge-base", "--is-ancestor", base, main_ref)
         git("merge-base", "--is-ancestor", main_ref, head)
     else:
@@ -405,11 +408,21 @@ def execute(args, state):
     require(list(after.items())[:len(before)] == list(before.items()), "Historical migrations changed")
     pending = list(after)[len(before):]
     functions = changed_edge_functions(base, head, pending)
+    if functions:
+        require(len(pending) == 1, "Mixed releases require one appended migration")
+    if args.command == "preflight":
+        require(pending, "No appended migration")
+        verify_git_baseline(base)
+        verify_git_baseline(head)
+        print("Pending SQL: " + ", ".join(pending))
+        if functions:
+            print("Requires deployed Edge evidence: " + ", ".join(sorted(functions)))
+        return
 
     cfg = json.loads((state / "config.json").read_text())
     pinned = uses_live_baseline(cfg)
     if functions:
-        require(args.command in ("rehearse", "deploy") and len(pending) == 1 and pinned,
+        require(args.command in ("rehearse", "deploy") and pinned,
                 "Mixed releases require the Live Beta main tip and one appended migration")
         receipt = edge_receipt(state, base, head, pending, functions)
     supabase = cfg.get("supabase_rehearsal", False)
@@ -490,7 +503,7 @@ def execute(args, state):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("backup", "rehearse", "rehearse-candidate", "deploy"):
+    for command in ("preflight", "backup", "rehearse", "rehearse-candidate", "deploy"):
         sub = commands.add_parser(command)
         sub.add_argument("base", help="deployed Git commit")
         if command != "backup":

@@ -19,5 +19,6 @@ jobs:
           node-version: "24"
       - name: Install site and backend test dependencies
         run: npm ci
-      - name: Typecheck, test, and build
+      # Pages verifies this exact merge tree after the PR is rebased onto main.
+      - name: Test merge ${{ github.sha }}
         run: npm run check
