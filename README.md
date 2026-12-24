@@ -31,8 +31,9 @@ workspaces and run their tests, including builds of the Pages site in temporary 
 `npm run build` produces a deployable site in `_site/`. Pass a fresh output directory
 with `npm run build -- <directory>` to keep earlier builds.
 
-To test Habit Practice while editing with a disposable Supabase user, see the
-[hosted test setup](tests/hosted/README.md).
+`CHROME_BIN=/usr/bin/chromium node --test apps/web/tests/pages.test.mjs` exercises
+the built app, including a Habit Practice round and local test callback, without live
+data. For deployed services there are [hosted fixtures](tests/hosted/README.md).
 
 ### Rehearse Tasks with two accounts
 
@@ -63,11 +64,9 @@ contexts, and forwards the synthetic origin to loopback. It creates synthetic ta
 
 ## Deployment
 
-**Live Beta** has real accounts and persistent data. The [PR owner](.agents/skills/pr/SKILL.md)
-ships routine changes on green CI after applicable reviews, deploys affected Edge Functions
-and verifies the result. For SQL, [check compatibility before merge](ops/README.md#before-merge).
-The VPS runner backs up the database, restores it into private, disposable Rehearsal and
-tests the migration there before applying and verifying it on Live Beta.
+**Live Beta** has real accounts and persistent data. GitHub's last successful Pages
+deployment identifies the live site. [Supabase releases](.agents/skills/supabase-deploy/SKILL.md)
+are separate.
 
 Pages builds from `main`. It reuses a passing PR check only for the exact tested tree.
 Unverified pushes run the full suite. Unrelated changes can skip publication after a

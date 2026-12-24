@@ -90,30 +90,19 @@ appear for recall while its action is paused. Pausing and resuming keep due date
 
 Finish records a memory set's completion after the server acknowledges its responses. Check-in-only
 sets finish automatically after the final response.
-If the tab closes during a save, Continue round restores the outstanding work. Starting a new round checks for newly due cards. An active automatic Dot subscription receives new completed rounds
-through the existing notification service.
+Automatic Dot subscriptions bind when a new round opens. See [completion events](../../../../../integrations/chatgpt/README.md#habit-practice-completions).
 
-The browser holds queued responses until the server acknowledges them. Reopen the original
-browser after going offline so it can send its outstanding answers. Before a rollout, finish or
-reconcile old pending rounds on the devices that created them. If an old round reports a
-permanent conflict, preserve its owner-scoped `recall.round.v2` browser record privately and
-match the original event ID with its database receipt before deciding how to resolve that answer.
+An interrupted save stays in the original browser until acknowledged. Reopening it
+lets the queue drain. For a permanent conflict, the owner-scoped `recall.round.v2`
+record and its event ID can reconcile the answer with the server receipt.
+Keep browser records, real cards, history and credentials private.
 
 ## Backend changes
 
-GitHub Pages deploys the web app. Until the round RPCs are installed, a new browser continues
-to use the existing review flow. In the [backend workspace](../../../../backend/supabase/),
-apply the paired-habit and round migrations in order, generate database types, and deploy
-`recall-grade`. Verify a synthetic paired check-in and round before linking real cards.
-For the same-session learning release, deploy and verify the compatible `recall-grade` function
-and the updated `neckardt-apps-mcp` against the previous schema first. Then run the reviewed SQL migration through the release gates.
-Its RPC enables the learning controls on compatible web clients. Run the `recall-learning`
-fixture on the migrated target. After SQL activation, a card restored by Undo can still require the compatible grader.
-Keep it deployed during a web rollback.
-Check the live migration ledger before applying a migration with an older equivalent.
-
-A frontend rollback does not roll back the database or revoke already-open
-tabs. Preserve additive schema changes and browser data; check compatibility
-before resuming reviews. Never commit live cards, review history, or credentials.
+[Pages and Supabase deploy separately](../../../../../README.md#deployment).
+The learning RPC enables same-session controls on compatible clients. A web rollback
+leaves the database and open tabs intact. Undo can restore a card that still needs
+the compatible `recall-grade` function. The [hosted `recall-learning` scenario](../../../tests/hosted-scenarios/recall-learning.mjs)
+covers Undo and Finish.
 
 The canary consent page has its own [OAuth setup](../../oauth/README.md).
