@@ -30,9 +30,11 @@ struct CameraSetupView: View {
                     Text("1. Keep Muffly open until you see Safe to unplug. Each new RAW needs room on this iPhone. Keep your card as a backup. If copying stops, reconnect the same card to finish.")
                     Text("2. Once you see You can switch apps, iOS can upload in the background. The server ranks and edits. Reopen Muffly if iOS pauses work or you force quit.")
                     Text("3. Check Photos for automatic picks and review the other suggestions here. Only selected originals are uploaded.")
+                    Text("For an alert when suggestions are ready, enable notifications in your Muffly account. Reopen Muffly if iOS pauses the import.")
                 }
                 Section("How Muffly picks photos") {
-                    Text("Shoot ARW or DNG. A matching JPEG helps Muffly make a preview. Standalone JPEGs are skipped.")
+                    Text("Shoot ARW or DNG. A matching JPEG helps when the embedded preview is small or missing. Standalone JPEGs are skipped.")
+                    Text("Import activity shows average speed during file reads and the total copy time. Preview work overlaps those reads. The speed includes iPhone file writes.")
                     Text("Each burst covers up to three seconds and 20 shots. Codex sees small previews without camera metadata. Codex ranks distinct moments and chooses which to save automatically.")
                     Text("Keep sends that RAW for editing. Dismiss removes its preview and RAW copy from Muffly. Scores are out of ten and rank is within the burst.")
                     Text("Muffly saves the returned JPEG with its capture date. After a save or rejection the server clears the files. Your camera originals stay untouched.")

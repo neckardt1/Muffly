@@ -93,6 +93,41 @@ struct RankHistoryTests {
         #expect(!FileManager.default.fileExists(atPath: last.preview.path))
     }
 
+    @Test func alertOnceForNewReviewChoicesAfterAllBurstsAndAutoEditsFinish() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try ImportHistory(root: root, owner: owner)
+        let first = burst(90)
+        let second = burst(70)
+        try await db.enqueue([first, second])
+        for job in [first, second] {
+            _ = try cache(job, in: db, picks: [0])
+            _ = try await db.rank(job, choices: [PhotoChoice(pick: 0, score: 8, auto: false, job: UUID()),
+                                                  PhotoChoice(pick: 1, score: 9, auto: true, job: UUID())])
+            #expect(try await !db.takeReviewAlert())
+        }
+        let restored = try ImportHistory(root: root, owner: owner)
+        for edit in try await restored.pending() { try await restored.remove(edit) }
+        let other = try ImportHistory(root: root, owner: UUID())
+        #expect(try await !other.takeReviewAlert())
+        #expect(try await restored.takeReviewAlert())
+        #expect(try await !db.takeReviewAlert())
+        #expect(try await db.suggestions().count == 2)
+
+        let onlyAuto = burst(50)
+        try await db.enqueue([onlyAuto])
+        let edits = try await db.rank(onlyAuto, choices: [PhotoChoice(pick: 0, score: 10, auto: true, job: UUID())])
+        for edit in edits { try await db.remove(edit) }
+        #expect(try await !db.takeReviewAlert())
+
+        let last = burst(40)
+        try await db.enqueue([last])
+        _ = try cache(last, in: db, picks: [0])
+        let choice = PhotoChoice(pick: 0, score: 7, auto: false, job: UUID())
+        _ = try await db.rank(last, choices: [choice])
+        try await db.decide(choice.job, keep: false)
+        #expect(try await !db.takeReviewAlert())
+    }
+
     @Test func malformedRanksAndInterruptedCopiesLeaveTheEntireBurstRecoverable() async throws {
         defer { try? FileManager.default.removeItem(at: root) }
         let db = try ImportHistory(root: root, owner: owner)

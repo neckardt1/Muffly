@@ -93,11 +93,11 @@ private struct NotificationPermissionSection: View {
         Section("Notifications") {
             if let status {
                 LabeledContent("Permission", value: description(for: status))
-                if !PushDevice.configured {
-                    Text("Push delivery is pending Apple setup. You can set permission now.")
+                Text("This iPhone can alert you once per import when photos are ready for your review. If iOS pauses Muffly or you force quit, reopen the app to finish.")
+                if PushDevice.configured {
+                    Text("You can also get morning practice reminders and alerts for finished edits.")
                 }
                 if status == .notDetermined {
-                    Text("Get a morning reminder when practice is due and a notification when photo edits are ready.")
                     Button("Enable notifications") {
                         requesting = true
                         Task { await requestPermission() }

@@ -30,10 +30,19 @@ final class PushDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCen
         PushDevice.shared.status = "Registration unavailable. Retry on this iPhone."
     }
 
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification)
+        async -> UNNotificationPresentationOptions {
+        guard let owner = notification.request.content.userInfo["reviewOwner"] as? String else { return [] }
+        return await MainActor.run { ImportModel.shared.account.userID?.uuidString == owner ? [.banner] : [] }
+    }
+
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
-        guard let kind = response.notification.request.content.userInfo["muffly"] as? String,
-              ["habits", "photos"].contains(kind) else { return }
-        await MainActor.run { PushDevice.shared.destination = kind }
+        let info = response.notification.request.content.userInfo
+        if let owner = info["reviewOwner"] as? String {
+            await PushDevice.shared.openReview(owner: owner)
+        } else if let kind = info["muffly"] as? String, ["habits", "photos"].contains(kind) {
+            await MainActor.run { PushDevice.shared.destination = kind }
+        }
     }
 }
 
@@ -44,6 +53,39 @@ final class PushDevice {
     private var api: AccountAPI?
     var status: String?
     var destination: String?
+
+    private let reviewID = "com.neckardt.Muffly.photo-review"
+
+    // The signed-in phone already has the review thumbnails. No APNs
+    // registration, provider key or extra permission prompt is required.
+    func reviewReady(for owner: UUID, account: PhotoAccount) async {
+        let center = UNUserNotificationCenter.current()
+        let settings = await center.notificationSettings()
+        guard [.authorized, .provisional, .ephemeral].contains(settings.authorizationStatus),
+              account.userID == owner else { return }
+        let content = UNMutableNotificationContent()
+        content.title = "Photo picks ready"
+        content.body = "Tap to review your suggestions in Muffly."
+        content.sound = .default
+        content.userInfo = ["reviewOwner": owner.uuidString]
+        try? await center.add(UNNotificationRequest(identifier: reviewID, content: content, trigger: nil))
+        if account.userID != owner { clearReview() }
+    }
+
+    func openReview(owner: String) async {
+        let model = ImportModel.shared
+        guard model.account.userID?.uuidString == owner else { return }
+        await model.resumeSaved()
+        if model.account.userID?.uuidString == owner && model.input != .sample && !model.suggestions.isEmpty {
+            destination = "photo-review"
+        }
+    }
+
+    func clearReview() {
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: [reviewID])
+        center.removeDeliveredNotifications(withIdentifiers: [reviewID])
+    }
 
     private var installation: String {
         let key = "pushInstallation"
@@ -83,6 +125,7 @@ final class PushDevice {
         api = nil
         status = nil
         destination = nil
+        clearReview()
         UIApplication.shared.unregisterForRemoteNotifications()
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
     }

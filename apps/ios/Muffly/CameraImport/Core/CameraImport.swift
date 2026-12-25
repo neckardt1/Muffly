@@ -16,6 +16,7 @@ struct ImportProgress {
     var knownShots = 0
     var total = 0
     var copied = 0
+    var timing = CopyTiming()
     var safeToUnplug = false
     var canBackground = false
     var reviewed = 0
@@ -27,6 +28,17 @@ struct ImportProgress {
     var jobID: UUID?
     var suggestionsAdded = 0
     var previews: [PickPreview] = []
+}
+
+/// Busy times overlap. A read measures the source request, including writing
+/// its temporary file, not the theoretical speed of the USB connection.
+struct CopyTiming: Sendable {
+    var bytes: Int64 = 0
+    var previewBytes: Int64 = 0
+    var read: TimeInterval = 0
+    var staging: TimeInterval = 0
+    var preview: TimeInterval = 0
+    var elapsed: TimeInterval = 0
 }
 
 struct PickPreview {
@@ -118,13 +130,13 @@ final class CameraImport {
         // Nothing on the network may hold the camera open. Validate the entire
         // manifest (including later bursts) before promising it can go away.
         if recovery != .cancel {
-            for job in jobs {
-                try await stage(job)
-            }
+            let start = ProcessInfo.processInfo.systemUptime
+            try await stage(jobs)
             try Task.checkCancellation()
             self.source?.disconnect()
             self.source = nil
             available.removeAll()
+            state.timing.elapsed = ProcessInfo.processInfo.systemUptime - start
             state.safeToUnplug = state.total > 0 && state.copied == state.total
             state.jobID = nil
             state.selected = nil
@@ -385,62 +397,145 @@ final class CameraImport {
         history.directory.appendingPathComponent(job.id.uuidString.lowercased()).appendingPathComponent("\(index).jpg")
     }
 
-    private func stage(_ job: PhotoJob) async throws {
-        guard !job.saved else { return }
-        state.jobID = job.id
-        state.selected = job.selection
-        let directory = history.directory.appendingPathComponent(job.id.uuidString.lowercased())
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        for i in job.shots.indices {
-            try Task.checkCancellation()
-            let shot = job.shots[i]
-            let raw = shot.original
-            let original: URL
-            if let saved = await history.staged(job, i) {
-                original = saved
-            } else if source == nil && job.started {
-                // A pre-upgrade job may already have reached Photos or the server.
-                // Consult status first and request the card only if still needed.
-                continue
-            } else {
-                announce(.transferring, raw)
-                let camera = try camera(for: raw)
-                let scratch = try temporaryDirectory()
-                defer { try? FileManager.default.removeItem(at: scratch) }
-                let copy = try await camera.download(raw, to: scratch)
-                try Task.checkCancellation()
-                original = try await history.stage(copy, from: scratch, job: job, index: i)
-            }
-            if job.selection == nil {
-                let url = previewURL(job, i)
-                if !FileManager.default.fileExists(atPath: url.path) {
-                    announce(.reading, raw)
-                    let data = try await preview(shot, original: original)
-                    try data.write(to: url, options: .atomic)
+    private struct Preview: Sendable {
+        let job: UUID
+        let shot: Shot
+        let original: URL
+        let output: URL
+        let companion: CameraFile?
+
+        // Measure only time on the encoder, excluding the wait behind another
+        // preview. A missing embedded image asks the serial reader for assistance.
+        func encode(_ file: URL, on processor: isolated PhotoProcessor, lastChance: Bool = false) -> PreviewResult {
+            let start = ProcessInfo.processInfo.systemUptime
+            do {
+                let data: Data
+                if let jpeg = try? processor.preview(file, requireDetail: !lastChance && companion != nil) {
+                    data = jpeg
+                } else if lastChance {
+                    data = try processor.preview(original)
+                } else {
+                    return .fallback(self, ProcessInfo.processInfo.systemUptime - start)
                 }
-            }
-            state.copied += 1
+                try Task.checkCancellation()
+                try data.write(to: output, options: .atomic)
+                return .saved(ProcessInfo.processInfo.systemUptime - start)
+            } catch { return .failed(self, error) }
         }
     }
 
-    private func preview(_ shot: Shot, original: URL) async throws -> Data {
-        // Prefer a companion when supplied. A RAW-only card needn't transfer
-        // anything twice if the original has an embedded thumbnail.
-        let companion = shot.companion.flatMap { available.contains($0.id) ? $0 : nil }
-        if companion == nil, let data = try? await processor.preview(original) { return data }
+    private enum PreviewResult: Sendable {
+        case saved(TimeInterval)
+        case fallback(Preview, TimeInterval)
+        case failed(Preview, Error)
+    }
+
+    /// ImageCaptureCore has one outstanding request. While it or Files reads
+    /// the next original, encode one local preview, even across burst boundaries.
+    private func stage(_ jobs: [PhotoJob]) async throws {
+        try await withThrowingTaskGroup(of: PreviewResult.self) { group in
+            for job in jobs where !job.saved {
+                let directory = history.directory.appendingPathComponent(job.id.uuidString.lowercased())
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                for i in job.shots.indices {
+                    try Task.checkCancellation()
+                    state.jobID = job.id
+                    state.selected = job.selection
+                    let shot = job.shots[i]
+                    let original: URL
+                    if let saved = await history.staged(job, i) {
+                        original = saved
+                    } else if source == nil && job.started {
+                        // Pre-upgrade jobs may already be on the server.
+                        continue
+                    } else {
+                        announce(.transferring, shot.original)
+                        let scratch = try temporaryDirectory()
+                        defer { try? FileManager.default.removeItem(at: scratch) }
+                        let copy = try await read(shot.original, to: scratch)
+                        try Task.checkCancellation()
+                        let start = ProcessInfo.processInfo.systemUptime
+                        original = try await history.stage(copy, from: scratch, job: job, index: i)
+                        state.timing.staging += ProcessInfo.processInfo.systemUptime - start
+                    }
+                    state.copied += 1
+                    // Any fallback also needs the camera. Join only after the read.
+                    try await finishPreviews(&group)
+                    let output = previewURL(job, i)
+                    guard job.selection == nil, !FileManager.default.fileExists(atPath: output.path) else { continue }
+                    let companion = shot.companion.flatMap { available.contains($0.id) ? $0 : nil }
+                    let work = Preview(job: job.id, shot: shot, original: original, output: output, companion: companion)
+                    group.addTask { [processor] in await work.encode(original, on: processor) }
+                }
+            }
+            while !group.isEmpty { try await finishPreviews(&group) }
+        }
+    }
+
+    private func read(_ file: CameraFile, to scratch: URL) async throws -> URL {
+        let camera = try camera(for: file)
+        let start = ProcessInfo.processInfo.systemUptime
+        let url = try await camera.download(file, to: scratch)
+        accountRead(url, since: start, preview: !file.isRAW)
+        return url
+    }
+
+    private func accountRead(_ url: URL?, since start: TimeInterval, preview: Bool) {
+        state.timing.read += ProcessInfo.processInfo.systemUptime - start
+        if let url, let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+            state.timing.bytes += Int64(size)
+            if preview { state.timing.previewBytes += Int64(size) }
+        }
+    }
+
+    /// Only touch the camera again for a missing or undersized embedded image.
+    private func finishPreviews(_ group: inout ThrowingTaskGroup<PreviewResult, Error>) async throws {
+        // One embedded preview and at most one prior companion can be queued.
+        // Only the embedded one can request a fallback.
+        var missing: Preview?
+        while let result = try await group.next() {
+            try Task.checkCancellation()
+            switch result {
+            case .saved(let duration): state.timing.preview += duration
+            case .fallback(let work, let duration):
+                state.timing.preview += duration
+                missing = work
+            case .failed(let work, let error):
+                // The failed write can belong to the previous burst.
+                state.jobID = work.job
+                state.selected = nil
+                announce(.reading, work.shot.original)
+                throw error
+            }
+        }
+        guard let work = missing else { return }
         try Task.checkCancellation()
-        let file = companion ?? shot.original
+        state.jobID = work.job
+        state.selected = nil
+        let file = work.companion ?? work.shot.original
+        announce(.reading, file)
         let camera = try camera(for: file)
         let scratch = try temporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: scratch) }
-        if let url = try await camera.preview(file, to: scratch), let data = try? await processor.preview(url) {
-            return data
+        var handedOff = false
+        defer { if !handedOff { try? FileManager.default.removeItem(at: scratch) } }
+        let start = ProcessInfo.processInfo.systemUptime
+        let thumbnail = try await camera.preview(file, to: scratch)
+        accountRead(thumbnail, since: start, preview: true)
+        if let thumbnail {
+            let decoding = ProcessInfo.processInfo.systemUptime
+            defer { state.timing.preview += ProcessInfo.processInfo.systemUptime - decoding }
+            if let data = try? await processor.preview(thumbnail) {
+                try data.write(to: work.output, options: .atomic)
+                return
+            }
         }
-        if !file.isRAW {
-            let copy = try await camera.download(file, to: scratch)
-            if let data = try? await processor.preview(copy) { return data }
+        try Task.checkCancellation()
+        let input = file.isRAW ? work.original : try await read(file, to: scratch)
+        handedOff = true
+        group.addTask { [processor] in
+            defer { try? FileManager.default.removeItem(at: scratch) }
+            return await work.encode(input, on: processor, lastChance: true)
         }
-        return try await processor.preview(original)
     }
 
     private func camera(for file: CameraFile) throws -> CameraSource {

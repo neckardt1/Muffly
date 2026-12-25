@@ -244,6 +244,30 @@ struct ImportTests {
         #expect(await db.staged(first, 1) == nil)
     }
 
+    @Test func previewFallbackWaitsForNextReadAndMustFinishBeforeUnplug() async throws {
+        defer { clean() }
+        let card = Card()
+        card.failPreview = "winner.JPG"
+        var events = [ImportProgress]()
+        await #expect(throws: USBError.self) {
+            try await importer().run(source: card) { events.append($0) }
+        }
+        // The synthetic RAW bytes need JPEG fallbacks. Both RAWs must be on
+        // the phone before the first fallback request, with no overlap on USB.
+        #expect(card.reads == ["first.ARW", "winner.DNG", "first.JPG", "winner.JPG"])
+        #expect(events.last?.copied == 2)
+        #expect(!events.contains { $0.safeToUnplug || $0.canBackground })
+        #expect(service.events.isEmpty)
+        card.failPreview = nil
+        let result = try await importer().run(source: card) { _ in }
+        #expect(result.safeToUnplug && result.picked == 1)
+        #expect(card.reads.suffix(2) == ["winner.JPG", "winner.JPG"])
+        #expect(card.downloads.count == 2)
+        #expect(result.timing.bytes == result.timing.previewBytes && result.timing.bytes > 0)
+        #expect(result.timing.elapsed >= result.timing.read)
+        #expect(result.timing.speed != nil)
+    }
+
     @Test func laterBurstsAreCopiedAndSubmittedBeforeFirstRanking() async throws {
         defer { clean() }
         let card = Card()
@@ -256,6 +280,8 @@ struct ImportTests {
         let result = try await importer().run(source: card) { _ in }
         #expect(service.events == ["begin", "begin", "preview0", "preview1", "preview0", "status", "status"])
         #expect(result.copied == 3 && result.reviewed == 3)
+        #expect(result.timing.bytes - result.timing.previewBytes == 3 * 123)
+        #expect(result.timing.read > 0 && result.timing.staging > 0 && result.timing.preview > 0)
         #expect(service.rawPaths.isEmpty)
     }
 
@@ -405,6 +431,9 @@ private func file(_ name: String, _ time: TimeInterval?, folder: String = "100MS
 private final class Card: CameraSource {
     var files = [file("first.ARW", 10), file("first.JPG", 10), file("winner.DNG", 9), file("winner.JPG", 9)]
     var downloads = [String]()
+    var reads = [String]()
+    var failPreview: String?
+    var busy = false
     var disconnects = 0
     var truncate: String?
 
@@ -415,11 +444,19 @@ private final class Card: CameraSource {
     func disconnect() { disconnects += 1 }
 
     func preview(_ file: CameraFile, to directory: URL) async throws -> URL? {
+        #expect(!busy)
+        reads.append(file.name)
+        if file.name == failPreview { throw USBError.incomplete(file.name) }
         #expect(file.fileExtension == "jpg")
         return Bundle.main.url(forResource: "Sailboat", withExtension: "jpg")
     }
 
     func download(_ file: CameraFile, to directory: URL) async throws -> URL {
+        #expect(!busy)
+        busy = true
+        defer { busy = false }
+        reads.append(file.name)
+        await Task.yield()
         downloads.append(file.name)
         let url = directory.appendingPathComponent(file.name)
         try Data(repeating: file.name == "winner.DNG" ? 42 : 21, count: file.name == truncate ? 90 : 123).write(to: url)
