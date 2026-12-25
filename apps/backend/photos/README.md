@@ -1,8 +1,38 @@
 # Sony burst API
 
 Use the existing Supabase project, publishable key and the user's signed-in password session.
-One job represents one burst from CameraImport. Keep the ordered local shot IDs, original
+Start one selection job per burst from CameraImport. Keep the ordered local shot IDs, original
 capture dates and a lowercase UUID on the phone. Send no names, paths or EXIF in the manifest.
+
+## Ranked bursts
+
+For new bursts use `photo_begin_ranked` with the same arguments, preview uploads and
+`photo_status` polling described below. Existing installs using `photo_begin` keep their
+single-pick behavior. Decode one additional stage, `ranked`, and optional field `choices`.
+
+```json
+{"stage":"ranked","pick":null,"missing":[],"raw":null,"result":null,"detail":null,
+ "choices":[{"pick":2,"score":9,"auto":true,"job":"063a1340-a900-41a0-9819-192704081ab3"},
+            {"pick":0,"score":8,"auto":false,"job":"335bd662-c20e-4470-a551-a47b56cfe774"}]}
+```
+
+- Array order is rank, best first. Each unique zero-based `pick` indexes the original burst.
+  Display `score` out of ten. Use Codex's `auto` decision directly, independent of score.
+  No choices means `rejected`.
+- Persist choices and local review previews per account. The ranked parent is finished.
+  Its remote previews clean up immediately and its choices remain queryable. Send no
+  parent acknowledgement. Queue auto choices first. Review choices can be ignored or
+  dismissed locally without a request, transfer or wait.
+- For each auto or explicitly chosen frame, persist a single-shot job with the supplied
+  `job` UUID and original capture date. Start it with `photo_keep` and
+  `{"p_job":"<parent-uuid>","p_pick":2}` instead of begin. Repeating this returns that
+  same child's current status. The child starts at `need_raw` with **pick 0**,
+  `<user-uuid>/<child-uuid>/raw/0.<format>`. Poll, download `result.jpg` and acknowledge
+  `saved` using the **child UUID** as below. Process sequentially. Checkpoint saves by
+  child UUID and record the burst reviewed only after persisting queued work.
+  A later optional choice may require reconnecting the card.
+
+## Single-pick protocol and shared stages
 
 1. POST `/rest/v1/rpc/photo_begin` with `{"p_job":"<uuid>","p_formats":["arw","dng"]}`.
    Use 1–20 RAW shots, lowercase formats, pairing any companion JPEG with its RAW.
@@ -41,7 +71,7 @@ Never mark a failed save as imported. No local development fallback.
 The VPS user timer runs `python3 -B apps/backend/photos/worker.py` from the trusted checkout
 with the existing private SQL connection, Codex CLI login, bubblewrap, ImageMagick and
 darktable 5.4. The worker claims one job at a time. Each Storage request needs its random
-30-minute job ticket. Codex receives stripped previews and rendered proofs. It returns a
+30-minute job ticket. Codex receives stripped previews and rendered proofs. It returns ranked choices, a legacy
 frame index or bounded edit values. RAW decoding and JPEG rendering run without networking.
 
 Run `node --test apps/backend/tests/photos.test.mjs` for isolation and protocol tests.
