@@ -31,8 +31,17 @@ extension ImportProgress {
         case .authorizingPhotos: "Checking Photos access"
         case .reading: "Requesting preview"
         case .transferring: "Copying photo"
-        case .scoring: "Scoring photo"
-        case .developing: "Editing photo"
+        case .checking: "Checking saved queue"
+        case .uploadingPreview: "Sending previews"
+        case .queued: "Waiting for the server"
+        case .selecting: "Codex is choosing"
+        case .uploadingRAW: "Sending selected RAW"
+        case .developing: "Editing in darktable"
+        case .downloading: "Downloading JPEG"
+        case .confirming: "Confirming saved photo"
+        case .rejected: "No pick in this burst"
+        case .offline: "Waiting to reconnect"
+        case .failed: "Server processing failed"
         case .saving: "Saving to Photos"
         case .recording: "Updating import history"
         case .finished: "Import complete"
@@ -40,7 +49,8 @@ extension ImportProgress {
     }
 
     var item: String? {
-        guard let filename else { return nil }
+        guard let filename else { return detail }
+        if let detail { return detail + " · " + filename }
         guard fileBytes > 0 else { return filename }
         return filename + " · " + ByteCountFormatter.string(fromByteCount: fileBytes, countStyle: .file)
     }
@@ -96,26 +106,19 @@ struct ImportActivity {
 
     mutating func update(from old: ImportProgress, to new: ImportProgress, preview: Bool) {
         source = nil
-        lastProgress = Date()
         if new.stage == .preparing {
-            record("\(new.sourceName) · \(new.supportedFiles) supported files")
+            record("\(new.sourceName) · \(new.rawFiles) RAW files")
         } else if old.stage == .preparing {
             record(new.counts)
         }
-        if new.issues.count > old.issues.count, let issue = new.issues.last {
-            record(issue, issue: true)
-        }
-        if new.usedFallback && !old.usedFallback {
-            record("Vision unavailable · Scoring by detail and exposure", issue: true)
-        }
-        if new.picked > old.picked {
+        if new.picked > old.picked && new.stage == .recording {
             let file = new.filename ?? old.filename ?? "Photo"
             record((preview ? "Preview ready" : "Saved to Photos") + " · " + file)
         }
         if new.stage == .finished {
-            finish("\(new.reviewed) reviewed · \(new.picked) \(preview ? "picked" : "saved") · \(new.failed) failed")
-        } else if old.stage != new.stage || old.filename != new.filename {
-            record(new.operation + (new.item.map { " · " + $0 } ?? ""))
+            finish("\(new.reviewed - new.skipped) reviewed · \(new.picked) \(preview ? "picked" : "saved") · \(new.skipped) skipped")
+        } else if old.stage != new.stage || old.filename != new.filename || old.detail != new.detail {
+            record(new.operation + (new.item.map { " · " + $0 } ?? ""), issue: [.offline, .failed].contains(new.stage))
         }
     }
 

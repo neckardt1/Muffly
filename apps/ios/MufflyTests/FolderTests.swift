@@ -31,7 +31,7 @@ struct FolderTests {
         }
         #expect(!filenames.isEmpty)
         #expect(Set(filenames).isSubset(of: Set(catalog.files.map(\.name))))
-        #expect(Shot.bursts(shots).map(\.count) == [2, 2, 1])
+        #expect(Shot.bursts(shots).map(\.count) == [3])
         let pair = try #require(shots.first { $0.original.isRAW })
         #expect(pair.companion != nil)
         let copy = try await source.download(pair.original, to: root)

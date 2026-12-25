@@ -47,6 +47,17 @@ struct CameraFolderTests {
         }
     }
 
+    @Test func rememberedFolderBelongsToTheSignedInAccount() async throws {
+        try await withCard { root, defaults in
+            let owner = UUID()
+            let dcim = root.appendingPathComponent("DCIM")
+            try FileManager.default.createDirectory(at: dcim, withIntermediateDirectories: true)
+            await CameraFolder(defaults: defaults, owner: owner).remember(dcim)
+            #expect(CameraFolder(defaults: defaults, owner: UUID()).name == nil)
+            #expect(CameraFolder(defaults: defaults, owner: owner).name == "DCIM")
+        }
+    }
+
     @Test func remembersOnlyCameraFoldersAndForgetsAcrossLaunches() async throws {
         try await withCard { root, defaults in
             let dcim = root.appendingPathComponent("dCiM")
@@ -136,7 +147,8 @@ struct CameraFolderTests {
             try FileManager.default.removeItem(at: dcim)
 
             // An empty test card exercises the real import without requesting Photos access.
-            let model = ImportModel(cameraFolder: CameraFolder(defaults: defaults))
+            let model = ImportModel(cameraFolder: CameraFolder(defaults: defaults),
+                                    service: SimulatedPhotoService(), root: root)
             model.start(.camera)
             #expect(model.waiting)
             let monitor = Task { await model.watchFolder() }

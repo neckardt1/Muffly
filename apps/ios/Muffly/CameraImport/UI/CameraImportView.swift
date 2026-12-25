@@ -6,6 +6,8 @@ struct CameraImportView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
     @State private var model = ImportModel()
+    @State private var accountPresented = false
+    @State private var cancelPresented = false
     @State private var setupPresented = false
     @State private var activityPresented = false
     @State private var folderPresented = false
@@ -17,7 +19,7 @@ struct CameraImportView: View {
     private var state: ImportProgress { model.progress }
     private var folder: CameraFolder { model.cameraFolder }
     private var watchFolder: Bool {
-        scenePhase == .active && !folderPresented && !setupPresented && folder.name != nil
+        scenePhase == .active && !folderPresented && !accountPresented && !setupPresented && folder.name != nil
     }
     private var complete: Bool { state.stage == .finished }
     private var working: Bool { model.isRunning && !model.waiting && !complete && model.error == nil }
@@ -40,14 +42,8 @@ struct CameraImportView: View {
                 } else if state.stage != .connecting {
                     counts
                 }
-                if let message = state.firstError {
-                    notice("\(state.failed) failed. \(message)")
-                }
                 if complete && !state.previews.isEmpty {
                     PhotoStrip(previews: state.previews, index: $previewIndex)
-                }
-                if state.usedFallback {
-                    notice("Vision was unavailable for some shots. Muffly scored them by detail and exposure.")
                 }
                 if !model.waiting, !model.isRunning, !sample, folder.name != nil {
                     folderStatus
@@ -69,6 +65,13 @@ struct CameraImportView: View {
         .background(backdrop.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .tint(accent)
+        .sheet(isPresented: $accountPresented) { PhotoAccountView(account: model.account) }
+        .onChange(of: model.account.userID) { model.accountChanged() }
+        .confirmationDialog("Cancel this burst?", isPresented: $cancelPresented, titleVisibility: .visible) {
+            Button("Cancel burst", role: .destructive) { model.start(.camera, recovery: .cancel) }
+        } message: {
+            Text("The server will discard this burst. Your originals stay on the card and can be imported on a new scan.")
+        }
         .sheet(isPresented: $setupPresented) { CameraSetupView(model: model) }
         .sheet(isPresented: $activityPresented) { ActivityView(model: model) }
         .fileImporter(isPresented: $folderPresented, allowedContentTypes: [.folder]) { selection in
@@ -83,10 +86,19 @@ struct CameraImportView: View {
             get: { folderError != nil }, set: { if !$0 { folderError = nil } }
         )) { Button("OK") {} } message: { Text(folderError ?? "") }
         .onChange(of: scenePhase, initial: true) { old, new in
-            if new == .background { wasBackgrounded = true }
+            if new == .background {
+                wasBackgrounded = true
+                if model.isRunning { model.stop() }
+            }
             guard new == .active else { return }
             photos = PHPhotoLibrary.authorizationStatus(for: .addOnly)
-            if old == new || wasBackgrounded || !model.isRunning && model.waiting {
+            if !model.isRunning && (old == new || wasBackgrounded || model.activity.events.isEmpty) {
+                wasBackgrounded = false
+                model.activate()
+            }
+        }
+        .onChange(of: model.isRunning) { _, running in
+            if !running && wasBackgrounded && scenePhase == .active {
                 wasBackgrounded = false
                 model.activate()
             }
@@ -105,6 +117,12 @@ struct CameraImportView: View {
             Image("Mark").resizable().frame(width: 26, height: 26).accessibilityHidden(true)
             Text("Muffly").font(.system(.title2, design: .rounded, weight: .bold)).tracking(-0.6)
             Spacer()
+            Button { accountPresented = true } label: {
+                Image(systemName: model.signedIn ? "person.crop.circle.fill" : "person.crop.circle")
+                    .frame(width: 44, height: 44)
+            }
+            .disabled(working)
+            .accessibilityLabel("Muffly account")
             Button { activityPresented = true } label: {
                 Image(systemName: "clock.arrow.circlepath").frame(width: 44, height: 44)
             }
@@ -120,10 +138,12 @@ struct CameraImportView: View {
 
     private var source: String {
         switch model.input {
-        case .sample: "Sample preview"
+        case .sample: "Simulated camera and server"
         case .folder(let url): "Files · " + url.lastPathComponent
         case .camera:
-            if let name = folder.name { "Auto import · " + name }
+            if model.needsSignIn { "Sony camera import" }
+            else if state.sourceName == "Saved queue" && !model.waiting { "Saved queue" }
+            else if let name = folder.name { "Auto import · " + name }
             else if !state.sourceName.isEmpty { state.sourceName }
             else { "USB camera" }
         }
@@ -136,20 +156,25 @@ struct CameraImportView: View {
                     Label(source, systemImage: sourceIcon)
                         .font(.subheadline.weight(.semibold)).foregroundStyle(accent)
                     Spacer(minLength: 4)
-                    Label(model.activity.elapsed(at: clock.date), systemImage: "stopwatch")
-                        .font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
-                        .accessibilityLabel("Elapsed time " + model.activity.elapsed(at: clock.date))
+                    if !model.needsSignIn {
+                        Label(model.activity.elapsed(at: clock.date), systemImage: "stopwatch")
+                            .font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+                            .accessibilityLabel("Elapsed time " + model.activity.elapsed(at: clock.date))
+                    }
                 }
                 Text(model.title)
                     .font(.largeTitle.bold()).tracking(-1)
                     .fixedSize(horizontal: false, vertical: true)
-                if let message = model.error {
+                if model.needsSignIn {
+                    Text("Connect your Sony and sign in with your Neckardt Apps account. Codex compares small previews, then darktable edits only the selected RAW. Muffly saves the JPEG to Photos.").foregroundStyle(.secondary)
+                } else if let message = model.error {
                     Text(failedOperation).font(.subheadline.weight(.semibold)).foregroundStyle(.orange)
                     Text(message).foregroundStyle(.secondary)
                     if !model.stopped, !model.needsSettings, let hint = model.recoveryHint {
                         Text(hint).font(.subheadline)
                     }
                 } else if model.waiting {
+                    if let hint = model.cardHint { Text(hint).font(.callout.bold()) }
                     Text(waitingHint).foregroundStyle(.secondary)
                 } else if complete {
                     Text(resultHint).foregroundStyle(.secondary)
@@ -165,7 +190,7 @@ struct CameraImportView: View {
 
     private var sourceIcon: String {
         if model.error != nil { return model.stopped ? "pause.circle" : "exclamationmark.triangle" }
-        if complete { return state.failed > 0 ? "exclamationmark.triangle" : "checkmark.circle" }
+        if complete { return "checkmark.circle" }
         if sample { return "play.circle" }
         if case .folder = model.input { return "folder" }
         return folder.name == nil ? "cable.connector" : "folder"
@@ -193,12 +218,13 @@ struct CameraImportView: View {
     }
 
     private var resultHint: String {
-        if state.supportedFiles == 0 { return "Check the folder for ARW, DNG, JPEG or HEIF files." }
+        if state.total == 0, state.rawFiles == 0 { return "Choose a folder with ARW or DNG originals. JPEGs work as companions." }
+        if state.skipped > 0 { return "Canceled shots stay on the camera. Scan again to start a new job." }
         if state.total == 0 { return "Muffly has already reviewed every supported shot here." }
         if state.picked == 0 {
-            return state.failed > 0 ? "Check the failed files in Activity and retry." : "No shot passed the quality check."
+            return "Codex didn’t choose a frame from these bursts."
         }
-        return sample ? "Preview only. Nothing was added to Photos." : "Find your edited JPEGs in Photos under Recently Saved."
+        return model.previewOnly ? "Sample only. No uploads or changes to Photos." : "Find your edited JPEGs in Photos under Recently Saved."
     }
 
     private var delayHint: String {
@@ -208,6 +234,9 @@ struct CameraImportView: View {
         if model.waiting { return "If the card is visible in Files, select its folder again." }
         if state.stage == .connecting || state.stage == .transferring || state.stage == .reading {
             return "The camera may still be busy. Check its power and USB connection."
+        }
+        if [.selecting, .developing, .queued].contains(state.stage) {
+            return "Still checking the server every three seconds. You can reopen Muffly to resume."
         }
         return "This step is taking longer than usual. You can stop and retry."
     }
@@ -287,9 +316,9 @@ struct CameraImportView: View {
             if state.stage != .preparing {
                 if state.total > 0 {
                     HStack {
-                        Text("\(state.reviewed) of \(state.total) reviewed")
+                        Text("\(state.reviewed) of \(state.total) \(state.skipped > 0 ? "processed" : "reviewed")")
                         Spacer()
-                        Text("\(state.picked) \(sample ? "picked" : "saved")").bold()
+                        Text("\(state.picked) \(model.previewOnly ? "picked" : "saved")").bold()
                     }
                     .font(.subheadline.monospacedDigit())
                     if !complete {
@@ -298,9 +327,9 @@ struct CameraImportView: View {
                     }
                 }
                 row("Already reviewed", String(state.knownShots), "clock.arrow.circlepath")
-                if state.rawCount > 0 { row("RAW edits", String(state.rawCount), "camera.aperture") }
+                if state.pending > 0 { row("Bursts remaining", String(state.pending), "tray.full") }
             }
-            row("Supported files", String(state.supportedFiles), "doc.on.doc")
+            if state.sourceName != "Saved queue" { row("RAW files", String(state.rawFiles), "doc.on.doc") }
         }
         .padding(16).background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 16))
     }
@@ -313,7 +342,10 @@ struct CameraImportView: View {
 
     private var actions: some View {
         VStack(spacing: 6) {
-            if working {
+            if model.needsSignIn {
+                Button("Sign in") { accountPresented = true }.buttonStyle(ImportButton())
+                Button("Try sample import") { model.start(.sample) }
+            } else if working {
                 Button(model.isStopping ? "Stopping…" : "Stop import") { model.stop() }
                     .buttonStyle(ImportButton()).disabled(model.isStopping)
             } else {
@@ -323,6 +355,9 @@ struct CameraImportView: View {
                     }.buttonStyle(ImportButton())
                 }
                 if model.waiting {
+                    if model.cardHint != nil {
+                        Button("Cancel this burst") { cancelPresented = true }
+                    }
                     Button { folderPresented = true } label: {
                         Label(folder.name == nil ? "Import a folder" : "Reconnect folder", systemImage: "folder")
                     }.buttonStyle(ImportButton())
@@ -336,15 +371,21 @@ struct CameraImportView: View {
                     }
                 } else {
                     Button(primaryAction) {
-                        if model.error != nil || state.failed > 0 { model.start(model.input) }
-                        else { model.start(.camera) }
+                        if sample && model.error != nil { model.start(.sample) }
+                        else if model.error != nil {
+                            model.start(.camera, recovery: state.stage == .failed ? .retry : nil)
+                        } else { model.start(.camera) }
                     }.buttonStyle(ImportButton())
+                    if model.error != nil, state.pending > 0, !sample,
+                       ![.confirming, .recording, .saving].contains(state.stage) {
+                        Button("Cancel this burst") { cancelPresented = true }
+                    }
                     HStack {
-                        Button("Import a folder") { folderPresented = true }
+                        if model.signedIn { Button("Import a folder") { folderPresented = true } }
                         Spacer()
                         if model.input == .camera {
                             Button("Try sample import") { model.start(.sample) }
-                        } else if model.error != nil || state.failed > 0 {
+                        } else if model.error != nil {
                             Button("Back to camera") { model.start(.camera) }
                         }
                     }
@@ -357,7 +398,6 @@ struct CameraImportView: View {
 
     private var primaryAction: String {
         if model.error != nil { return model.stopped ? "Start again" : "Try again" }
-        if state.failed > 0 { return "Retry failed shots" }
         return sample ? "Done" : "Check for new shots"
     }
 }

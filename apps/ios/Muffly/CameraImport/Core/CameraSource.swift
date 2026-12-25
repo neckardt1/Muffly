@@ -1,6 +1,6 @@
 import Foundation
 
-struct CameraFile: Sendable {
+struct CameraFile: Codable, Sendable {
     let id: String
     let name: String
     let folder: String
@@ -38,18 +38,6 @@ protocol CameraSource: AnyObject {
 extension CameraSource {
     func connect() async throws -> CameraCatalog { try await connect(skippingMetadataFor: []) }
     func preview(_ file: CameraFile, to directory: URL) async throws -> URL? { nil }
-}
-
-struct PhotoAnalysis: Sendable {
-    let score: Double
-    let isUtility: Bool
-    let thumbnail: Data
-    let usedFallback: Bool
-}
-
-protocol ImageProcessing: Sendable {
-    func analyze(_ url: URL) async throws -> PhotoAnalysis
-    func develop(_ url: URL, to destination: URL) async throws
 }
 
 protocol PhotoDestination: Sendable {

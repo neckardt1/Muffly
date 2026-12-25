@@ -18,15 +18,39 @@ final class ImportModel {
     private(set) var stopped = false
     private var task: Task<Void, Never>?
     private var runID = UUID()
-    private let processor = PhotoProcessor()
-    let cameraFolder: CameraFolder
+    let account = PhotoAccount()
+    private(set) var cameraFolder: CameraFolder
+    private let testService: PhotoService?
+    private let root: URL
+    private(set) var cardHint: String?
+    var signedIn: Bool { account.userID != nil || testService != nil }
+    var needsSignIn: Bool { !signedIn && input != .sample }
+    var previewOnly: Bool {
+        #if targetEnvironment(simulator)
+        if ProcessInfo.processInfo.arguments.contains("-SampleSave") { return false }
+        #endif
+        return input == .sample
+    }
 
-    init(cameraFolder: CameraFolder? = nil) {
-        self.cameraFolder = cameraFolder ?? CameraFolder()
+    init(cameraFolder: CameraFolder? = nil, service: PhotoService? = nil,
+         root: URL = URL.applicationSupportDirectory.appendingPathComponent("Photography")) {
+        self.root = root
+        testService = service
+        self.cameraFolder = cameraFolder ?? CameraFolder(owner: account.userID)
+    }
+
+    func accountChanged() {
+        task?.cancel()
+        runID = UUID()
+        UIApplication.shared.isIdleTimerDisabled = false
+        isRunning = false
+        cameraFolder = CameraFolder(owner: account.userID)
+        activity = ImportActivity()
+        start(.camera)
     }
 
     var waiting: Bool {
-        guard input == .camera, progress.stage == .connecting, error == nil else { return false }
+        guard signedIn, input == .camera, progress.stage == .connecting, error == nil else { return false }
         switch activity.source {
         case .opening, .cataloging, .scanning: return false
         default: return true
@@ -34,6 +58,7 @@ final class ImportModel {
     }
 
     var title: String {
+        if needsSignIn { return "Sign in to import" }
         if isStopping { return "Stopping import" }
         if stopped { return "Import stopped" }
         if error != nil { return "Import paused" }
@@ -46,11 +71,11 @@ final class ImportModel {
             }
         }
         if progress.stage == .finished {
-            if progress.supportedFiles == 0 { return "No supported photos" }
+            if progress.total == 0 && progress.rawFiles == 0 { return "No RAW photos" }
             if progress.total == 0 { return "Up to date" }
-            if progress.picked == 0 { return input == .sample ? "No picks" : "No photos saved" }
+            if progress.picked == 0 { return previewOnly ? "No picks" : "No photos saved" }
             let count = progress.picked
-            return "\(count) \(count == 1 ? "photo" : "photos") " + (input == .sample ? "picked" : "saved")
+            return "\(count) \(count == 1 ? "photo" : "photos") " + (previewOnly ? "picked" : "saved")
         }
         return activity.source?.title ?? progress.operation
     }
@@ -68,8 +93,8 @@ final class ImportModel {
         guard !isRunning, ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
         #if targetEnvironment(simulator)
         // Keep the results visible when coming back from the simulated Photos app.
-        guard cameraFolder.name != nil || progress.stage != .finished else { return }
-        if ProcessInfo.processInfo.arguments.contains("-SamplePreview") {
+        guard input != .sample || progress.stage != .finished else { return }
+        if ProcessInfo.processInfo.arguments.contains("-SamplePreview") || ProcessInfo.processInfo.arguments.contains("-SampleSave") {
             start(.sample)
             return
         }
@@ -90,7 +115,7 @@ final class ImportModel {
     // SwiftUI cancels this task when the app leaves the foreground or the picker opens.
     // A card may mount several seconds after the phone notices a USB connection.
     func watchFolder() async {
-        while !Task.isCancelled, cameraFolder.name != nil {
+        while !Task.isCancelled, signedIn, cameraFolder.name != nil {
             if !isRunning, input != .sample {
                 let previous = cameraFolder.availability
                 let id = runID
@@ -112,7 +137,7 @@ final class ImportModel {
         }
     }
 
-    func start(_ input: Input, restored: Bool = false) {
+    func start(_ input: Input, restored: Bool = false, recovery: CameraImport.Recovery? = nil) {
         guard !isRunning || waiting else { return }
         let previous = task
         previous?.cancel()
@@ -125,12 +150,11 @@ final class ImportModel {
         stopped = false
         isStopping = false
         progress = ImportProgress()
-        // Use one path per card. USB and Files have different identifiers for the same photo.
-        if input == .camera, let name = cameraFolder.name {
-            activity.begin("Watching saved folder · " + name)
-            cameraFolder.rearm()
+        cardHint = nil
+        if needsSignIn {
             isRunning = false
             task = nil
+            activity.finish("Sign in to resume your private import queue")
             return
         }
         switch input {
@@ -140,13 +164,6 @@ final class ImportModel {
             progress.sourceName = url.lastPathComponent
             activity.begin((restored ? "Reopened " : "Selected ") + url.lastPathComponent)
         }
-        #if targetEnvironment(simulator)
-        if input == .camera && ProcessInfo.processInfo.arguments.contains("-WaitForCamera") {
-            activity.receive(.browsing)
-            isRunning = false
-            return
-        }
-        #endif
         isRunning = true
         task = Task {
             // Finish closing any open USB session before starting another import.
@@ -167,25 +184,7 @@ final class ImportModel {
                     if !restored { await cameraFolder.remember(url) }
                     try Task.checkCancellation()
                 }
-                let history: ImportHistory
-                if input == .sample {
-                    history = try ImportHistory()
-                } else {
-                    let root = try FileManager.default.url(
-                        for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
-                    )
-                    history = try ImportHistory(url: root.appendingPathComponent("imports.sqlite"))
-                }
-                let pipeline = CameraImport(
-                    processor: processor, destination: input == .sample ? nil : PhotoLibrary(), history: history
-                )
-                _ = try await pipeline.run(source: source(for: input, run: id)) { state in
-                    // A write to Photos can finish between Stop and cancellation.
-                    guard id == runID else { return }
-                    activity.update(from: progress, to: state, preview: input == .sample)
-                    UIApplication.shared.isIdleTimerDisabled = state.stage != .finished
-                    progress = state
-                }
+                try await run(input, id: id, recovery: recovery)
             } catch {
                 guard id == runID else { return }
                 if Task.isCancelled {
@@ -210,6 +209,57 @@ final class ImportModel {
         }
     }
 
+    private func run(_ input: Input, id: UUID, recovery: CameraImport.Recovery?) async throws {
+        let sample = input == .sample
+        let service: PhotoService
+        if sample {
+            service = SimulatedPhotoService()
+        } else if let testService {
+            service = testService
+        } else {
+            guard let owner = account.userID else { throw PhotoAccount.Failure.expired }
+            service = SupabasePhotoService(userID: owner) { [account] refresh in
+                try await account.token(for: owner, forceRefresh: refresh)
+            }
+        }
+
+        let history = try ImportHistory(root: sample ? FileManager.default.temporaryDirectory : root,
+                                        owner: service.userID)
+        defer { if sample { try? FileManager.default.removeItem(at: history.directory) } }
+        let pipeline = CameraImport(service: service, destination: previewOnly ? nil : PhotoLibrary(), history: history,
+                                    pollInterval: sample ? .milliseconds(650) : .seconds(3))
+        let report: (ImportProgress) -> Void = { [self] state in
+            guard id == runID else { return }
+            activity.update(from: progress, to: state, preview: previewOnly)
+            UIApplication.shared.isIdleTimerDisabled = ![.finished, .offline].contains(state.stage)
+            progress = state
+        }
+
+        // A finished JPEG or lost receipt should never have to wait for the card to mount.
+        if input == .camera {
+            do {
+                let result = try await pipeline.run(source: nil, recovery: recovery, update: report)
+                if result.stage == .finished { return }
+            } catch ImportFailure.needsCard(let file) {
+                cardHint = "Reconnect the original card for " + file + "."
+                activity.record(cardHint ?? "")
+            }
+            try Task.checkCancellation()
+            progress.stage = .connecting
+            UIApplication.shared.isIdleTimerDisabled = false
+            if let name = cameraFolder.name {
+                activity.record("Watching saved folder · " + name)
+                cameraFolder.rearm()
+                return
+            }
+            #if targetEnvironment(simulator)
+            activity.receive(.browsing)
+            return
+            #endif
+        }
+        _ = try await pipeline.run(source: source(for: input, run: id), update: report)
+    }
+
     func stop() {
         isStopping = true
         activity.record("Stop requested")
@@ -224,11 +274,7 @@ final class ImportModel {
         }
         switch input {
         case .camera:
-            #if targetEnvironment(simulator)
-            return SimulatedCameraSource()
-            #else
             return USBCameraSource(onActivity: report)
-            #endif
         case .folder(let directory): return FolderSource(directory: directory, onActivity: report)
         case .sample: return SimulatedCameraSource()
         }
