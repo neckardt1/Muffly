@@ -7,7 +7,9 @@ struct MufflyIntro: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var started = false
+    @State private var muted = false
     @State private var player: AVAudioPlayer?
+    @State private var previousAudio: (AVAudioSession.Category, AVAudioSession.Mode, AVAudioSession.CategoryOptions)?
     let finish: () -> Void
 
     static func shouldPlay() -> Bool {
@@ -16,8 +18,8 @@ struct MufflyIntro: View {
         if args.contains("-SamplePreview") || args.contains("-SampleSave") { return false }
         #endif
 
-        // Consume this particular joke even on skip, interruption or Reduce Motion.
-        let key = "hasSeenMuffinRave"
+        // Consume this particular joke even on interruption or Reduce Motion.
+        let key = "hasSeenMuffinArmageddon"
         guard !UserDefaults.standard.bool(forKey: key) else { return false }
         UserDefaults.standard.set(true, forKey: key)
         return !UIAccessibility.isReduceMotionEnabled
@@ -30,41 +32,56 @@ struct MufflyIntro: View {
                 if ready { started = true } else { finish() }
             }
             .ignoresSafeArea()
-            .allowsHitTesting(false)
             .accessibilityHidden(true)
 
-            Button("Skip", action: finish)
-                .buttonStyle(.borderedProminent)
-                .tint(.black.opacity(0.75))
-                .controlSize(.large)
-                .padding()
-                .accessibilityLabel("Skip Muffly intro")
+            Button(muted ? "Unmute" : "Mute") {
+                muted.toggle()
+                player?.volume = muted ? 0 : 1
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.black.opacity(0.75))
+            .controlSize(.large)
+            .padding()
         }
         .task(id: started) {
-            if started { playCue() }
+            if started && !Task.isCancelled { playCue() }
             // Fail open if the web content process never starts.
-            try? await Task.sleep(for: .seconds(started ? 10 : 3))
+            try? await Task.sleep(for: .seconds(started ? 56 * 60.0 / 204 : 3))
             if !Task.isCancelled { finish() }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { finish() }
         }
         .onChange(of: reduceMotion) { if reduceMotion { finish() } }
-        .onDisappear { player?.stop() }
+        .onDisappear { stopCue() }
     }
 
     private func playCue() {
         let session = AVAudioSession.sharedInstance()
-        guard !session.isOtherAudioPlaying,
-              let url = Bundle.main.url(forResource: "MufflyIntro", withExtension: "m4a") else { return }
+        guard let url = Bundle.main.url(forResource: "MufflyIntro", withExtension: "m4a") else { return }
+        let previous = (session.category, session.mode, session.categoryOptions)
         do {
-            try session.setCategory(.ambient)
-            player = try AVAudioPlayer(contentsOf: url)
-            player?.volume = 0.65
-            player?.play()
+            // Use media volume even in Silent Mode, without pausing other apps.
+            try session.setCategory(.playback, mode: .default, options: .mixWithOthers)
+            previousAudio = previous
+            try session.setActive(true)
+            let cue = try AVAudioPlayer(contentsOf: url)
+            cue.volume = muted ? 0 : 1
+            player = cue
+            if !cue.play() { stopCue() }
         } catch {
-            // The animation can play silently.
+            stopCue()
         }
+    }
+
+    private func stopCue() {
+        player?.stop()
+        player = nil
+        guard let (category, mode, options) = previousAudio else { return }
+        previousAudio = nil
+        let session = AVAudioSession.sharedInstance()
+        try? session.setActive(false, options: .notifyOthersOnDeactivation)
+        try? session.setCategory(category, mode: mode, options: options)
     }
 }
 
@@ -76,6 +93,7 @@ private struct MuffinScene: UIViewRepresentable {
     func makeUIView(context: Context) -> WKWebView {
         let view = WKWebView()
         view.isOpaque = false
+        view.scrollView.isScrollEnabled = false
         view.navigationDelegate = context.coordinator
         if let url = Bundle.main.url(forResource: "MufflyIntro", withExtension: "html") {
             view.loadFileURL(url, allowingReadAccessTo: url)
