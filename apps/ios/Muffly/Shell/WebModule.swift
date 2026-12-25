@@ -7,7 +7,7 @@ enum ModuleSite {
     static func trusted(_ url: URL?) -> Bool {
         guard let url, url.scheme == "https", url.host == host, url.port == nil || url.port == 443,
               url.user == nil, url.password == nil else { return false }
-        return ["/", "/tasks", "/recall", "/audiobooks", "/sites", "/profile", "/settings/sharing"].contains(url.path)
+        return ["/", "/tasks", "/recall", "/audiobooks", "/nounly", "/sites", "/profile", "/settings/sharing"].contains(url.path)
             || url.path.hasPrefix("/sites/")
     }
 
@@ -97,7 +97,7 @@ private struct ModulePage: UIViewRepresentable {
             guard let frame = action.targetFrame else { return .cancel }
             let url = action.request.url
             if !frame.isMainFrame {
-                // Sites renders private HTML in a scriptless sandboxed srcdoc.
+                // Sites and Nounly use sandboxed srcdoc. Native session replies require the main frame.
                 return ["about:srcdoc", "about:blank"].contains(url?.absoluteString ?? "") ? .allow : .cancel
             }
             return ModuleSite.trusted(url) ? .allow : .cancel
