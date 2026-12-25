@@ -1,14 +1,14 @@
 import SwiftUI
 
 struct PhotoStrip: View {
-    let previews: [Data]
+    let previews: [PickPreview]
     @Binding var index: Int
 
     var body: some View {
         VStack(spacing: 12) {
             TabView(selection: $index) {
                 ForEach(previews.indices, id: \.self) { position in
-                    if let image = UIImage(data: previews[position]) {
+                    if let image = UIImage(data: previews[position].data) {
                         Image(uiImage: image).resizable().scaledToFit()
                             .accessibilityLabel("Pick \(position + 1) of \(previews.count)")
                             .tag(position)
@@ -19,11 +19,14 @@ struct PhotoStrip: View {
             .aspectRatio(1.5, contentMode: .fit)
             .clipShape(RoundedRectangle(cornerRadius: 18))
 
+            if previews.indices.contains(index), let frame = previews[index].selection {
+                Text(frame.label).font(.subheadline.weight(.semibold)).monospacedDigit()
+            }
             if previews.count > 1 {
                 ScrollView(.horizontal) {
                     HStack(spacing: 6) {
                         ForEach(previews.indices, id: \.self) { position in
-                            if let image = UIImage(data: previews[position]) {
+                            if let image = UIImage(data: previews[position].data) {
                                 Button {
                                     withAnimation { index = position }
                                 } label: {

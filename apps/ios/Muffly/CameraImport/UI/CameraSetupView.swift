@@ -28,9 +28,10 @@ struct CameraSetupView: View {
                 }
                 Section("How Muffly picks photos") {
                     Text("Shoot ARW or DNG. A matching JPEG helps Muffly make a preview. Standalone JPEGs are skipped.")
-                    Text("Each burst covers up to three seconds and 20 shots. Codex sees small previews without camera metadata. Only the chosen RAW, with its metadata, goes to the server for editing in darktable.")
+                    Text("Each burst covers up to three seconds and 20 shots. Codex sees small previews without camera metadata. Codex ranks distinct moments and chooses which to save automatically.")
+                    Text("Review suggestions whenever you like. Keep sends that RAW for editing. Dismiss removes only the local preview. Scores are out of ten and rank is within the burst.")
                     Text("Muffly saves the returned JPEG with its capture date. After a save or rejection the server clears the files. Your camera originals stay untouched.")
-                    Text("Offline work stays queued under your account. Reopen Muffly to resume. Keep the card connected until the selected RAW has been sent.")
+                    Text("Offline work stays queued under your account. Reopen Muffly to resume. Keep the card connected until the selected RAWs have been sent.")
                 }
             }
             .navigationTitle("Camera setup")

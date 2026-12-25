@@ -4,6 +4,7 @@ import Foundation
 protocol PhotoService: AnyObject {
     var userID: UUID { get }
     func begin(job: UUID, formats: [String]) async throws -> PhotoStatus
+    func keep(job: UUID, pick: Int) async throws -> PhotoStatus
     func status(job: UUID) async throws -> PhotoStatus
     func action(job: UUID, action: PhotoAction) async throws -> PhotoStatus
     func uploadPreview(_ data: Data, job: UUID, index: Int) async throws
@@ -15,9 +16,16 @@ enum PhotoAction: String, Codable, Sendable {
     case saved, retry, cancelled
 }
 
+struct PhotoChoice: Codable, Sendable, Equatable {
+    let pick: Int
+    let score: Int
+    let auto: Bool
+    let job: UUID
+}
+
 struct PhotoStatus: Codable, Sendable {
     enum Stage: String, Codable, Sendable {
-        case previews, selecting, rejected, needRaw = "need_raw", developing, ready, failed, saved, cancelled
+        case previews, selecting, ranked, rejected, needRaw = "need_raw", developing, ready, failed, saved, cancelled
     }
 
     let stage: Stage
@@ -26,15 +34,17 @@ struct PhotoStatus: Codable, Sendable {
     let raw: String?
     let result: String?
     let detail: String?
+    let choices: [PhotoChoice]?
 
     init(stage: Stage, pick: Int? = nil, missing: [Int] = [], raw: String? = nil,
-         result: String? = nil, detail: String? = nil) {
+         result: String? = nil, detail: String? = nil, choices: [PhotoChoice]? = nil) {
         self.stage = stage
         self.pick = pick
         self.missing = missing
         self.raw = raw
         self.result = result
         self.detail = detail
+        self.choices = choices
     }
 }
 
@@ -79,7 +89,11 @@ final class SupabasePhotoService: PhotoService {
         guard (1...20).contains(formats.count), formats.allSatisfy({ $0 == "arw" || $0 == "dng" }) else {
             throw PhotoServiceError.invalidPreview
         }
-        return try await rpc("begin", job: job, parameters: ["p_formats": formats])
+        return try await rpc("begin_ranked", job: job, parameters: ["p_formats": formats])
+    }
+
+    func keep(job: UUID, pick: Int) async throws -> PhotoStatus {
+        try await rpc("keep", job: job, parameters: ["p_pick": pick])
     }
 
     func status(job: UUID) async throws -> PhotoStatus {

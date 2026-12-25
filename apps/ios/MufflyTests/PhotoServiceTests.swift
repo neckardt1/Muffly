@@ -4,7 +4,10 @@ import Testing
 
 private let owner = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
 private let burst = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+private let keeper = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+private let suggestion = "dddddddd-dddd-dddd-dddd-dddddddddddd"
 private let object = "\(owner)/\(burst)"
+private let child = "\(owner)/\(keeper)"
 private let jpeg = Data([0xff, 0xd8, 0xff, 0xd9])
 
 @MainActor
@@ -28,21 +31,38 @@ struct PhotoServiceTests {
         #expect(calls == [false, true])
         #expect(status.stage == .previews)
         #expect(status.missing == [1])
+        #expect(status.choices == [])
     }
 
-    @Test func usesPrivateBucketAndAuthenticatedResult() async throws {
-        let client = service()
-        try await client.uploadPreview(jpeg, job: job, index: 1)
-        let status = try await client.status(job: job)
+    @Test func decodesLegacySinglePickWithoutChoices() throws {
+        let data = Data(#"{"stage":"need_raw","missing":[],"pick":1,"raw":"\#(object)/raw/1.dng"}"#.utf8)
+        let status = try JSONDecoder().decode(PhotoStatus.self, from: data)
         #expect(status.stage == .needRaw)
         #expect(status.pick == 1)
+        #expect(status.choices == nil)
+    }
+
+    @Test func keepsOriginalBurstIndexAndUsesChildJobForPrivateStorageAndSave() async throws {
+        let client = service()
+        try await client.uploadPreview(jpeg, job: job, index: 1)
+        let ranked = try await client.status(job: job)
+        #expect(ranked.stage == .ranked)
+        #expect(ranked.choices == [
+            PhotoChoice(pick: 1, score: 9, auto: true, job: UUID(uuidString: keeper)!),
+            PhotoChoice(pick: 0, score: 8, auto: false, job: UUID(uuidString: suggestion)!)
+        ])
+        let choice = try #require(ranked.choices?.first)
+        let status = try await client.keep(job: job, pick: choice.pick)
+        #expect(status.stage == .needRaw)
+        #expect(status.pick == 0)
+        #expect(status.choices == nil)
         let file = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: file) }
         try Data("raw bytes".utf8).write(to: file)
         try await client.uploadRAW(file, path: #require(status.raw))
-        try await client.download(path: "\(object)/result.jpg", to: file)
+        try await client.download(path: "\(child)/result.jpg", to: file)
         #expect(try Data(contentsOf: file) == jpeg)
-        let saved = try await client.action(job: job, action: .saved)
+        let saved = try await client.action(job: choice.job, action: .saved)
         #expect(saved.stage == .saved)
     }
 
@@ -116,19 +136,26 @@ private final class PhotoProtocol: URLProtocol {
         default: return respond(403)
         }
         switch (request.httpMethod, request.url?.path) {
-        case ("POST", "/rest/v1/rpc/photo_begin") where matches(["p_job": burst, "p_formats": ["arw", "dng"]]):
-            respond(200, #"{"stage":"previews","missing":[1]}"#)
+        case ("POST", "/rest/v1/rpc/photo_begin_ranked") where matches(["p_job": burst, "p_formats": ["arw", "dng"]]):
+            respond(200, #"{"stage":"previews","missing":[1],"choices":[]}"#)
         case ("POST", "/rest/v1/rpc/photo_status") where matches(["p_job": burst]):
-            respond(200, #"{"stage":"need_raw","missing":[],"pick":1,"raw":"\#(object)/raw/1.dng"}"#)
-        case ("POST", "/rest/v1/rpc/photo_action") where matches(["p_job": burst, "p_action": "saved"]):
+            respond(200, #"""
+            {"stage":"ranked","missing":[],"choices":[
+                {"pick":1,"score":9,"auto":true,"job":"\#(keeper)"},
+                {"pick":0,"score":8,"auto":false,"job":"\#(suggestion)"}
+            ]}
+            """#)
+        case ("POST", "/rest/v1/rpc/photo_keep") where matches(["p_job": burst, "p_pick": 1]):
+            respond(200, #"{"stage":"need_raw","missing":[],"pick":0,"raw":"\#(child)/raw/0.dng","choices":null}"#)
+        case ("POST", "/rest/v1/rpc/photo_action") where matches(["p_job": keeper, "p_action": "saved"]):
             respond(200, #"{"stage":"saved","missing":[]}"#)
         case ("POST", "/storage/v1/object/photos/\(object)/preview/1.jpg")
             where request.value(forHTTPHeaderField: "Content-Type") == "image/jpeg" && body() == jpeg:
             respond(200)
-        case ("POST", "/storage/v1/object/photos/\(object)/raw/1.dng")
+        case ("POST", "/storage/v1/object/photos/\(child)/raw/0.dng")
             where request.value(forHTTPHeaderField: "Content-Type") == "application/octet-stream":
             respond(200)
-        case ("GET", "/storage/v1/object/authenticated/photos/\(object)/result.jpg"):
+        case ("GET", "/storage/v1/object/authenticated/photos/\(child)/result.jpg"):
             respond(200, image: jpeg)
         default:
             respond(422)

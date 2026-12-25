@@ -1,0 +1,119 @@
+import Foundation
+import Testing
+@testable import Muffly
+
+struct RankHistoryTests {
+    private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    private let owner = UUID()
+
+    private func burst(_ start: Int) -> PhotoJob {
+        PhotoJob(shots: (0..<4).map { index in
+            let name = "\(start - index).ARW"
+            return Shot(original: CameraFile(id: name, name: name, folder: "test", byteCount: 1,
+                                             capturedAt: Date(timeIntervalSince1970: Double(start - index))),
+                        companion: nil)
+        }, started: true)
+    }
+
+    private func cache(_ job: PhotoJob, in history: ImportHistory, picks: [Int]) throws -> URL {
+        let folder = history.directory.appendingPathComponent(job.id.uuidString.lowercased())
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for pick in picks {
+            try Data([UInt8(pick)]).write(to: folder.appendingPathComponent("\(pick).jpg"))
+        }
+        return folder
+    }
+
+    @Test func oldManifestsResumeAndAutoChoicesStayAheadOfFreshBursts() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let legacy = #"{"id":"044e73bc-db13-4980-9228-a3765132c470","shots":[],"started":true,"saved":true}"#
+        let saved = try JSONDecoder().decode(PhotoJob.self, from: Data(legacy.utf8))
+        #expect(saved.selection == nil && saved.saved)
+        let db = try ImportHistory(root: root, owner: owner)
+        let job = burst(100)
+        let fresh = PhotoJob(shots: burst(50).shots)
+        try await db.enqueue([saved, job, fresh])
+        let choices = [PhotoChoice(pick: 3, score: 7, auto: true, job: UUID()),
+                       PhotoChoice(pick: 1, score: 7, auto: true, job: UUID())]
+        let children = try await db.rank(job, choices: choices)
+        #expect(children.map(\.id) == choices.map(\.job))
+        #expect(children.map(\.ids) == [job.shots[3].ids, job.shots[1].ids])
+        let resumed = try ImportHistory(root: root, owner: owner)
+        let queue = try await resumed.pending()
+        #expect(queue.map(\.id) == [saved.id, choices[0].job, choices[1].job, fresh.id])
+        #expect(queue.compactMap(\.selection?.rank) == [1, 2])
+        #expect(try await resumed.processed() == Set(job.ids))
+        let first = try #require(children.first)
+        let again = PhotoChoice(pick: 0, score: 10, auto: true, job: UUID())
+        await #expect(throws: PhotoServiceError.self) { try await db.rank(first, choices: [again]) }
+        let collision = PhotoChoice(pick: 0, score: 10, auto: true, job: saved.id)
+        await #expect(throws: PhotoServiceError.self) { try await db.rank(fresh, choices: [collision]) }
+        #expect(try await db.pending().first?.saved == true)
+    }
+
+    @Test func suggestionsArePrivateOrderedAndDecisionsSurviveRepeatedTaps() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try ImportHistory(root: root, owner: owner)
+        let job = burst(100)
+        let older = burst(50)
+        try await db.enqueue([job, older])
+        for parent in [job, older] {
+            let folder = try cache(parent, in: db, picks: [2, 0])
+            let choices = [PhotoChoice(pick: 2, score: 8, auto: false, job: UUID()),
+                           PhotoChoice(pick: 0, score: 7, auto: false, job: UUID())]
+            #expect(try await db.rank(parent, choices: choices).isEmpty)
+            try FileManager.default.removeItem(at: folder)
+        }
+        let resumed = try ImportHistory(root: root, owner: owner)
+        #expect(try await resumed.pending().isEmpty)
+        let options = try await resumed.suggestions()
+        #expect(options.map(\.frame.parent) == [job.id, job.id, older.id, older.id])
+        #expect(options.map(\.frame.rank) == [1, 2, 1, 2])
+        let first = try #require(options.first)
+        let last = try #require(options.last)
+        let other = try ImportHistory(root: root, owner: UUID())
+        #expect(try await other.suggestions().isEmpty)
+        try await other.decide(first.id, keep: true)
+        #expect(try await other.pending().isEmpty)
+        #expect(try Data(contentsOf: first.preview) == Data([2]))
+        try await resumed.decide(first.id, keep: true)
+        try await resumed.decide(last.id, keep: false)
+        try await resumed.decide(last.id, keep: true)
+        var child = try #require(try await db.pending().first)
+        #expect(child.selection?.choice == first.frame.choice)
+        #expect(child.shots.first?.date == job.shots[2].date)
+        child.started = true
+        child.saved = true
+        try await db.store(child)
+        try await db.decide(first.id, keep: true)
+        try await db.decide(first.id, keep: false)
+        #expect(try await db.pending().map(\.saved) == [true])
+        #expect(try await db.suggestions().count == 2)
+        #expect(!FileManager.default.fileExists(atPath: first.preview.path))
+        #expect(!FileManager.default.fileExists(atPath: last.preview.path))
+    }
+
+    @Test func malformedRanksAndInterruptedCopiesLeaveTheEntireBurstRecoverable() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try ImportHistory(root: root, owner: owner)
+        let job = burst(100)
+        try await db.enqueue([job])
+        let auto = PhotoChoice(pick: 0, score: 10, auto: true, job: UUID())
+        for bad in [PhotoChoice(pick: 0, score: 9, auto: true, job: UUID()),
+                    PhotoChoice(pick: 1, score: 9, auto: true, job: auto.job),
+                    PhotoChoice(pick: 1, score: 9, auto: true, job: job.id),
+                    PhotoChoice(pick: 4, score: 9, auto: true, job: UUID()),
+                    PhotoChoice(pick: 1, score: 0, auto: true, job: UUID())] {
+            await #expect(throws: PhotoServiceError.self) { try await db.rank(job, choices: [auto, bad]) }
+        }
+        _ = try cache(job, in: db, picks: [1])
+        let optional = PhotoChoice(pick: 1, score: 9, auto: false, job: UUID())
+        let missing = PhotoChoice(pick: 2, score: 8, auto: false, job: UUID())
+        await #expect(throws: (any Error).self) { try await db.rank(job, choices: [auto, optional, missing]) }
+        #expect(try await db.pending().map(\.id) == [job.id])
+        #expect(try await db.suggestions().isEmpty)
+        #expect(try await db.processed().isEmpty)
+        let files = try FileManager.default.contentsOfDirectory(atPath: db.directory.path)
+        #expect(!files.contains { $0.hasSuffix(".jpg") })
+    }
+}

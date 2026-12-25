@@ -19,8 +19,16 @@ The [photo API](../backend/photos/README.md) handles selection and editing. The 
 
 - The manifest contains an opaque job ID and ordered RAW formats. Filenames, folder paths and capture dates stay on the phone.
 - The phone creates upright JPEG previews up to 1024 pixels and 2 MiB using camera thumbnails, companions or embedded previews. Camera metadata is stripped. Without a usable preview, include the matching JPEG.
-- Codex can reject a burst or pick one shot. Only the selected original, including its metadata, goes to private storage (50 MiB maximum). The server runs darktable and Codex reviews the render. There is no local RAW development path.
+- Codex can reject a burst, choose multiple automatic keepers and suggest other frames. Only automatic picks and frames you choose send an original, including its metadata, to private storage (50 MiB per RAW). The server runs darktable and Codex reviews the render. There is no local RAW development path.
 - The phone downloads and checks the returned JPEG. After PhotoKit confirms the save and the local history is updated, Muffly acknowledges it for server cleanup. Rejections and cancellations also trigger cleanup. Camera files stay untouched.
+
+## Reviewing suggestions
+
+Codex ranks the distinct moments in a burst and scores each out of ten. Its automatic picks go straight to editing, independent of score. Tap **Review suggestions** to see the others. **Keep & edit** queues that frame. **Dismiss** removes its local preview. Leave suggestions alone to decide later, even after importing another card.
+
+Suggestions live on this iPhone under the signed-in account. Keeping one later can require reconnecting the original card through the same Files folder or USB route. The phone records the burst as reviewed once the ranked choices are safely queued. Each keeper has its own save receipt.
+
+New bursts require the [ranked photo API](https://github.com/neckardt1/Muffly/pull/132). In-progress single-pick jobs continue from their previous status.
 
 ## Progress and recovery
 
@@ -28,11 +36,11 @@ Activity shows camera discovery, file transfers, preview counts, selection, proo
 
 The queue stores ordered manifests and the current burst's small previews on this iPhone, separately per account. Muffly checks server status before resending files. It retries network interruptions while active. **Stop import** pauses the queue. Reopen Muffly to resume, including downloads and receipts that no longer need the camera. Reconnect the same card when a preview or selected original is still needed.
 
-**Try again** retries a failed server job. **Cancel this burst** releases its remote files and leaves it eligible for a fresh scan. A failed Photos save stays queued. A lost server confirmation doesn't cause a second save. A crash between PhotoKit completing and the phone recording its receipt can still cause a duplicate.
+**Try again** retries a failed server job. **Cancel this burst** releases its remote files and leaves it eligible for a fresh scan. **Cancel this edit** drops just that ranked keeper. The reviewed burst stays in history. A failed Photos save stays queued. A lost server confirmation doesn't cause a second save. A crash between PhotoKit completing and the phone recording its receipt can still cause a duplicate.
 
 ## Test without a camera
 
-**Try sample import** runs a simulated three-shot burst and a scripted server using bundled illustrations and a synthetic DNG. It uses no account, network or Photos writes. The simulator launch argument `-SamplePreview` opens this flow directly. Use `-SampleSave` on the simulator to exercise a real PhotoKit save with the bundled sample.
+**Try sample import** runs a simulated three-shot burst and a scripted server using bundled illustrations and a synthetic DNG. It uses no account, network or Photos writes. The simulator launch argument `-SamplePreview` opens this flow with one automatic keeper and two suggestions. Add `-SampleReview` to open the suggestion list. Use `-SampleSave` on the simulator to exercise a real PhotoKit save with the bundled sample.
 
 Run Product → Test with an iPhone simulator selected, or from this directory run
 

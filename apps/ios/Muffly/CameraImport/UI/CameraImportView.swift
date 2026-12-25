@@ -9,6 +9,7 @@ struct CameraImportView: View {
     @State private var accountPresented = false
     @State private var cancelPresented = false
     @State private var setupPresented = false
+    @State private var reviewPresented = false
     @State private var activityPresented = false
     @State private var folderPresented = false
     @State private var folderError: String?
@@ -34,6 +35,30 @@ struct CameraImportView: View {
             VStack(alignment: .leading, spacing: 22) {
                 header
                 summary
+                if let error = model.reviewError { notice(error) }
+                if let first = model.suggestions.first {
+                    Button { reviewPresented = true } label: {
+                        HStack(spacing: 12) {
+                            if let image = UIImage(contentsOfFile: first.preview.path) {
+                                Image(uiImage: image).resizable().scaledToFill()
+                                    .frame(width: 64, height: 54).clipShape(RoundedRectangle(cornerRadius: 8))
+                                    .accessibilityHidden(true)
+                            }
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(model.suggestions.count == 1 ? "Review 1 suggestion" : "Review \(model.suggestions.count) suggestions")
+                                    .font(.headline)
+                                Text("Optional · " + first.frame.rating)
+                                    .foregroundStyle(.secondary).font(.subheadline)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right").foregroundStyle(accent)
+                        }
+                        .padding(12)
+                        .background(.white.opacity(0.075), in: RoundedRectangle(cornerRadius: 16))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!model.canDecide)
+                }
                 if folder.saveFailed {
                     notice("Muffly couldn’t remember this folder. Choose DCIM again to set up automatic import.")
                 }
@@ -66,11 +91,20 @@ struct CameraImportView: View {
         .preferredColorScheme(.dark)
         .tint(accent)
         .sheet(isPresented: $accountPresented) { PhotoAccountView(account: model.account) }
-        .onChange(of: model.account.userID) { model.accountChanged() }
-        .confirmationDialog("Cancel this burst?", isPresented: $cancelPresented, titleVisibility: .visible) {
-            Button("Cancel burst", role: .destructive) { model.start(.camera, recovery: .cancel) }
+        .sheet(isPresented: $reviewPresented) { SuggestionReview(model: model).tint(accent) }
+        .onChange(of: model.account.userID) {
+            reviewPresented = false
+            model.accountChanged()
+        }
+        #if targetEnvironment(simulator)
+        .onChange(of: model.suggestions.isEmpty) { _, empty in
+            if !empty && sample && ProcessInfo.processInfo.arguments.contains("-SampleReview") { reviewPresented = true }
+        }
+        #endif
+        .confirmationDialog(state.selected == nil ? "Cancel this burst?" : "Cancel this edit?", isPresented: $cancelPresented, titleVisibility: .visible) {
+            Button(state.selected == nil ? "Cancel burst" : "Cancel edit", role: .destructive) { model.start(.camera, recovery: .cancel) }
         } message: {
-            Text("The server will discard this burst. Your originals stay on the card and can be imported on a new scan.")
+            Text("The server will discard this work. Your camera originals stay untouched.")
         }
         .sheet(isPresented: $setupPresented) { CameraSetupView(model: model) }
         .sheet(isPresented: $activityPresented) { ActivityView(model: model) }
@@ -107,8 +141,8 @@ struct CameraImportView: View {
             if new == .connecting { previewIndex = 0 }
             if old == .authorizingPhotos { photos = PHPhotoLibrary.authorizationStatus(for: .addOnly) }
         }
-        .task(id: watchFolder) {
-            if watchFolder { await model.watchFolder() }
+        .task(id: watchFolder && !reviewPresented) {
+            if watchFolder && !reviewPresented { await model.watchFolder() }
         }
     }
 
@@ -166,7 +200,7 @@ struct CameraImportView: View {
                     .font(.largeTitle.bold()).tracking(-1)
                     .fixedSize(horizontal: false, vertical: true)
                 if model.needsSignIn {
-                    Text("Connect your Sony and sign in with your Neckardt Apps account. Codex compares small previews, then darktable edits only the selected RAW. Muffly saves the JPEG to Photos.").foregroundStyle(.secondary)
+                    Text("Connect your Sony and sign in with your Neckardt Apps account. Codex ranks small previews. Muffly saves automatic picks to Photos and lets you review other suggestions.").foregroundStyle(.secondary)
                 } else if let message = model.error {
                     Text(failedOperation).font(.subheadline.weight(.semibold)).foregroundStyle(.orange)
                     Text(message).foregroundStyle(.secondary)
@@ -219,8 +253,11 @@ struct CameraImportView: View {
 
     private var resultHint: String {
         if state.total == 0, state.rawFiles == 0 { return "Choose a folder with ARW or DNG originals. JPEGs work as companions." }
-        if state.skipped > 0 { return "Canceled shots stay on the camera. Scan again to start a new job." }
+        if state.skipped > 0 { return "Canceled shots stay on the camera." }
         if state.total == 0 { return "Muffly has already reviewed every supported shot here." }
+        if state.picked == 0 && state.suggestionsAdded > 0 {
+            return model.suggestions.isEmpty ? "All suggestions dismissed." : "No automatic picks. Keep any suggestions you like or continue importing."
+        }
         if state.picked == 0 {
             return "Codex didn’t choose a frame from these bursts."
         }
@@ -327,7 +364,7 @@ struct CameraImportView: View {
                     }
                 }
                 row("Already reviewed", String(state.knownShots), "clock.arrow.circlepath")
-                if state.pending > 0 { row("Bursts remaining", String(state.pending), "tray.full") }
+                if state.pending > 0 { row("Jobs remaining", String(state.pending), "tray.full") }
             }
             if state.sourceName != "Saved queue" { row("RAW files", String(state.rawFiles), "doc.on.doc") }
         }
@@ -356,7 +393,7 @@ struct CameraImportView: View {
                 }
                 if model.waiting {
                     if model.cardHint != nil {
-                        Button("Cancel this burst") { cancelPresented = true }
+                        Button(state.selected == nil ? "Cancel this burst" : "Cancel this edit") { cancelPresented = true }
                     }
                     Button { folderPresented = true } label: {
                         Label(folder.name == nil ? "Import a folder" : "Reconnect folder", systemImage: "folder")
@@ -378,7 +415,7 @@ struct CameraImportView: View {
                     }.buttonStyle(ImportButton())
                     if model.error != nil, state.pending > 0, !sample,
                        ![.confirming, .recording, .saving].contains(state.stage) {
-                        Button("Cancel this burst") { cancelPresented = true }
+                        Button(state.selected == nil ? "Cancel this burst" : "Cancel this edit") { cancelPresented = true }
                     }
                     HStack {
                         if model.signedIn { Button("Import a folder") { folderPresented = true } }

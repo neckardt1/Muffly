@@ -23,6 +23,11 @@ extension SourceActivity {
     }
 }
 
+extension RankedFrame {
+    var rating: String { "Rank \(rank) · \(choice.score)/10" }
+    var label: String { (choice.auto ? "Auto pick" : "Your pick") + " · " + rating }
+}
+
 extension ImportProgress {
     var operation: String {
         switch stage {
@@ -34,7 +39,7 @@ extension ImportProgress {
         case .checking: "Checking saved queue"
         case .uploadingPreview: "Sending previews"
         case .queued: "Waiting for the server"
-        case .selecting: "Codex is choosing"
+        case .selecting: "Codex is ranking"
         case .uploadingRAW: "Sending selected RAW"
         case .developing: "Editing in darktable"
         case .downloading: "Downloading JPEG"
@@ -50,9 +55,9 @@ extension ImportProgress {
 
     var item: String? {
         guard let filename else { return detail }
-        if let detail { return detail + " · " + filename }
-        guard fileBytes > 0 else { return filename }
-        return filename + " · " + ByteCountFormatter.string(fromByteCount: fileBytes, countStyle: .file)
+        let name = detail.map { $0 + " · " + filename } ?? filename
+        guard fileBytes > 0 else { return name }
+        return name + " · " + ByteCountFormatter.string(fromByteCount: fileBytes, countStyle: .file)
     }
 
     var counts: String {
@@ -110,6 +115,9 @@ struct ImportActivity {
             record("\(new.sourceName) · \(new.rawFiles) RAW files")
         } else if old.stage == .preparing {
             record(new.counts)
+        }
+        if new.suggestionsAdded > old.suggestionsAdded {
+            record("Optional picks added · \(new.suggestionsAdded - old.suggestionsAdded)")
         }
         if new.picked > old.picked && new.stage == .recording {
             let file = new.filename ?? old.filename ?? "Photo"
