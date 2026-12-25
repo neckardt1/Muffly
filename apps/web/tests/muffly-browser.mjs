@@ -8,6 +8,7 @@ export async function checkMuffly(origin, remote) {
     ? { executablePath: process.env.CHROME_BIN } : { channel: "chrome" });
   const owner = "55555555-5555-4555-8555-555555555555";
   const book = "audio-" + owner;
+  const fetched = [];
   let token = "first";
   const seen = [];
   let created;
@@ -38,6 +39,12 @@ export async function checkMuffly(origin, remote) {
       const request = route.request(), url = new URL(request.url());
       if (url.origin === origin) return route.continue();
       assert.equal(url.origin, remote);
+      if (url.pathname.startsWith("/storage/v1/object/")) {
+        const headers = {"access-control-allow-origin":origin,"access-control-allow-headers":request.headers()["access-control-request-headers"]??"*"};
+        if (request.method()==="OPTIONS") return route.fulfill({status:204,headers});
+        fetched.push(url.pathname.split("/").at(-1));
+        return route.fulfill({headers,body:Buffer.alloc(1000)});
+      }
       assert.ok(url.pathname.startsWith("/rest/v1/"));
       assert.ok(!url.href.includes(token));
       const headers = { "access-control-allow-origin": origin, "access-control-allow-headers": request.headers()["access-control-request-headers"] ?? "*" };
@@ -107,11 +114,26 @@ export async function checkMuffly(origin, remote) {
     await page.getByRole("button",{name:"Next ›"}).click();
     await page.getByRole("heading",{name:"Tides"}).waitFor();
     assert.equal(await slider.getAttribute("max"),"204");
-    await page.getByText("Chapters",{exact:true}).click();
+    await page.getByRole("navigation",{name:"Chapters"}).waitFor();
     assert.equal(await page.locator(".chapter-list button").count(),2);
     await page.locator(".chapter-list button").first().click();
     await page.getByRole("heading",{name:"Preface"}).waitFor();
     await page.context().setOffline(false);
+    assert.deepEqual(fetched,[]);
+    const extra = "audio-test";
+    rows.audiobook_library.push({slug:extra,owner_id:owner,title:"Second edition",parts:1,mime:"audio/mpeg"});
+    const growing = rows.audiobook_editions[extra] = {status:"ready",segments:[0,1,2].map(i=>({
+      title:"Ocean › Waves",seconds:3600,paths:["extra"+i]
+    }))};
+    await open("/audiobooks/");
+    await page.getByText(/7 \/ 7 files offline/).waitFor();
+    await page.getByText("3.1 MB on this device").waitFor();
+    await page.getByText(/3 KB local/).waitFor();
+    growing.segments.push({title:"Ocean › Depth",seconds:180,paths:["extra3"]});
+    await page.evaluate(()=>window.dispatchEvent(new Event("focus")));
+    await page.getByText(/8 \/ 8 files offline/).waitFor();
+    await page.getByText(/4 KB local/).waitFor();
+    assert.deepEqual(fetched,["extra0","extra1","extra2","extra3"]);
     await open("/sites/");
     await page.getByRole("link", { name: "My site" }).click();
     const frame = page.frameLocator("iframe");

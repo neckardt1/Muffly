@@ -19,7 +19,7 @@ export function Segments({ user, book, resume, speed, rate, save, jump }:Props) 
   const [target,setTarget] = useState({index:locate(resume),time:resume,play:false});
   const [position,setPosition] = useState(resume);
   const [cached,setCached] = useState(new Set<number>());
-  const [loading,setLoading] = useState(false);
+
   const [playing,setPlaying] = useState(false);
   const [available,setAvailable] = useState(false);
   const [error,setError] = useState("");
@@ -113,16 +113,14 @@ export function Segments({ user, book, resume, speed, rate, save, jump }:Props) 
     void segmentAudio(user,book,index+1).then(()=>downloaded(user,book)).then(setCached).catch(()=>{});
   },[available,playing,index,parts.length]);
 
-  async function offline() {
-    setLoading(true);
-    try {
-      for (let i=index;i<parts.length && starts[i]<position+7200;i++) {
-        await segmentAudio(user,book,i);
-        setCached(current => new Set(current).add(i));
-      }
-    } catch { setError("Download interrupted. Tap again to resume."); }
-    finally { setLoading(false); }
-  }
+  useEffect(()=>{
+    const saved = (event:Event) => {
+      const item = (event as CustomEvent).detail;
+      if (item.user===user && item.slug===book.slug) setCached(old=>new Set(old).add(item.index));
+    };
+    window.addEventListener("audio-saved",saved);
+    return ()=>window.removeEventListener("audio-saved",saved);
+  },[book.slug,user]);
 
   return <>
     <small>{clock(total)} ready · {status[edition.status]}</small>
@@ -142,7 +140,7 @@ export function Segments({ user, book, resume, speed, rate, save, jump }:Props) 
           else setPlaying(false);
         }}/>
       <ChapterNav time={position} seek={seek} list={chapters(parts)}
-        saved={c=>starts.every((t,i)=>t>=c.end || t+parts[i].seconds<=c.start || cached.has(i))}/>
+        saved={c=>starts.every((t,i)=>t>=c.end || t+parts[i].seconds<=c.start || cached.has(i))}>
       <div className="transport">
         <button aria-label="Back 15 seconds" onClick={()=>seek(position-15)}>−15</button>
         <button className="primary" disabled={!available} onClick={()=>playing ? audio.current!.pause() :
@@ -154,7 +152,8 @@ export function Segments({ user, book, resume, speed, rate, save, jump }:Props) 
         <strong>{(speed/100).toFixed(2)}×</strong>
         <button aria-label="Faster" disabled={speed>=300} onClick={()=>rate(speed+5)}>+</button>
       </div>
-      <button disabled={loading || !navigator.onLine} onClick={offline}>{loading?"Saving…":"Save up to 2h offline"}</button>
+      </ChapterNav>
+      <small>{cached.size} of {parts.length} files offline</small>
     </>}
     {error && <button onClick={()=>setTarget({...target,time:position})}>{error} Retry</button>}
   </>;

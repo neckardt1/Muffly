@@ -35,13 +35,6 @@ struct Book: Codable, Identifiable {
         }
         return max(0, count - 1)
     }
-    func offlineRange(from seconds: Double) -> Range<Int> {
-        let first = locate(seconds)
-        var stop = first
-        while stop < count && start(stop) < seconds + 7200 { stop += 1 }
-        return first..<stop
-    }
-
     func paths(_ index: Int) throws -> [String] {
         guard valid, (0..<count).contains(index) else { throw URLError(.badURL) }
         let prefix = owner_id.uuidString.lowercased() + "/" + slug + "/"
@@ -88,8 +81,14 @@ struct ListeningChapter: Identifiable {
     var section = 0
     var id: Double { start }
     var length: Double { end - start }
-    var label: String { section == 0 ? title : "Section \(section)" }
-    var heading: String { section == 0 ? title : title + " · " + label }
+    var parent: String? {
+        title.contains(" › ") ? title.components(separatedBy: " › ").first : nil
+    }
+    var label: String {
+        let name = title.components(separatedBy: " › ").last ?? title
+        return section == 0 ? name : name + String(format: " · %d:%02d:%02d", Int(start)/3600, Int(start)/60%60, Int(start)%60)
+    }
+    var heading: String { parent.map { $0 + " · " + label } ?? label }
 
     static func timeline(_ files: [Book.Segment]) -> [Self] {
         var headings = [Self]()

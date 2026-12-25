@@ -5,7 +5,7 @@ import { useSearchParams } from "react-router";
 import { AccountSignIn } from "../../shell/AccountSignIn";
 import { useSiteSession } from "../../shell/session";
 import { SiteSharing } from "../sites/SiteSharing";
-import { audio, download, historyFor, needsSync, offlineAccount, read, record, refresh, removeAudio, saveAudio, shelf, sync, upload,
+import { localSizes, storageLabel, downloaded, segmentAudio, audio, download, historyFor, needsSync, offlineAccount, read, record, refresh, removeAudio, saveAudio, shelf, sync, upload,
   type Book, type Listen } from "./library";
 import "./books.css";
 import { Segments } from "./Segments";
@@ -125,7 +125,7 @@ function Player({user, book}: {user: string; book: Book}) {
         try { record(user,book.slug,time,played); update(); }
         catch { setMessage("Storage full. Position couldn’t be saved."); }
       }}/> : url ? <>
-      {length>0 && <ChapterNav time={time} seek={seek} list={chapters([{title:book.title,seconds:length}])}/>}
+      {length>0 && <ChapterNav time={time} seek={seek} list={chapters([{title:book.title,seconds:length}])}>
       <div className="transport">
         <button aria-label="Back 15 seconds" onClick={() => seek(time-15)}>−15</button>
         <button className="primary" onClick={() => playing ? ref.current!.pause() :
@@ -137,6 +137,7 @@ function Player({user, book}: {user: string; book: Book}) {
         <strong>{(speed/100).toFixed(2)}×</strong>
         <button aria-label="Faster" disabled={speed>=300} onClick={() => rate(speed+5)}>+</button>
       </div>
+      </ChapterNav>}
       <details><summary>Saved offline</summary>
         <button disabled={playing} onClick={() => void removeAudio(user,book).then(() => setAttempt(n=>n+1))}>Remove download</button>
       </details>
@@ -156,6 +157,63 @@ function Library({ user }: {user: string}) {
   const [progress,setProgress] = useState<number>();
   const [status,setStatus] = useState("");
   const {isCurrent} = useSiteSession();
+  const sizes = useRef(new Map<string,number>());
+  const [usage,setUsage] = useState<Record<string,number>>();
+  useEffect(()=>{
+    let active = true;
+    const report = () => {
+      const totals: Record<string,number> = {};
+      for (const [path,size] of sizes.current) {
+        const slug = path.split("/")[2];
+        totals[slug] = (totals[slug] ?? 0) + size;
+      }
+      setUsage(totals);
+    };
+    const changes = new Map<string,number>();
+    function saved(event:Event) {
+      const item = (event as CustomEvent).detail;
+      if (item.user!==user) return;
+      const path = "/offline-audio/"+item.slug+(item.index<0 ? "" : "/"+item.index);
+      changes.set(path,item.size);
+      sizes.current.set(path,item.size);
+      report();
+    }
+    window.addEventListener("audio-saved",saved);
+    void localSizes(user,books,sizes.current).then(snapshot=>{
+      if (!active) return;
+      for (const [path,size] of changes) snapshot.set(path,size);
+      sizes.current = snapshot;
+      report();
+    }).catch(()=>{ if (active) setUsage(undefined); });
+    return ()=>{active=false;window.removeEventListener("audio-saved",saved);};
+  },[user,books]);
+  const [automatic,setAutomatic] = useState(()=>read(key+":auto",true));
+  const [offline,setOffline] = useState("");
+  const [verified,setVerified] = useState<Book[]>([]);
+  useEffect(()=>{
+    let active = true;
+    async function fill() {
+      const editions = verified.filter(b=>b.edition);
+      const total = editions.reduce((sum,b)=>sum+b.edition!.segments.length,0);
+      if (!total) return;
+      let saved = 0;
+      const missing: [Book,number][] = [];
+      for (const b of editions) {
+        const local = await downloaded(user,b);
+        b.edition!.segments.forEach((_,i)=>{ if (local.has(i)) saved++; else missing.push([b,i]); });
+      }
+      const report = () => { if (active) setOffline(saved+" / "+total+" files offline"); };
+      report();
+      missing.sort((a,b)=>a[1]-b[1]);
+      for (const [b,i] of missing) {
+        if (!active || !automatic || !isCurrent() || !navigator.onLine || document.hidden) return;
+        try { await segmentAudio(user,b,i,true); saved++; report(); }
+        catch { if (active) setOffline(saved+" / "+total+" offline · Check storage or connection. Will retry."); return; }
+      }
+    }
+    void fill().catch(()=>{if(active) setOffline("Offline storage unavailable.");});
+    return ()=>{active=false;};
+  },[verified,automatic,user,isCurrent]);
   const selected = books.find(b => b.slug === params.get("book"));
   useEffect(() => {
     let active = true;
@@ -165,6 +223,7 @@ function Library({ user }: {user: string}) {
         const list = await refresh(user);
         if (!active || !isCurrent()) return;
         setBooks(list);
+        setVerified(list);
         setStatus("");
         for (const book of list) if (book.slug !== selected?.slug &&
           needsSync(user,book.slug)) void sync(user,book.slug).catch(() => {});
@@ -174,7 +233,7 @@ function Library({ user }: {user: string}) {
     window.addEventListener("online",load);
     window.addEventListener("offline",load);
     window.addEventListener("focus",load);
-    const interval = setInterval(() => { if (!document.hidden && selected && (selected.edition || selected.owner_id !== user)) void load(); }, 30000);
+    const interval = setInterval(() => { if (!document.hidden) void load(); }, 30000);
     return () => {
       active = false;
       clearInterval(interval);
@@ -203,11 +262,20 @@ function Library({ user }: {user: string}) {
     {status && <p role="status">{status}</p>}
     {selected ? <>
       <button onClick={() => setParams({})}>‹ Library</button>
+      {usage && <small>{storageLabel(usage[selected.slug]??0)} on this device</small>}
       <Player key={selected.slug} user={user} book={selected}/>
     </> : <>
       <h1>Audiobooks</h1>
+      {usage && <strong>{storageLabel(books.reduce((n,b)=>n+(usage[b.slug]??0),0))} on this device</strong>}
+      {books.some(b=>b.edition) && <>
+        <div><label><input type="checkbox" checked={automatic} onChange={e=>{
+          setAutomatic(e.target.checked);
+          localStorage.setItem(key+":auto",JSON.stringify(e.target.checked));
+        }}/> Auto-save generated audio</label></div>
+        <small>{offline} · While Audiobooks is open</small>
+      </>}
       {books.map(book => <button key={book.slug} className="book" onClick={() => setParams({book:book.slug})}>
-        {book.title}<small>{book.edition ? (book.edition.segments.length ? clock(book.edition.segments.reduce((n,s)=>n+s.seconds,0))+" ready" : "Queued") : book.owner_id === user ? "Mine" : "Shared with me"}</small></button>)}
+        {book.title}<small>{usage && <>{storageLabel(usage[book.slug]??0)} local<br/></>}{book.edition ? (book.edition.segments.length ? clock(book.edition.segments.reduce((n,s)=>n+s.seconds,0))+" ready" : "Queued") : book.owner_id === user ? "Mine" : "Shared with me"}</small></button>)}
       <label className="primary">{progress === undefined ? "＋ Add book" : "Uploading " + progress + "%"}
         <input className="visually-hidden" type="file" accept=".mp3,.m4a,.m4b" disabled={progress !== undefined || !navigator.onLine}
           onChange={e => { const file = e.target.files?.[0]; if (file) void add(file); e.target.value = ""; }} />

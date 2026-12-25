@@ -15,8 +15,6 @@ struct ListeningTests {
         #expect(book.locate(3599) == 0)
         #expect(book.locate(3600) == 1)
         #expect(book.start(2) == 7200)
-        #expect(book.offlineRange(from: 0) == 0..<2)
-        #expect(book.offlineRange(from: 3650) == 1..<3)
         #expect(try book.paths(1) == [key])
         book.edition = Book.Edition(status: "ready", segments: [.init(title: "Other", seconds: 12, paths: ["../other"])])
         #expect(throws: URLError.self) { try book.paths(0) }
@@ -38,6 +36,16 @@ struct ListeningTests {
 }
 
 extension ListeningTests {
+    @Test func namedSectionsKeepTheirChapter() {
+        let items = ["Ocean › Waves", "Ocean › Waves", "Ocean › Depth"].map {
+            Book.Segment(title: $0, seconds: 180, paths: [])
+        }
+        let sections = ListeningChapter.timeline(items)
+        #expect(sections.map(\.label) == ["Waves", "Depth"])
+        #expect(sections.map(\.parent) == ["Ocean", "Ocean"])
+        #expect(sections.map(\.start) == [0, 360])
+    }
+
     @Test func logicalChaptersKeepAbsoluteOffsets() {
         let titles = ["Preface", "Preface", "Part One: Sea", "Tides", "Tides", "Tides", "Appendix A"]
         let seconds: [Double] = [117, 133, 4, 900, 900, 900, 230]

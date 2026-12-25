@@ -27,8 +27,9 @@ final class ListeningPlayer {
     var currentChapter: ListeningChapter? { chapters.last { $0.start <= position } }
     var moments: [ListeningLog.Moment] { shelf.logs[slug ?? ""]?.moments ?? [] }
 
-    init(api: AccountAPI) {
-        shelf = BookShelf(api: api)
+    init(shelf: BookShelf) {
+        self.shelf = shelf
+        let api = shelf.api
         speed = UserDefaults.standard.integer(forKey: "Listening.speed." + api.id)
         if !(50...300).contains(speed) { speed = 100 }
     }
