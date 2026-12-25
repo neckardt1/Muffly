@@ -57,8 +57,33 @@ test("book audio, membership, listener attribution and offline replays", async t
   await sync(b,[{at_ms:3000,seconds:45}]);
   const result = await sync(a,[{at_ms:1000,seconds:80},{at_ms:2000,seconds:99}]);
   assert.deepEqual(result.map(r=>[r.listener,r.seconds]),[[b,45],[a,5],[a,80]]);
+  await db.query("insert into audiobooks.editions(slug) values ($1)",[slug]);
+  await db.query(`insert into audiobooks.segments(slug,idx,title,seconds,digest,paths)
+    values ($1,0,'One',50,'fixture',array['private-part'])`,[slug]);
+  const manifest = async who => (await run(who,"select public.audiobook_editions($1) as data",[who]))[0].data;
+  assert.deepEqual(await manifest(c),{});
+  assert.deepEqual((await manifest(b))[slug].segments,[]);
+  const stage = async path => db.transaction(async tx => {
+    await tx.exec("set local role anon");
+    return (await tx.query("select public.audiobook_staging($1) as allowed",[path])).rows[0].allowed;
+  });
+  assert.equal(await stage("different-part"),false);
+  assert.equal(await stage("private-part"),true);
+  await db.query("update audiobooks.segments set ready=true where slug=$1",[slug]);
+  assert.equal(await stage("private-part"),false);
+  assert.equal((await manifest(b))[slug].segments[0].seconds,50);
+  const heard = async (who,times) => run(who,"select public.audiobook_heard($1,$2,$3)",[who,slug,times]);
+  const high = async () => (await db.query("select heard from audiobooks.editions")).rows[0].heard;
+  await assert.rejects(heard(c,[3000]),/unavailable/);
+  await heard(a,[1000,3000]); // Out of bounds or another listener's timestamp.
+  assert.equal(await high(),0);
+  await heard(b,[3000]);
+  await heard(a,[2000]);
+  assert.equal(await high(),45);
   await run(a,"select public.revoke_site_viewer($1,$2)",[slug,b]);
   await assert.rejects(sync(b),/unavailable/);
   assert.deepEqual(await get(b),[]);
   assert.equal((await sync(a)).length,2);
+  assert.deepEqual(await manifest(b),{});
+  await assert.rejects(heard(b,[3000]),/unavailable/);
 });

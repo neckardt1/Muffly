@@ -3,8 +3,10 @@ import { siteConfig } from "../../shell/site-client";
 import { sharingClient } from "../sites/sharing";
 
 type Functions = Database["public"]["Functions"];
-export type Book = Functions["audiobook_library"]["Returns"][number];
-export type Listen = Functions["audiobook_sync"]["Returns"][number];
+export type Segment = { title: string; seconds: number; paths: string[] };
+export type Edition = { status: "queued" | "ready" | "complete" | "credits" | "paused"; segments: Segment[] };
+export type Book = Functions["audiobook_library"]["Returns"][number] & { edition?: Edition };
+export type Listen = Functions["audiobook_sync"]["Returns"][number] & { played?: boolean };
 
 export const shelf = (id: string) => "books:" + siteConfig?.url + ":" + id;
 export function read<T>(key: string, fallback: T): T {
@@ -60,7 +62,32 @@ export async function audio(user: string, book: Book) {
   return (await (await audioCache(user)).match(localPath(book)))?.blob();
 }
 export async function removeAudio(user: string, book: Book) {
-  await (await audioCache(user)).delete(localPath(book));
+  const cache = await audioCache(user);
+  await cache.delete(localPath(book));
+  if (book.edition) await Promise.all(book.edition.segments.map((_,i) => cache.delete(localPath(book)+"/"+i)));
+}
+
+export async function segmentAudio(user: string, book: Book, index: number) {
+  const cache = await audioCache(user);
+  const key = localPath(book)+"/"+index;
+  const saved = await cache.match(key);
+  if (saved) return saved.blob();
+  const blobs: Blob[] = [];
+  for (const path of book.edition!.segments[index].paths) {
+    const { data, error } = await storage().download(path);
+    if (error) throw error;
+    blobs.push(data);
+  }
+  const blob = new Blob(blobs,{type:"audio/mpeg"});
+  await cache.put(key,new Response(blob));
+  return blob;
+}
+
+export async function downloaded(user: string, book: Book) {
+  const prefix = localPath(book)+"/";
+  const keys = await (await audioCache(user)).keys();
+  return new Set(keys.map(r => new URL(r.url).pathname).filter(p => p.startsWith(prefix))
+    .map(p => Number(p.slice(prefix.length))));
 }
 
 const logKey = (user: string, slug: string) => shelf(user) + ":" + slug;
@@ -73,8 +100,8 @@ export function historyFor(user: string, slug: string) {
   const key = logKey(user, slug);
   return [...pending(key), ...read<Listen[]>(key, [])].sort((a,b) => b.at_ms - a.at_ms);
 }
-export function record(user: string, slug: string, seconds: number) {
-  const entry = { at_ms: Date.now(), listener: user, label: "You", seconds };
+export function record(user: string, slug: string, seconds: number, played = false) {
+  const entry = { at_ms: Date.now(), listener: user, label: "You", seconds, played };
   localStorage.setItem(logKey(user,slug) + ":queued:" + entry.at_ms, JSON.stringify(entry));
 }
 
@@ -87,6 +114,10 @@ export function sync(user: string, slug: string) {
     const { data } = await sharingClient().rpc("audiobook_sync", {
       p_user: user, p_slug: slug, p_entries: entries.map(({at_ms, seconds}) => ({at_ms, seconds}))
     }).throwOnError();
+    const times = entries.filter(e => e.played).map(e => e.at_ms);
+    if (times.length) await sharingClient().rpc("audiobook_heard", {
+      p_user:user,p_slug:slug,p_times:times
+    }).throwOnError();
     localStorage.setItem(key, JSON.stringify(data));
     for (const item of entries) localStorage.removeItem(key + ":queued:" + item.at_ms);
   }).finally(() => { if (syncing.get(key) === next) syncing.delete(key); });
@@ -97,7 +128,11 @@ export function sync(user: string, slug: string) {
 export async function refresh(user: string) {
   const client = sharingClient();
   await client.rpc("claim_site_invitations");
-  const { data } = await client.rpc("audiobook_library", { p_user: user }).throwOnError();
+  const { data: books } = await client.rpc("audiobook_library", { p_user: user }).throwOnError();
+  const { data: manifests, error } = await client.rpc("audiobook_editions",{p_user:user});
+  if (error && error.code !== "PGRST202") throw error;
+  const editions = (manifests ?? {}) as Record<string,Edition>;
+  const data = books.map(book => ({...book,edition:editions[book.slug]}));
   const key = shelf(user);
   for (const old of read<Book[]>(key, [])) {
     if (!data.some(book => book.slug === old.slug)) {
