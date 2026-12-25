@@ -18,7 +18,7 @@ final class ImportModel {
     private(set) var stopped = false
     private var task: Task<Void, Never>?
     private var runID = UUID()
-    let account = PhotoAccount()
+    let account: PhotoAccount
     private(set) var cameraFolder: CameraFolder
     private let testService: PhotoService?
     private let root: URL
@@ -40,8 +40,10 @@ final class ImportModel {
         return input == .sample
     }
 
-    init(cameraFolder: CameraFolder? = nil, service: PhotoService? = nil,
+    init(account: PhotoAccount? = nil, cameraFolder: CameraFolder? = nil, service: PhotoService? = nil,
          root: URL = URL.applicationSupportDirectory.appendingPathComponent("Photography")) {
+        let account = account ?? PhotoAccount()
+        self.account = account
         self.root = root
         testService = service
         self.cameraFolder = cameraFolder ?? CameraFolder(owner: account.userID)

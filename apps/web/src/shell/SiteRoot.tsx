@@ -1,3 +1,4 @@
+import { inMuffly } from "./muffly";
 import { useEffect, useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import { AppRoutes } from "../AppRoutes.tsx";
@@ -30,12 +31,12 @@ function ProfilePage({ profileControls }: { profileControls: ReactNode }) {
       : session.status === "signed-in" ? <>
         <p className="account-note">Signed in</p>
         {profileControls}
-        <div className="profile-account-actions">
+        {!inMuffly && <div className="profile-account-actions">
           <Link reloadDocument to="/oauth/consent/?manage">Manage connections</Link>
           <button className="profile-edit" type="button" disabled={session.busy} onClick={() => void session.signOut()}>
             {session.busy ? "Signing out…" : "Sign out"}
           </button>
-        </div>
+        </div>}
         <h2>Settings</h2>
         <Link to="/settings/sharing">Sharing</Link>
       </> : <AccountSignIn />}

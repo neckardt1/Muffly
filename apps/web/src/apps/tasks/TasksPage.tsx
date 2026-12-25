@@ -1,3 +1,4 @@
+import { inMuffly } from "../../shell/muffly";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useLocation } from "react-router";
 import type { CompletedTask, Task, TaskList, TaskSnapshot, TasksAdapter } from "./contract";
@@ -187,6 +188,18 @@ export function TasksPage({ adapter, isCurrent, renderHome, footer }: TaskLayout
     close();
     setPanel({ kind: "create", listId: list.id, requestId: crypto.randomUUID() });
   }
+  const command = useRef(inMuffly ? new URLSearchParams(location.search).get("edit") : null);
+  useEffect(() => {
+    if (!command.current || !snapshot || busy) return;
+    const id = command.current;
+    command.current = null;
+    if (id === "new") create();
+    else {
+      const item = snapshot.tasks.find(task => task.id === id && gateOpen(task, now));
+      if (item) edit(item);
+    }
+  }, [snapshot, busy]);
+
   function edit(task: Task) {
     close();
     setPanel({ kind: "edit", task });

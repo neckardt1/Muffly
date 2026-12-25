@@ -1,3 +1,4 @@
+import { inMuffly } from "./muffly";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Link, NavLink, useLocation } from "react-router";
 import type { AccountProfile } from "./profile.ts";
@@ -83,7 +84,7 @@ export function AppShell({ profile, children }: Props) {
 
   return <div className="site-page">
     <a className="skip-link" href="#main-content">Skip to content</a>
-    <header className="topbar">
+    {!inMuffly && <header className="topbar">
       <div className="topbar-inner">
         <NavLink className="chrome-button home-link" to="/" end aria-label="Home" onClick={() => setOpen(false)}>
           <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">
@@ -118,7 +119,7 @@ export function AppShell({ profile, children }: Props) {
           </nav>
         </div>}
       </div>
-    </header>
+    </header>}
     <main ref={main} className="site-main" id="main-content" tabIndex={-1}><AppHomeBusy.Provider value={setAppBusy}>{children}</AppHomeBusy.Provider></main>
   </div>;
 }

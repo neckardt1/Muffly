@@ -11,6 +11,7 @@ import defaults from "@neckardt/backend/public-config" with { type: "json" };
 import { servePages } from "./serve-pages.mjs";
 import { checkSiteSharing } from "./site-sharing-browser.mjs";
 import { checkSiteAndTaskRoutes } from "./sites-browser.mjs";
+import { checkMuffly } from "./muffly-browser.mjs";
 import { checkBrowserRoutes } from "./pages-browser.mjs";
 import { checkAutomaticRounds } from "./automatic-rounds-browser.mjs";
 import { checkPairedHabit } from "./paired-habit-browser.mjs";
@@ -112,6 +113,9 @@ test("Pages serves the app and separate OAuth consent on the custom domain and b
     const entries = new Set(), pages = [];
     let origin;
     ({ files, origin } = await servePages(out));
+    await t.test("Muffly commands and native token rotation work without browser sign-in", {
+      skip: !process.env.CHROME_BIN && !process.env.GITHUB_ACTIONS
+    }, () => checkMuffly(origin, fixture.NECKARDT_APPS_SUPABASE_URL));
     await t.test("Chrome opens and refreshes deep links on the built site", {
       skip: !process.env.CHROME_BIN && !process.env.GITHUB_ACTIONS
     }, () => checkBrowserRoutes(origin));

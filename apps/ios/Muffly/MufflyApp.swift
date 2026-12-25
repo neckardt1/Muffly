@@ -9,7 +9,7 @@ struct MufflyApp: App {
             if showIntro {
                 MufflyIntro { showIntro = false }
             } else {
-                CameraImportView()
+                MufflyShell()
             }
         }
     }

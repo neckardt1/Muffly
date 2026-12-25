@@ -1,3 +1,4 @@
+import { inMuffly, nativeUser } from './muffly';
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { profileStore, type ProfileStore } from './profile';
 import { getSiteClient } from './site-client';
@@ -34,6 +35,23 @@ export function makeSiteSessionApi(input: PublicSupabaseConfig | null): SessionA
   if (existing) return existing;
   try {
     const client = getSiteClient(config);
+    if (inMuffly) {
+      // The native account owns login, logout and refresh. A change of owner
+      // discards this entire WebView, including its in-memory client.
+      const nativeOnly = async () => { throw Error('Use Muffly Account'); };
+      const embedded: SessionApi = {
+        profiles: profileStore(client),
+        observe(onChange, onError) {
+          let active = true;
+          void nativeUser(config.url).then(user => { if (active) onChange(user); },
+            error => { if (active) onError?.(error); });
+          return () => { active = false; };
+        },
+        signIn: nativeOnly, signOut: nativeOnly
+      };
+      apis.set(config.url, embedded);
+      return embedded;
+    }
     const api: SessionApi = {
       profiles: profileStore(client),
       observe(onChange, onError) {

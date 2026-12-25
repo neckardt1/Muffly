@@ -1,0 +1,342 @@
+import SwiftUI
+
+private enum Module: String, CaseIterable {
+    case tasks = "Tasks", habits = "Habits", photos = "Photos", books = "Audiobooks", sites = "Sites", account = "Account"
+
+    var icon: String {
+        switch self {
+        case .tasks: "checklist"
+        case .habits: "rectangle.on.rectangle"
+        case .photos: "camera"
+        case .books: "headphones"
+        case .sites: "globe"
+        case .account: "person.crop.circle"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .tasks: .blue
+        case .habits: .green
+        case .photos: .orange
+        case .books: .purple
+        case .sites: .teal
+        case .account: .secondary
+        }
+    }
+}
+
+struct MufflyShell: View {
+    private enum Screen: Equatable {
+        case home, commands(Module), work(Module)
+    }
+
+    @Environment(\.scenePhase) private var phase
+    @State private var account = PhotoAccount()
+    @State private var camera: ImportModel?
+    @State private var photoCommand: CameraImportView.Command?
+    @State private var screen = Screen.home
+    @State private var current = Module.tasks
+    @State private var showApps = false
+    @State private var showAccount = false
+    @State private var pending: (Module, String)?
+    private struct Page: Identifiable {
+        let id = UUID()
+        let path: String
+    }
+    @State private var pages: [Module: Page] = [:]
+    @State private var data = CommandData()
+    @State private var unavailable = false
+
+    private var importing: Bool {
+        guard let camera else { return false }
+        return camera.deciding || (camera.isRunning && !camera.waiting)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ZStack {
+                // Keep live pages mounted while switching, including forms, scroll and playback.
+                if let owner = account.userID {
+                    ForEach(Module.allCases, id: \.self) { app in
+                        if let page = pages[app] {
+                            WebModule(account: account, owner: owner, path: page.path)
+                                .id(page.id)
+                                .visible(screen == .work(app))
+                        }
+                    }
+                    .id(owner)
+                }
+                if let camera {
+                    CameraImportView(model: camera, command: $photoCommand)
+                        .visible(screen == .work(.photos))
+                }
+                switch screen {
+                case .home: commands(nil)
+                case .commands(let app): commands(app)
+                case .work: EmptyView()
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            Divider()
+            dock
+        }
+        .sheet(isPresented: $showApps) { picker }
+        .sheet(isPresented: $showAccount, onDismiss: {
+            if let (app, path) = pending, account.userID != nil { web(app, path) }
+            pending = nil
+        }) { PhotoAccountView(account: account) }
+        .onChange(of: screen) {
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        }
+        .onChange(of: account.userID) {
+            pages.removeAll()
+            data = CommandData()
+            unavailable = false
+            if screen != .work(.photos) {
+                camera?.stop()
+                camera = nil
+                if case .work(let app) = screen { screen = .commands(app) }
+            } else {
+                camera?.accountChanged()
+            }
+        }
+        .onAppear {
+            #if targetEnvironment(simulator)
+            let args = ProcessInfo.processInfo.arguments
+            if args.contains("-SamplePreview") || args.contains("-SampleSave") { photos() }
+            #endif
+        }
+    }
+
+    private func commands(_ app: Module?) -> some View {
+        NavigationStack {
+            List {
+                if account.userID == nil {
+                    Section {
+                        row("Sign in", "person.crop.circle", .blue) { showAccount = true }
+                    }
+                }
+                if let app {
+                    if pages[app] != nil {
+                        Section { row("Resume", "arrow.uturn.forward", app.color) { screen = .work(app) } }
+                    }
+                    moduleCommands(app)
+                } else {
+                    home
+                }
+                if unavailable {
+                    Section {
+                        Button("Retry unavailable counts", systemImage: "arrow.clockwise") { Task { await refresh() } }
+                    } footer: {
+                        Text("Some information couldn’t be refreshed. Check your connection.")
+                    }
+                }
+            }
+            .navigationTitle(app?.rawValue ?? "Home")
+            .refreshable { await refresh() }
+            .task(id: account.userID) { await refresh() }
+            .onChange(of: phase) { if phase == .active { Task { await refresh() } } }
+        }
+        .id(app)
+    }
+
+    @MainActor private func refresh() async {
+        guard let owner = account.userID else { return }
+        let updated = try? await CommandData.load(account: account, owner: owner)
+        guard !Task.isCancelled, owner == account.userID else { return }
+        data = updated ?? CommandData()
+        unavailable = data.tasks == nil || data.practice == nil || data.sites == nil || data.books == nil
+    }
+
+    @ViewBuilder private var home: some View {
+        Section("Today") {
+            row("Tasks", Module.tasks.icon, .blue, data.tasks.map { "\($0.tasks.count) open" }) { center(.tasks) }
+            row("Habit practice", Module.habits.icon, .green, due) { center(.habits) }
+            if let camera, !camera.suggestions.isEmpty {
+                row("Review suggestions", "photo.stack", .orange, "\(camera.suggestions.count)") { photos(.review) }
+            }
+        }
+        if let pinned = data.tasks?.pinned(at: .now), !pinned.isEmpty {
+            Section("Pinned tasks") {
+                ForEach(pinned.prefix(3)) { task in
+                    row(task.title, "pin", .blue) { web(.tasks, "/tasks/?edit=" + task.id.uuidString.lowercased()) }
+                }
+            }
+        }
+        Section("Library") {
+            row("Photos", Module.photos.icon, .orange, camera?.title) { center(.photos) }
+            row("Audiobooks", Module.books.icon, .purple, data.books.map { "\($0.count)" }) { center(.books) }
+            row("Sites", Module.sites.icon, .teal, data.sites.map { "\($0.count)" }) { center(.sites) }
+        }
+    }
+
+    private var due: String? { data.practice.map { "\($0.recalls + $0.actions) due" } }
+
+    @ViewBuilder private func moduleCommands(_ app: Module) -> some View {
+        switch app {
+        case .tasks:
+            Section("Plan") {
+                row("Add task", "plus.circle", .blue) { web(app, "/tasks/?edit=new") }
+                row("Today", "sun.max", .orange) { web(app, "/tasks/") }
+                row("Inbox", "tray", .blue) { web(app, "/tasks/?view=inbox") }
+                row("Upcoming", "calendar", .red) { web(app, "/tasks/?view=upcoming") }
+            }
+            Section("Organize") {
+                row("Browse lists", "list.bullet", .blue, data.tasks.map { "\($0.tasks.count) open" }) { web(app, "/tasks/?view=browse") }
+                row("Completed", "checkmark.circle", .green) { web(app, "/tasks/?view=completed") }
+            }
+        case .habits:
+            Section("Practice") {
+                row("Study library", "books.vertical", .green, due) { web(app, "/recall/") }
+                row("Browse cards", "rectangle.stack", .green) { web(app, "/recall/?view=browse") }
+            }
+            if let rounds = data.practice?.rounds, !rounds.isEmpty {
+                Section("In progress") {
+                    ForEach(rounds, id: \.id) { round in
+                        let kind = round.independent ? "study" : "guided"
+                        row(round.independent ? "Resume set" : "Daily practice", "play", .green, "\(round.answered) / \(round.total)") {
+                            web(app, "/recall/?view=" + kind + "/" + round.id.uuidString.lowercased())
+                        }
+                    }
+                }
+            }
+        case .photos:
+            Section("Import") {
+                row("Camera import", "camera", .orange, camera?.title) { photos() }
+                if account.userID != nil && !importing {
+                    row("Import a folder", "folder", .orange) { photos(.folder) }
+                }
+                if let camera, !camera.suggestions.isEmpty {
+                    row("Review suggestions", "photo.stack", .orange, "\(camera.suggestions.count)") { photos(.review) }
+                }
+                row("Import activity", "clock.arrow.circlepath", .orange) { photos(.activity) }
+            }
+            Section("Setup") {
+                row("Camera setup", "questionmark.circle", .secondary) { photos(.setup) }
+                if !importing { row("Try sample import", "play.circle", .secondary) { photos(sample: true) } }
+            }
+        case .books, .sites:
+            let books = app == .books
+            let entries = books ? data.books : data.sites
+            Section {
+                row(books ? "Book library" : "All private sites", app.icon, app.color, entries.map { "\($0.count)" }) {
+                    web(app, books ? "/audiobooks/" : "/sites/")
+                }
+                row("Manage sharing", "person.2", app.color) { web(app, "/settings/sharing") }
+            }
+            if let entries, !entries.isEmpty {
+                Section(books ? "Listen" : "Open") {
+                    ForEach(entries, id: \.slug) { entry in
+                        row(entry.title, books ? "play" : "doc.text", app.color) {
+                            web(app, (books ? "/audiobooks/?book=" : "/sites/") + entry.slug)
+                        }
+                    }
+                }
+            }
+        case .account:
+            if let email = account.email {
+                Section(email) {
+                    row("Edit profile", "person.crop.circle", .blue) { web(app, "/profile") }
+                    row("Sharing", "person.2", .blue) { web(app, "/settings/sharing") }
+                    row("Account settings & sign out", "gear", .secondary) { showAccount = true }
+                        .disabled(importing)
+                }
+            }
+        }
+    }
+
+    private func row(_ title: String, _ icon: String, _ color: Color, _ detail: String? = nil,
+                     action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: icon).foregroundStyle(color).frame(width: 24).accessibilityHidden(true)
+                Text(title).foregroundStyle(.primary).multilineTextAlignment(.leading)
+                Spacer()
+                if let detail { Text(detail).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary) }
+                Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.tertiary)
+            }
+            .frame(minHeight: 36).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func center(_ app: Module) {
+        if app != .account { current = app }
+        screen = .commands(app)
+    }
+
+    private func web(_ app: Module, _ path: String) {
+        guard account.userID != nil else {
+            pending = (app, path)
+            showAccount = true
+            return
+        }
+        if app != .account { current = app }
+        pages[app] = Page(path: path)
+        screen = .work(app)
+    }
+
+    private func photos(_ action: CameraImportView.Command? = nil, sample: Bool = false) {
+        if camera == nil { camera = ImportModel(account: account) }
+        if sample { camera?.start(.sample) }
+        photoCommand = action
+        current = .photos
+        screen = .work(.photos)
+    }
+
+    private var dock: some View {
+        HStack(spacing: 0) {
+            tab("Account", Module.account.icon, screen == .commands(.account) || screen == .work(.account)) { center(.account) }
+            tab(current.rawValue, current.icon, screen == .commands(current) || screen == .work(current)) { center(current) }
+            tab("Apps", "square.grid.2x2", showApps) { showApps = true }
+            tab("Home", "house", screen == .home) { screen = .home }
+        }
+        .background(.bar)
+    }
+
+    private func tab(_ title: String, _ icon: String, _ selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Image(systemName: icon).font(.title3)
+                Text(title).font(.caption2).lineLimit(1).minimumScaleFactor(0.75)
+            }
+            .frame(maxWidth: .infinity, minHeight: 54)
+            .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+            .contentShape(Rectangle())
+        }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private var picker: some View {
+        ScrollView {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 100))], spacing: 22) {
+                ForEach(Module.allCases.filter { $0 != .account }, id: \.self) { app in
+                    Button {
+                        showApps = false
+                        current = app
+                        screen = pages[app] != nil || (app == .photos && camera != nil) ? .work(app) : .commands(app)
+                    } label: {
+                        VStack {
+                            Image(systemName: app.icon).font(.title).foregroundStyle(.white)
+                                .frame(width: 56, height: 56).background(app.color, in: RoundedRectangle(cornerRadius: 14))
+                            Text(app.rawValue).font(.subheadline).foregroundStyle(.primary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal).padding(.vertical, 32)
+        }
+        .presentationDetents([.height(280), .medium])
+        .presentationDragIndicator(.visible)
+    }
+}
+
+private extension View {
+    func visible(_ shown: Bool) -> some View {
+        opacity(shown ? 1 : 0).allowsHitTesting(shown).accessibilityHidden(!shown)
+    }
+}
+
+#Preview { MufflyShell() }

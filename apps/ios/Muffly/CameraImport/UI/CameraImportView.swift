@@ -5,7 +5,9 @@ import UniformTypeIdentifiers
 struct CameraImportView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
-    @State private var model = ImportModel()
+    enum Command { case activity, setup, review, folder }
+    let model: ImportModel
+    @Binding var command: Command?
     @State private var accountPresented = false
     @State private var cancelPresented = false
     @State private var setupPresented = false
@@ -28,13 +30,12 @@ struct CameraImportView: View {
     private var photosBlocked: Bool { photos == .denied || photos == .restricted }
 
     private let accent = Color(red: 1, green: 0.48, blue: 0.32)
-    private let backdrop = Color(red: 0.071, green: 0.075, blue: 0.084)
+    private let backdrop = Color(uiColor: .systemGroupedBackground)
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 header
-                Text("TestFlight auto-deploy test").font(.subheadline.bold()).foregroundStyle(accent)
                 summary
                 if let error = model.reviewError { notice(error) }
                 if let first = model.suggestions.first {
@@ -55,7 +56,7 @@ struct CameraImportView: View {
                             Image(systemName: "chevron.right").foregroundStyle(accent)
                         }
                         .padding(12)
-                        .background(.white.opacity(0.075), in: RoundedRectangle(cornerRadius: 16))
+                        .background(Color.primary.opacity(0.075), in: RoundedRectangle(cornerRadius: 16))
                     }
                     .buttonStyle(.plain)
                     .disabled(!model.canDecide)
@@ -89,14 +90,20 @@ struct CameraImportView: View {
         }
         .scrollBounceBehavior(.basedOnSize)
         .background(backdrop.ignoresSafeArea())
-        .preferredColorScheme(.dark)
+        .onChange(of: command, initial: true) {
+            guard let action = command else { return }
+            command = nil
+            switch action {
+            case .activity: activityPresented = true
+            case .setup: setupPresented = true
+            case .review: reviewPresented = true
+            case .folder: folderPresented = true
+            }
+        }
         .tint(accent)
         .sheet(isPresented: $accountPresented) { PhotoAccountView(account: model.account) }
         .sheet(isPresented: $reviewPresented) { SuggestionReview(model: model).tint(accent) }
-        .onChange(of: model.account.userID) {
-            reviewPresented = false
-            model.accountChanged()
-        }
+        .onChange(of: model.account.userID) { reviewPresented = false }
         #if targetEnvironment(simulator)
         .onChange(of: model.suggestions.isEmpty) { _, empty in
             if !empty && sample && ProcessInfo.processInfo.arguments.contains("-SampleReview") { reviewPresented = true }
@@ -149,8 +156,7 @@ struct CameraImportView: View {
 
     private var header: some View {
         HStack(spacing: 10) {
-            Image("Mark").resizable().frame(width: 26, height: 26).accessibilityHidden(true)
-            Text("Muffly").font(.system(.title2, design: .rounded, weight: .bold)).tracking(-0.6)
+            Text("Photos").font(.title2.bold())
             Spacer()
             Button { accountPresented = true } label: {
                 Image(systemName: model.signedIn ? "person.crop.circle.fill" : "person.crop.circle")
@@ -168,7 +174,7 @@ struct CameraImportView: View {
             .accessibilityLabel("Camera setup and import help")
         }
         .font(.title3)
-        .tint(.white)
+        .tint(.primary)
     }
 
     private var source: String {
@@ -312,7 +318,7 @@ struct CameraImportView: View {
             Divider()
             row("Save to Photos", photosLabel, "photo.on.rectangle")
         }
-        .padding(16).background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 16))
+        .padding(16).background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 16))
     }
 
     @ViewBuilder private var folderStatus: some View {
@@ -369,7 +375,7 @@ struct CameraImportView: View {
             }
             if state.sourceName != "Saved queue" { row("RAW files", String(state.rawFiles), "doc.on.doc") }
         }
-        .padding(16).background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 16))
+        .padding(16).background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 16))
     }
 
     private func notice(_ text: String) -> some View {
@@ -430,7 +436,7 @@ struct CameraImportView: View {
                 }
             }
         }
-        .font(.subheadline.weight(.semibold)).tint(.white.opacity(0.85))
+        .font(.subheadline.weight(.semibold)).tint(Color.primary.opacity(0.85))
         .buttonStyle(SecondaryImportButton())
     }
 
@@ -450,8 +456,8 @@ private struct SecondaryImportButton: ButtonStyle {
 private struct ImportButton: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label.font(.headline)
-            .foregroundStyle(.black)
+            .foregroundStyle(Color(uiColor: .systemBackground))
             .frame(maxWidth: .infinity, minHeight: 52)
-            .background(.white.opacity(configuration.isPressed ? 0.7 : 0.96), in: RoundedRectangle(cornerRadius: 15))
+            .background(Color.primary.opacity(configuration.isPressed ? 0.7 : 0.96), in: RoundedRectangle(cornerRadius: 15))
     }
 }
