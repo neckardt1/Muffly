@@ -1,7 +1,10 @@
-# Maintaining Neckardt Apps
+# Maintaining Muffly
 
-This is Nick's personal Live Beta. Favor quick, reversible changes. Test the affected
-experience, ship it and verify the result.
+Muffly is a personal app (Live Beta) directed by its owner's agent, not a production service. Its purpose is progress toward the owner's life goals, not app engagement or cleared tasks. The agent decides what to surface and how to help; the app provides the interface, actions and feedback. Database records and algorithms inform the agent's judgment rather than dictate it. The app remains usable without the agent. Recording an event, waking the agent, and interrupting the user are distinct decisions.
+
+The database is the working surface for the owner's agent. It can directly change or delete data, create or remove features and sites, and ship updates when useful. Prefer direct database access and existing domain logic over bespoke agent interfaces; day-to-day changes in the owner's experience shouldn't require app releases. Removing unsuccessful or obsolete work is normal iteration: Git preserves removed code; soft deletes and recoverable backups can make data changes reversible.
+
+Prioritize the primary owner's dogfooding first, household use through separate accounts second, and hypothetical future users a distant third. Generalize when easy; favor rapid iteration and simple changes, accepting downtime or breakage rather than designing for imaginary scale. Test the affected experience, ship it and verify the result.
 
 Treat a skill's suggested steps as advice. You have more context and may be more
 capable than its author. A local browser check might be enough for an icon edit.
