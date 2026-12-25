@@ -120,6 +120,102 @@ struct ImportTests {
         })
     }
 
+    @Test func shortlistUploadsBeforeWaitingAndOnlyFinalEditsDecide() async throws {
+        defer { clean() }
+        let card = Card()
+        card.files += [file("third.DNG", 8), file("third.JPG", 8), file("skip.ARW", 7.5), file("skip.JPG", 7.5)]
+        let options = (0..<3).map { PhotoChoice(pick: $0, score: nil, auto: nil, job: UUID()) }
+        service.shortlist = true
+        service.choices = options
+        // The first candidate misses after editing. The second becomes the only
+        // automatic keeper, the third needs review and the fourth never uploads.
+        service.verdicts = [options[2].job: EditVerdict(decision: .review, score: 9),
+                            options[1].job: EditVerdict(decision: .save, score: 7)]
+        service.steps = [.ranked, .rejected, .childReady, .childReady]
+        let db = try history()
+        let result = try await importer().run(source: card) { _ in }
+        #expect(result.safeToUnplug && result.copied == 4 && result.reviewed == 4)
+        #expect(result.picked == 1 && result.suggestionsAdded == 1)
+        #expect(service.rawPaths.count == 3 && service.previews.count == 4)
+        #expect(service.events.filter { $0.hasPrefix("keep") } == ["keep0", "keep1", "keep2"])
+        #expect(service.events.prefix(while: { $0 != "download" }).filter { $0 == "raw" }.count == 3)
+        #expect(service.receipts == [options[1].job, options[2].job])
+        #expect(library.dates == [card.files[2].capturedAt])
+        #expect(result.previews.first?.selection?.verdict?.decision == .save)
+        #expect(try await db.takeReviewAlert())
+        #expect(try await !history().takeReviewAlert())
+        let model = ImportModel(service: service, library: library, root: root)
+        await model.resumeSaved()
+        let item = try #require(model.suggestions.first)
+        let edit = try #require(item.edit)
+        #expect(item.id == options[2].job && item.frame.verdict?.score == 9)
+        let expected = try #require(Bundle.main.url(forResource: "Peaks", withExtension: "jpg"))
+        #expect(try Data(contentsOf: edit) == Data(contentsOf: expected))
+        let thumbnail = try await PhotoProcessor().preview(expected)
+        #expect(try Data(contentsOf: item.preview) == thumbnail)
+        let stranger = try ImportHistory(root: root, owner: UUID())
+        #expect(try await stranger.suggestions().isEmpty)
+        let events = service.events
+        service.offline = true
+        library.fail = true
+        await model.decide(item, keep: true)
+        #expect(model.reviewError != nil && FileManager.default.fileExists(atPath: edit.path))
+        library.fail = false
+        await model.decide(item, keep: true)
+        await model.decide(item, keep: true)
+        #expect(library.dates == [card.files[2].capturedAt, card.files[4].capturedAt])
+        #expect(library.saved.last == edit && service.events == events)
+        #expect(try await db.pending().isEmpty)
+        #expect(try await db.suggestions().isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: edit.path))
+        #expect(!FileManager.default.fileExists(atPath: item.preview.path))
+    }
+
+    @Test func lostReviewReceiptNeverReeditsAndDismissIsLocal() async throws {
+        defer { clean() }
+        let pick = PhotoChoice(pick: 0, score: nil, auto: nil, job: UUID())
+        service.shortlist = true
+        service.choices = [pick]
+        service.verdicts[pick.job] = EditVerdict(decision: .review, score: 8)
+        service.steps = [.ranked, .childReady, .childReady]
+        service.dropReceipt = true
+        await #expect(throws: URLError.self) { try await importer().run(source: Card()) { _ in } }
+        let db = try history()
+        #expect(try await !db.takeReviewAlert())
+        #expect(try await db.pending().first?.delivered == true)
+        service.dropReceipt = false
+        _ = try await importer().run(source: nil) { _ in }
+        #expect(try await db.takeReviewAlert())
+        #expect(service.events.filter { $0 == "download" }.count == 1 && service.rawPaths.count == 1)
+        let item = try #require(try await db.suggestions().first)
+        let edit = try #require(item.edit)
+        try await db.decide(item.id, keep: false)
+        #expect(!FileManager.default.fileExists(atPath: edit.path))
+        #expect(library.dates.isEmpty)
+        #expect(try await db.pending().isEmpty)
+    }
+
+    @Test func missingVerdictCannotSaveOrNotify() async throws {
+        defer { clean() }
+        let pick = PhotoChoice(pick: 0, score: nil, auto: nil, job: UUID())
+        service.shortlist = true
+        service.choices = [pick]
+        service.steps = [.ranked, .childReady, .childReady, .childReady]
+        await #expect(throws: PhotoServiceError.self) { try await importer().run(source: Card()) { _ in } }
+        #expect(library.dates.isEmpty && service.receipts.isEmpty)
+        service.verdicts[pick.job] = EditVerdict(decision: .review, score: 8)
+        service.brokenJPEG = true
+        await #expect(throws: (any Error).self) { try await importer().run(source: nil) { _ in } }
+        let db = try history()
+        #expect(try await db.suggestions().isEmpty)
+        #expect(try await !db.takeReviewAlert())
+        service.brokenJPEG = false
+        service.verdicts[pick.job] = EditVerdict(decision: .save, score: 8)
+        _ = try await importer().run(source: nil) { _ in }
+        #expect(library.dates.count == 1)
+        #expect(try await !db.takeReviewAlert())
+    }
+
     @Test func emptyRankingDiscardsStagedCopiesWithoutUploadingAnOriginal() async throws {
         defer { clean() }
         service.steps = [.ranked]
@@ -469,12 +565,14 @@ private enum SaveError: Error { case denied }
 @MainActor
 private final class Library: PhotoDestination {
     var dates = [Date?]()
+    var saved = [URL]()
     var fail = false
     var cancelAfterSave = false
 
     func prepare() async throws {}
     func save(_ jpeg: URL, capturedAt: Date?) async throws {
         if fail { throw SaveError.denied }
+        saved.append(jpeg)
         dates.append(capturedAt)
         if cancelAfterSave { withUnsafeCurrentTask { $0?.cancel() } }
     }
@@ -490,6 +588,8 @@ private final class Server: PhotoService {
     var steps: [Step] = [.selecting, .needRaw, .received, .developing, .ready]
     var jobs = [UUID]()
     var choices = [PhotoChoice]()
+    var shortlist = false
+    var verdicts = [UUID: EditVerdict]()
     var receipts = [UUID]()
     var cancelled = [UUID]()
     var receiptStage = PhotoStatus.Stage.saved
@@ -528,8 +628,8 @@ private final class Server: PhotoService {
         let prefix = "\(userID)/\(job)/".lowercased()
         guard !steps.isEmpty else { throw PhotoServiceError.invalidResponse }
         switch steps.removeFirst() {
-        case .ranked: return PhotoStatus(stage: .ranked, choices: choices)
-        case .childReady: return PhotoStatus(stage: .ready, pick: 0, result: prefix + "result.jpg")
+        case .ranked: return PhotoStatus(stage: .ranked, choices: choices, shortlist: shortlist)
+        case .childReady: return PhotoStatus(stage: .ready, pick: 0, result: prefix + "result.jpg", verdict: verdicts[job])
         case .rejected: return PhotoStatus(stage: .rejected)
         case .previews: return PhotoStatus(stage: .previews, missing: [1])
         case .selecting: return PhotoStatus(stage: .selecting)
@@ -560,7 +660,7 @@ private final class Server: PhotoService {
     func download(path: String, to: URL) async throws {
         events.append("download")
         if brokenJPEG { try Data("bad".utf8).write(to: to); return }
-        let sample = try #require(Bundle.main.url(forResource: "Sailboat", withExtension: "jpg"))
+        let sample = try #require(Bundle.main.url(forResource: shortlist ? "Peaks" : "Sailboat", withExtension: "jpg"))
         try FileManager.default.copyItem(at: sample, to: to)
     }
 

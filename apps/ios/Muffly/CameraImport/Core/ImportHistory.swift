@@ -5,12 +5,14 @@ struct RankedFrame: Codable, Sendable {
     let parent: UUID
     let rank: Int
     let choice: PhotoChoice
+    var verdict: EditVerdict?
 }
 
 struct PhotoSuggestion: Identifiable, Sendable {
     let frame: RankedFrame
     let shot: Shot
     let preview: URL
+    let edit: URL?
     let onPhone: Bool
     var id: UUID { frame.choice.job }
 }
@@ -22,6 +24,8 @@ struct PhotoJob: Codable, Sendable {
     var started = false
     var saved = false
     var selection: RankedFrame? = nil
+    var shortlisted: Bool { selection != nil && selection?.choice.auto == nil }
+    var delivered: Bool { saved || selection?.verdict?.decision == .review }
 
     var formats: [String] { shots.map { $0.original.fileExtension } }
     var ids: [String] { shots.flatMap(\.ids) }
@@ -79,8 +83,11 @@ actor ImportHistory {
     func suggestions() throws -> [PhotoSuggestion] {
         try jobs("SELECT manifest FROM suggestions ORDER BY captured DESC, rowid").map { job in
             guard let frame = job.selection, let shot = job.shots.first else { throw HistoryError() }
-            return PhotoSuggestion(frame: frame, shot: shot, preview: previewURL(job.id),
-                                   onPhone: staged(job, 0) != nil)
+            let edit = frame.verdict == nil ? nil : editURL(job.id)
+            return PhotoSuggestion(frame: frame, shot: shot, preview: previewURL(job.id), edit: edit,
+                                   onPhone: edit != nil || staged(job, 0) != nil)
+        }.sorted {
+            ($0.frame.verdict?.score ?? 0) > ($1.frame.verdict?.score ?? 0)
         }
     }
 
@@ -143,12 +150,13 @@ actor ImportHistory {
         }
     }
 
-    /// Replace the burst with its keepers and review options in one commit.
-    func rank(_ job: PhotoJob, choices: [PhotoChoice]) throws -> [PhotoJob] {
+    /// Replace a burst atomically. Only legacy rankings can create unedited options.
+    func rank(_ job: PhotoJob, choices: [PhotoChoice], shortlist: Bool = false) throws -> [PhotoJob] {
         guard job.selection == nil, !job.saved, !choices.isEmpty,
               Set(choices.map(\.pick)).count == choices.count,
               Set(choices.map(\.job)).count == choices.count,
-              choices.allSatisfy({ job.shots.indices.contains($0.pick) && (1...10).contains($0.score) && $0.job != job.id })
+              choices.allSatisfy({ job.shots.indices.contains($0.pick) && $0.job != job.id &&
+                  (shortlist ? ($0.score == nil && $0.auto == nil) : ($0.auto != nil && (1...10).contains($0.score ?? 0))) })
         else { throw PhotoServiceError.invalidResponse }
 
         let parent = directory.appendingPathComponent(job.id.uuidString.lowercased())
@@ -163,7 +171,7 @@ actor ImportHistory {
                               [id, id]) { _ in throw PhotoServiceError.invalidResponse }
                     let frame = RankedFrame(parent: job.id, rank: index + 1, choice: choice)
                     let child = PhotoJob(id: choice.job, shots: [job.shots[choice.pick]], selection: frame)
-                    if choice.auto {
+                    if shortlist || choice.auto == true {
                         try store(child)
                         keepers.append(child)
                     } else {
@@ -172,7 +180,6 @@ actor ImportHistory {
                         try Data(contentsOf: source).write(to: preview, options: .atomic)
                         copies.append(preview)
                         try query("INSERT INTO suggestions VALUES (?, ?, ?)", [id, captured], JSONEncoder().encode(child))
-                        try query("INSERT INTO review_alerts VALUES (?)", [id])
                     }
                 }
                 try record(job.ids)
@@ -187,27 +194,61 @@ actor ImportHistory {
         }
     }
 
+    /// Publish the validated edit, its review image and the pending delivery receipt together.
+    func offer(_ job: PhotoJob, jpeg: URL, preview: Data) throws {
+        guard job.shortlisted, job.selection?.verdict?.decision == .review else { throw HistoryError() }
+        let id = job.id.uuidString.lowercased()
+        guard try jobs("SELECT manifest FROM pending WHERE id=?", [id]).first?.delivered == false,
+              try jobs("SELECT manifest FROM suggestions WHERE id=?", [id]).isEmpty else { throw HistoryError() }
+        let captured = String((job.shots[0].date ?? Date()).timeIntervalSince1970)
+        let edit = editURL(job.id)
+        let thumbnail = previewURL(job.id)
+        do {
+            try Data(contentsOf: jpeg, options: .mappedIfSafe).write(to: edit, options: .atomic)
+            try preview.write(to: thumbnail, options: .atomic)
+            try transaction {
+                try store(job)
+                try query("INSERT INTO suggestions SELECT id, ?, manifest FROM pending WHERE id=?", [captured, id])
+                try query("INSERT INTO review_alerts VALUES (?)", [id])
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: edit)
+            try? FileManager.default.removeItem(at: thumbnail)
+            throw error
+        }
+    }
+
     func decide(_ id: UUID, keep: Bool) throws {
         let key = [id.uuidString.lowercased()]
         var dismissed: PhotoJob?
         try transaction {
-            if keep {
+            guard let job = try jobs("SELECT manifest FROM suggestions WHERE id=?", key).first else { return }
+            if keep && !job.delivered {
                 try query("INSERT OR IGNORE INTO pending SELECT id, manifest FROM suggestions WHERE id=?", key)
             } else {
-                dismissed = try jobs("SELECT manifest FROM suggestions WHERE id=?", key).first
+                dismissed = job
             }
             try query("DELETE FROM suggestions WHERE id=?", key)
             try query("DELETE FROM review_alerts WHERE id=?", key)
         }
         if let dismissed { release(dismissed) }
         try? FileManager.default.removeItem(at: previewURL(id))
+        try? FileManager.default.removeItem(at: editURL(id))
     }
 
     /// One alert for the whole import, even across process restarts. Existing
     /// suggestions from before this feature never create a new alert.
     func takeReviewAlert() throws -> Bool {
-        try query("DELETE FROM review_alerts WHERE NOT EXISTS (SELECT 1 FROM pending)")
-        return sqlite3_changes(database) > 0
+        var ready = false
+        try query("DELETE FROM review_alerts WHERE NOT EXISTS (SELECT 1 FROM pending) RETURNING id") { row in
+            if let id = UUID(uuidString: String(cString: sqlite3_column_text(row, 0))),
+               FileManager.default.fileExists(atPath: editURL(id).path) { ready = true }
+        }
+        return ready
+    }
+
+    private func editURL(_ id: UUID) -> URL {
+        directory.appendingPathComponent(id.uuidString.lowercased() + "-edited.jpg")
     }
 
     private func previewURL(_ id: UUID) -> URL {

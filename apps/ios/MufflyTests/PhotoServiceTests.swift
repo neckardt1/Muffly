@@ -136,7 +136,7 @@ private final class PhotoProtocol: URLProtocol {
         default: return respond(403)
         }
         switch (request.httpMethod, request.url?.path) {
-        case ("POST", "/rest/v1/rpc/photo_begin_ranked") where matches(["p_job": burst, "p_formats": ["arw", "dng"]]):
+        case ("POST", "/rest/v1/rpc/photo_begin_shortlist") where matches(["p_job": burst, "p_formats": ["arw", "dng"]]):
             respond(200, #"{"stage":"previews","missing":[1],"choices":[]}"#)
         case ("POST", "/rest/v1/rpc/photo_status") where matches(["p_job": burst]):
             respond(200, #"""

@@ -37,9 +37,16 @@ enum PhotoAction: String, Codable, Sendable {
 
 struct PhotoChoice: Codable, Sendable, Equatable {
     let pick: Int
-    let score: Int
-    let auto: Bool
+    // Only earlier ranked imports included decisions at the preview stage.
+    let score: Int?
+    let auto: Bool?
     let job: UUID
+}
+
+struct EditVerdict: Codable, Sendable, Equatable {
+    enum Decision: String, Codable, Sendable { case save, review, reject }
+    let decision: Decision
+    let score: Int
 }
 
 struct PhotoStatus: Codable, Sendable {
@@ -54,9 +61,12 @@ struct PhotoStatus: Codable, Sendable {
     let result: String?
     let detail: String?
     let choices: [PhotoChoice]?
+    let shortlist: Bool?
+    let verdict: EditVerdict?
 
     init(stage: Stage, pick: Int? = nil, missing: [Int] = [], raw: String? = nil,
-         result: String? = nil, detail: String? = nil, choices: [PhotoChoice]? = nil) {
+         result: String? = nil, detail: String? = nil, choices: [PhotoChoice]? = nil,
+         shortlist: Bool? = nil, verdict: EditVerdict? = nil) {
         self.stage = stage
         self.pick = pick
         self.missing = missing
@@ -64,6 +74,8 @@ struct PhotoStatus: Codable, Sendable {
         self.result = result
         self.detail = detail
         self.choices = choices
+        self.shortlist = shortlist
+        self.verdict = verdict
     }
 }
 
@@ -115,7 +127,7 @@ final class SupabasePhotoService: PhotoService {
         guard (1...20).contains(formats.count), formats.allSatisfy({ $0 == "arw" || $0 == "dng" }) else {
             throw PhotoServiceError.invalidPreview
         }
-        return try await rpc("begin_ranked", job: job, parameters: ["p_formats": formats])
+        return try await rpc("begin_shortlist", job: job, parameters: ["p_formats": formats])
     }
 
     func keep(job: UUID, pick: Int) async throws -> PhotoStatus {

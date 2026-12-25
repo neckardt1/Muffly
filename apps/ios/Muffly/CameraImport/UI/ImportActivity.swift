@@ -24,8 +24,16 @@ extension SourceActivity {
 }
 
 extension RankedFrame {
-    var rating: String { "Rank \(rank) · \(choice.score)/10" }
-    var label: String { (choice.auto ? "Auto pick" : "Your pick") + " · " + rating }
+    var rating: String {
+        if let verdict { return "Edited · \(verdict.score)/10" }
+        if let score = choice.score { return "Earlier import · \(score)/10" }
+        return "Shortlisted for editing"
+    }
+    var label: String {
+        if let verdict { return (verdict.decision == .save ? "Auto pick" : "Your pick") + " · " + rating }
+        guard let auto = choice.auto else { return rating }
+        return (auto ? "Auto pick" : "Your pick") + " · " + rating
+    }
 }
 
 extension CopyTiming {
@@ -52,12 +60,12 @@ extension ImportProgress {
         case .checking: "Checking saved queue"
         case .uploadingPreview: "Sending previews"
         case .queued: "Waiting for the server"
-        case .selecting: "Codex is ranking"
+        case .selecting: "Codex is shortlisting"
         case .uploadingRAW: "Sending selected RAW"
-        case .developing: "Editing in darktable"
+        case .developing: "Editing and reviewing"
         case .downloading: "Downloading JPEG"
-        case .confirming: "Confirming saved photo"
-        case .rejected: "No pick in this burst"
+        case .confirming: "Confirming delivery"
+        case .rejected: selected == nil ? "No pick in this burst" : "Edit declined"
         case .offline: "Waiting to reconnect"
         case .failed: "Server processing failed"
         case .saving: "Saving to Photos"

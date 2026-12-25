@@ -72,7 +72,9 @@ struct ImportActivityTests {
         await model.decide(last, keep: true)
         try await finish()
         #expect(model.suggestions.isEmpty)
-        #expect(model.progress.previews.first?.selection?.choice == last.frame.choice)
+        #expect(model.progress.picked == 2)
+        let edit = try #require(last.edit)
+        #expect(!FileManager.default.fileExists(atPath: edit.path))
         #expect(!FileManager.default.fileExists(atPath: first.preview.path))
         #expect(!FileManager.default.fileExists(atPath: last.preview.path))
     }

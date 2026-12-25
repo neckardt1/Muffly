@@ -9,8 +9,8 @@ struct SuggestionReview: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 22) {
                     Text(model.input == .sample
-                         ? "These are sample previews. Try keeping one to simulate the edit."
-                         : "Codex ranks each burst. Keep a frame to edit its RAW and save it to Photos. Dismiss frees its local copy. The camera original stays untouched.")
+                         ? "These sample edits stay in Muffly. Try keeping one."
+                         : "Keep saves the finished edit to Photos. Dismiss removes Muffly’s copy. Your camera originals stay untouched.")
                         .font(.subheadline).foregroundStyle(.secondary)
                     if let error = model.reviewError {
                         Text(error).foregroundStyle(.orange)
@@ -34,8 +34,8 @@ struct SuggestionReview: View {
                                 Label("Preview unavailable", systemImage: "photo.badge.exclamationmark")
                             }
                             Text(item.shot.original.name).font(.caption).foregroundStyle(.secondary)
-                            if model.input != .sample {
-                                Label(item.onPhone ? "RAW on iPhone" : "Reconnect the card to keep",
+                            if item.edit == nil {
+                                Label(item.onPhone ? "Earlier preview · Keep uploads the RAW for editing" : "Earlier preview · Reconnect the card to edit",
                                       systemImage: item.onPhone ? "iphone" : "cable.connector")
                                     .font(.subheadline)
                             }
@@ -43,7 +43,7 @@ struct SuggestionReview: View {
                                 Button("Dismiss") { decide(item, keep: false) }
                                     .buttonStyle(.bordered).tint(.primary)
                                 Spacer()
-                                Button("Keep & edit") { decide(item, keep: true) }
+                                Button(item.edit == nil ? "Keep & edit" : "Keep") { decide(item, keep: true) }
                                     .buttonStyle(.borderedProminent).foregroundStyle(.black)
                             }
                             .controlSize(.large)
@@ -63,7 +63,7 @@ struct SuggestionReview: View {
     private func decide(_ item: PhotoSuggestion, keep: Bool) {
         Task {
             await model.decide(item, keep: keep)
-            if model.reviewError == nil && (keep || model.suggestions.isEmpty) { dismiss() }
+            if model.reviewError == nil && ((keep && item.edit == nil) || model.suggestions.isEmpty) { dismiss() }
         }
     }
 }

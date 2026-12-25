@@ -4,9 +4,23 @@ Use the existing Supabase project, publishable key and the user's signed-in pass
 Start one selection job per burst from CameraImport. Keep the ordered local shot IDs, original
 capture dates and a lowercase UUID on the phone. Send no names, paths or EXIF in the manifest.
 
-## Ranked bursts
+## Shortlist and edited review
 
-For new bursts use `photo_begin_ranked` with the same arguments, preview uploads and
+New clients start with `photo_begin_shortlist`. A ranked parent with `shortlist: true` returns only
+`pick` and `job` for each frame worth editing. Empty shortlists are rejected. Queue all those
+children locally, call `photo_keep` for each original pick index and send only the requested
+RAWs. The child has pick 0. Each ticket still grants access to that job alone.
+
+After exporting, Codex judges a stripped image made from the finished JPEG. A rejected edit
+goes directly to cleanup. A ready child carries a `verdict` such as
+`{"decision":"review","score":8}`. A `save` decision requires a successful Photos write.
+For `review`, persist the full JPEG, display image and account-local suggestion before
+acknowledging delivery with `photo_action` and `saved`. Both paths checkpoint before the
+receipt. The importing phone can alert once the queue drains. Keep and Dismiss run locally.
+
+## Earlier ranked bursts
+
+Existing installs use `photo_begin_ranked` with the same arguments, preview uploads and
 `photo_status` polling described below. Existing installs using `photo_begin` keep their
 single-pick behavior. Decode one additional stage, `ranked`, and optional field `choices`.
 

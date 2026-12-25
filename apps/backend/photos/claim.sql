@@ -12,6 +12,8 @@ with next as (
    stage=case stage when 'previews' then 'selecting' when 'need_raw' then 'developing' else stage end
  from next n where n.owner_id=j.owner_id and n.id=j.id
  returning j.ticket,j.stage,photos.prefix(j) as prefix,photos.raw_path(j) as raw,
-           j.choices is not null as ranked,cardinality(j.formats) as count
+           j.choices is not null as ranked,cardinality(j.formats) as count,
+           coalesce((select p.shortlist from photos.jobs p
+                     where p.owner_id=j.owner_id and p.id=j.source_job),j.shortlist) as shortlist
 )
 select row_to_json(c) from claimed c

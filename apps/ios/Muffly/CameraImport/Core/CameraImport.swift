@@ -155,9 +155,18 @@ final class CameraImport {
                 } catch { try await retry(error) }
             }
         }
-        // Reverse once so newly ranked keepers can run before the next burst.
+        // Submit all shortlisted originals before waiting on slow edits. A restart
+        // simply reopens each persisted child and checks which uploads made it.
+        var submitted = [PhotoJob]()
+        var submitting = true
         jobs.reverse()
-        while var job = jobs.popLast() {
+        while !jobs.isEmpty || !submitted.isEmpty {
+            if jobs.isEmpty {
+                jobs = submitted.reversed()
+                submitted.removeAll()
+                submitting = false
+            }
+            var job = jobs.removeLast()
             try Task.checkCancellation()
             if job.saved { state.picked += 1 }
             state.current = nil
@@ -165,26 +174,29 @@ final class CameraImport {
             state.jobID = job.id
             let directory = history.directory.appendingPathComponent(job.id.uuidString.lowercased())
             var status = initial.removeValue(forKey: job.id)
-            var children: [PhotoJob]?
+            let outcome: Outcome
             while true {
                 try Task.checkCancellation()
                 do {
-                    children = try await process(&job, recovery: &choice, initial: status)
+                    outcome = try await process(&job, recovery: &choice, initial: status, submitting: submitting)
                     break
                 } catch {
                     status = nil
                     try await retry(error)
                 }
             }
-            if let children {
-                // rank() committed these jobs and retired the parent together.
+            switch outcome {
+            case .submitted:
+                submitted.append(job)
+            case .children(let children):
                 jobs.append(contentsOf: children.reversed())
-            } else {
+                state.reviewed += job.shots.count - children.count
+            case .finished:
                 try await history.remove(job)
+                state.reviewed += job.shots.count
             }
             try? FileManager.default.removeItem(at: directory)
-            state.reviewed += job.shots.count - (children?.count ?? 0)
-            state.pending = jobs.count
+            state.pending = jobs.count + submitted.count
             choice = nil
         }
         try Task.checkCancellation()
@@ -271,17 +283,19 @@ final class CameraImport {
         }
     }
 
+    private enum Outcome { case children([PhotoJob]), submitted, finished }
+
     private func process(_ job: inout PhotoJob, recovery: inout Recovery?,
-                         initial: PhotoStatus?) async throws -> [PhotoJob]? {
+                         initial: PhotoStatus?, submitting: Bool) async throws -> Outcome {
         announce(.checking, job.selection == nil ? nil : job.shots.first?.original, detail: job.selection?.label)
         var status: PhotoStatus
         if let initial { status = initial }
         else { status = try await open(&job) }
-        if recovery == .cancel, !job.saved {
+        if recovery == .cancel, !job.delivered {
             // Ranking may have finished while the phone was offline. That parent is already terminal.
             if status.stage == .ranked {
                 state.skipped += job.shots.count
-                return nil
+                return .finished
             }
             status = try await service.action(job: job.id, action: .cancelled)
         } else if recovery == .retry, status.stage == .failed {
@@ -301,7 +315,7 @@ final class CameraImport {
             switch status.stage {
             case .previews:
                 if status.missing.isEmpty {
-                    announce(.queued, detail: "All previews received. Waiting for selection.")
+                    announce(.queued, detail: "All previews received. Waiting for a shortlist.")
                 } else {
                     let files = try previews(job, missing: status.missing)
                     announce(.uploadingPreview, detail: "\(files.count) remaining")
@@ -315,11 +329,11 @@ final class CameraImport {
                 if choices.isEmpty {
                     announce(.rejected)
                     try await history.record(job.ids)
-                    return nil
+                    return .finished
                 }
-                let children = try await history.rank(job, choices: choices)
+                let children = try await history.rank(job, choices: choices, shortlist: status.shortlist == true)
                 state.suggestionsAdded += choices.count - children.count
-                return children
+                return .children(children)
             case .needRaw:
                 guard let index, let picked else { throw PhotoServiceError.invalidResponse }
                 state.current = nil
@@ -336,61 +350,79 @@ final class CameraImport {
                 } else {
                     announce(.queued, picked.original, detail: "RAW received. Waiting for darktable.")
                 }
+                if submitting && job.shortlisted { return .submitted }
             case .developing:
                 announce(.developing, picked?.original, detail: status.detail)
+                if submitting && job.shortlisted { return .submitted }
             case .ready:
                 guard let picked, let result = status.result, result == prefix + "result.jpg" else {
                     throw PhotoServiceError.invalidResponse
                 }
-                if !job.saved {
-                    try await save(result, for: picked)
-                    // Checkpoint Photos immediately, even if Stop was tapped while PhotoKit was writing.
-                    job.saved = true
-                    try await history.store(job)
+                if !job.delivered {
+                    if job.shortlisted {
+                        guard let verdict = status.verdict, (1...10).contains(verdict.score), verdict.decision != .reject
+                        else { throw PhotoServiceError.invalidResponse }
+                    } else if status.verdict != nil { throw PhotoServiceError.invalidResponse }
+                    job = try await receive(result, for: picked, job: job, verdict: status.verdict)
                 }
                 try await history.record(job.ids)
                 try Task.checkCancellation()
                 announce(.confirming, picked.original)
                 let receipt = try await service.action(job: job.id, action: .saved)
                 guard receipt.stage == .saved else { throw PhotoServiceError.invalidResponse }
-                return nil
+                return .finished
             case .rejected, .saved:
                 if status.stage == .rejected { announce(.rejected) }
                 try await history.record(job.ids)
-                return nil
+                return .finished
             case .failed:
                 announce(.failed, picked?.original ?? job.shots.first?.original)
                 throw ImportFailure.worker(status.detail ?? "Photo processing failed. Retry or cancel this burst.")
             case .cancelled:
                 state.skipped += job.shots.count
-                return nil
+                return .finished
             }
             if wait { try await Task.sleep(for: pollInterval) }
             status = try await service.status(job: job.id)
         }
     }
 
-    private func save(_ result: String, for shot: Shot) async throws {
+    private func receive(_ result: String, for shot: Shot, job: PhotoJob, verdict: EditVerdict?) async throws -> PhotoJob {
+        var delivered = job
+        delivered.selection?.verdict = verdict
+        state.selected = delivered.selection
         let scratch = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: scratch) }
         let output = scratch.appendingPathComponent("Muffly.jpg")
         let file = shot.original
-        if let destination {
+        if let destination, verdict?.decision != .review {
             announce(.authorizingPhotos)
             try await destination.prepare()
         }
         announce(.downloading, file)
         try await service.download(path: result, to: output)
         try await processor.validateJPEG(output)
+        if verdict?.decision == .review {
+            let preview = try await processor.preview(output)
+            try Task.checkCancellation()
+            try await history.offer(delivered, jpeg: output, preview: preview)
+            state.suggestionsAdded += 1
+            announce(.recording, file)
+            return delivered
+        }
         let thumbnail = state.previews.count < 12 ? try? await processor.preview(output) : nil
         try Task.checkCancellation()
         if let destination {
             announce(.saving, file)
             try await destination.save(output, capturedAt: shot.date)
         }
+        // Checkpoint immediately, even if Stop was tapped while PhotoKit was writing.
+        delivered.saved = true
         state.picked += 1
         if let thumbnail { state.previews.append(PickPreview(data: thumbnail, selection: state.selected)) }
         announce(.recording, file)
+        try await history.store(delivered)
+        return delivered
     }
 
     private func previewURL(_ job: PhotoJob, _ index: Int) -> URL {
@@ -434,7 +466,7 @@ final class CameraImport {
     /// the next original, encode one local preview, even across burst boundaries.
     private func stage(_ jobs: [PhotoJob]) async throws {
         try await withThrowingTaskGroup(of: PreviewResult.self) { group in
-            for job in jobs where !job.saved {
+            for job in jobs where !job.delivered {
                 let directory = history.directory.appendingPathComponent(job.id.uuidString.lowercased())
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
                 for i in job.shots.indices {

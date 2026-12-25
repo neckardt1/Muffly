@@ -45,7 +45,7 @@ def ask(folder, pictures, prompt, fields):
     return json.loads(result.stdout)
 
 
-def select(folder, count, ranked=False):
+def select(folder, count, ranked=False, shortlist=False):
     pictures = []
     for i in range(count):
         dest = f'frame-{i}.jpg'
@@ -53,6 +53,16 @@ def select(folder, count, ranked=False):
             f'jpeg:input-{i}.jpg[0]','-auto-orient','-thumbnail','1024x1024>','-strip',dest],
             capture_output=True,check=True,timeout=20)
         pictures.append(dest)
+    if shortlist:
+        picks = ask(folder,pictures,
+            f'Which frames (0 through {count-1} in order) are worth a RAW edit and a second look? '
+            'Include promising maybes, candid or funny moments. Skip obvious misses and redundant copies. '
+            'Return only frame numbers. An empty list is fine.',
+            {'picks':dict(type='array',items=dict(type='integer',enum=list(range(count))))})['picks']
+        if (not isinstance(picks,list) or len(picks)>count or
+            any(type(i) is not int or not 0<=i<count for i in picks) or len(set(picks))!=len(picks)):
+            raise ValueError('Invalid shortlist')
+        return [dict(pick=i) for i in picks]
     if ranked:
         fields = dict(pick=dict(type='integer',enum=list(range(count))),
                       score=dict(type='integer',enum=list(range(1,11))),auto=dict(type='boolean'))
@@ -75,6 +85,22 @@ def select(folder, count, ranked=False):
     if type(pick) is not int or not -1 <= pick < count:
         raise ValueError('Invalid frame')
     return pick
+
+
+def judge(folder):
+    # Judge the exported pixels after the last adjustment, not an intermediate proof.
+    subprocess.run(sandbox(folder)+['convert','-define','jpeg:size=1600x1600',
+        '-limit','area','24MP','-limit','disk','128MiB','jpeg:result.jpg[0]','-auto-orient',
+        '-thumbnail','1600x1600>','-strip','finished.jpg'],check=True,capture_output=True,timeout=45)
+    options = ['save','review','reject']
+    verdict = ask(folder,['finished.jpg'],
+        'Judge this finished edit. Save confident keepers, leave worthwhile personal calls for review, '
+        'and reject misses. Consider the moment as well as image quality. Score the edit out of ten.',
+        dict(decision=dict(type='string',enum=options),score=dict(type='integer',enum=list(range(1,11)))))
+    if (not isinstance(verdict,dict) or set(verdict)!={'decision','score'} or
+        verdict['decision'] not in options or type(verdict['score']) is not int or not 1<=verdict['score']<=10):
+        raise ValueError('Invalid edit decision')
+    return verdict
 
 
 def validate_choices(choices, count):
