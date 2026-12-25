@@ -82,7 +82,12 @@ A request never edits the card or its schedule. Custom sets and browsing stay in
 
 ## Notifications
 
-Account → Account settings & sign out → Enable notifications opts the iPhone into
+Push delivery is pending Apple signing setup. Enable Push Notifications for the app
+identifier in the Apple Developer account and refresh the Xcode Cloud signing profiles.
+Then set the Xcode build setting `MUFFLY_APNS_ENTITLEMENTS = Muffly.entitlements`
+and verify an archive. Until then, permission can be requested but registration stays off.
+
+Account → Account settings & sign out → Enable notifications opts a configured iPhone into
 morning practice reminders and alerts for completed photo edits. Turn these off in
 Notification settings. Alerts use generic wording. Tapping opens the matching app.
 Test both a development device and a signed TestFlight build. Simulators and local

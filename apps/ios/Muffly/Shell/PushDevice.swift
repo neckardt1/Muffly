@@ -28,6 +28,7 @@ final class PushDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCen
 @MainActor @Observable
 final class PushDevice {
     static let shared = PushDevice()
+    static let configured = Bundle.main.object(forInfoDictionaryKey: "MufflyPushEntitlements") as? String == "Muffly.entitlements"
     private var api: AccountAPI?
     var status: String?
     var destination: String?
@@ -41,7 +42,7 @@ final class PushDevice {
     }
 
     func connect(_ account: PhotoAccount) async {
-        guard let owner = account.userID else { return }
+        guard Self.configured, let owner = account.userID else { return }
         let session = AccountAPI(account: account, owner: owner)
         let settings = await UNUserNotificationCenter.current().notificationSettings()
         guard session.active else { return }
