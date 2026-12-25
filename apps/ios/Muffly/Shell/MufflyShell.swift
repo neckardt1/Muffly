@@ -32,6 +32,7 @@ struct MufflyShell: View {
     }
 
     @Environment(\.scenePhase) private var phase
+    @Environment(\.scenePhase) private var phase
     @State private var account = PhotoAccount()
     @State private var practice: PracticeStore?
     @State private var listener: ListeningPlayer?
@@ -97,7 +98,18 @@ struct MufflyShell: View {
         .onChange(of: screen) {
             UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         }
+        .onChange(of: PushDevice.shared.destination, initial: true) {
+            guard let kind = PushDevice.shared.destination else { return }
+            PushDevice.shared.destination = nil
+            guard !importing else { return }
+            if kind == "habits" { study() } else { center(.photos) }
+        }
+        .task(id: phase) {
+            if phase == .active { await PushDevice.shared.connect(account) }
+        }
         .onChange(of: account.userID) {
+            if account.userID == nil { PushDevice.shared.stop() }
+            else { Task { await PushDevice.shared.connect(account) } }
             practice = nil
             if screen == .practice { center(.habits) }
             listener?.close()

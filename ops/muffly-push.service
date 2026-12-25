@@ -1,0 +1,14 @@
+[Unit]
+Description=Muffly APNs provider
+ConditionPathExists=%h/db-release-state/apns.p8
+ConditionPathExists=%h/db-release-state/apns.json
+
+[Service]
+WorkingDirectory=%h/neckardt-release
+ExecStart=/usr/bin/node ops/muffly-push.mjs
+Restart=on-failure
+RestartSec=60
+UMask=0077
+
+[Install]
+WantedBy=default.target
