@@ -1,7 +1,7 @@
 import Foundation
 
 enum Module: String, CaseIterable {
-    case tasks = "Tasks", habits = "Habits", photos = "Photos", books = "Audiobooks", nounly = "Nounly", sites = "Sites", account = "Account"
+    case tasks = "Tasks", habits = "Habits", photos = "Photos", books = "Audiobooks", nounly = "Nounly", alarm = "Alarm", sites = "Sites", account = "Account"
 }
 
 // Only navigation targets belong here. Never pass an arbitrary external URL

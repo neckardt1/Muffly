@@ -2,6 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>NSAlarmKitUsageDescription</key>
+    <string>Muffly rings the wake-up alarm you set on this iPhone.</string>
+    <key>NSHomeKitUsageDescription</key>
+    <string>Muffly schedules sunrise scenes for the lights you choose and removes them when you edit or cancel.</string>
     <key>MufflyPushEntitlements</key>
     <string>$(MUFFLY_APNS_ENTITLEMENTS)</string>
     <key>UIBackgroundModes</key>

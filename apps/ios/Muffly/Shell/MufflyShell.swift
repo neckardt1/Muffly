@@ -7,6 +7,7 @@ private extension Module {
         case .habits: "rectangle.on.rectangle"
         case .photos: "camera"
         case .books: "headphones"
+        case .alarm: "alarm.fill"
         case .nounly: "text.book.closed"
         case .sites: "globe"
         case .account: "person.crop.circle"
@@ -19,6 +20,7 @@ private extension Module {
         case .habits: .green
         case .photos: .orange
         case .books: .purple
+        case .alarm: .orange
         case .nounly: .indigo
         case .sites: .teal
         case .account: .secondary
@@ -235,6 +237,7 @@ struct MufflyShell: View {
         Section("Today") {
             row("Tasks", Module.tasks.icon, .blue, data.tasks.map { "\($0.tasks.count) open" }) { center(.tasks) }
             row("Habit practice", Module.habits.icon, .green, due) { center(.habits) }
+            row("Alarm", Module.alarm.icon, .orange) { center(.alarm) }
             if let camera, !camera.suggestions.isEmpty {
                 row("Review suggestions", "photo.stack", .orange, "\(camera.suggestions.count)") { photos(.review) }
             }
@@ -313,6 +316,10 @@ struct MufflyShell: View {
                         row(entry.title, "play", app.color) { listen(entry.slug) }
                     }
                 }
+            }
+        case .alarm:
+            if let owner = account.userID {
+                WakePanel(owner: owner).id(owner)
             }
         case .nounly:
             Section { row("Practice nouns", app.icon, app.color) { nounly() } }
