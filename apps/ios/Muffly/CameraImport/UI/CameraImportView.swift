@@ -129,8 +129,9 @@ struct CameraImportView: View {
         )) { Button("OK") {} } message: { Text(folderError ?? "") }
         .onChange(of: scenePhase, initial: true) { old, new in
             if new == .background {
-                wasBackgrounded = true
-                if model.isRunning { model.stop() }
+                // The USB browser and Files scope require the foreground. The
+                // durable queue and system-owned transfers do not.
+                wasBackgrounded = model.pauseCameraIfNeeded()
             }
             guard new == .active else { return }
             photos = PHPhotoLibrary.authorizationStatus(for: .addOnly)
@@ -206,6 +207,7 @@ struct CameraImportView: View {
                 Text(model.title)
                     .font(.largeTitle.bold()).tracking(-1)
                     .fixedSize(horizontal: false, vertical: true)
+                if !model.needsSignIn && !model.waiting { milestones }
                 if model.needsSignIn {
                     Text("Connect your Sony and sign in with your Neckardt Apps account. Codex ranks small previews. Muffly saves automatic picks to Photos and lets you review other suggestions.").foregroundStyle(.secondary)
                 } else if let message = model.error {
@@ -225,6 +227,42 @@ struct CameraImportView: View {
                 if let seconds = model.delay(at: clock.date) {
                     notice("No update for \(seconds)s. " + delayHint)
                 }
+            }
+        }
+    }
+
+    @ViewBuilder private var milestones: some View {
+        if state.safeToUnplug {
+            Label(sample || state.sourceName == "Saved queue" ? "1 · Copied to iPhone" : "1 · Safe to unplug",
+                  systemImage: "checkmark.circle.fill")
+                .foregroundStyle(.green).font(.headline)
+            if !sample && state.sourceName != "Saved queue" {
+                Text("Keep the card as your backup.").font(.subheadline).foregroundStyle(.secondary)
+            }
+            if complete {
+                Label("3 · Review", systemImage: "photo.stack").font(.headline)
+            } else if model.error == nil && !model.isStopping {
+                if state.canBackground {
+                    Label(sample ? "2 · Processing" : "2 · You can switch apps", systemImage: "arrow.up.circle")
+                        .font(.headline)
+                    if !sample {
+                        Text("iOS can pause work. Reopen Muffly to finish if needed, especially after a force quit.")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
+                } else if state.stage == .offline {
+                    Text("Saved offline. Reopen Muffly when you’re online to resume.").font(.subheadline)
+                } else {
+                    Text("Keep Muffly open while it queues the uploads.").font(.subheadline)
+                }
+            }
+        } else if !complete && [.connecting, .preparing, .transferring, .reading].contains(state.stage) {
+            Label(sample ? "1 · Copying to iPhone" : "1 · Keep the camera connected", systemImage: "cable.connector")
+                .font(.headline)
+            if state.total > 0 {
+                Text("\(state.copied) of \(state.total) originals copied · Keep Muffly open")
+                    .font(.subheadline.monospacedDigit())
+                ProgressView(value: Double(state.copied), total: Double(state.total))
+                    .accessibilityLabel("Originals copied")
             }
         }
     }
@@ -358,7 +396,7 @@ struct CameraImportView: View {
     private var counts: some View {
         VStack(alignment: .leading, spacing: 13) {
             if state.stage != .preparing {
-                if state.total > 0 {
+                if state.total > 0 && ![.reading, .transferring].contains(state.stage) {
                     HStack {
                         Text("\(state.reviewed) of \(state.total) \(state.skipped > 0 ? "processed" : "reviewed")")
                         Spacer()
@@ -420,7 +458,7 @@ struct CameraImportView: View {
                             model.start(.camera, recovery: state.stage == .failed ? .retry : nil)
                         } else { model.start(.camera) }
                     }.buttonStyle(ImportButton())
-                    if model.error != nil, state.pending > 0, !sample,
+                    if model.error != nil, state.pending > 0, state.jobID != nil, !sample,
                        ![.confirming, .recording, .saving].contains(state.stage) {
                         Button(state.selected == nil ? "Cancel this burst" : "Cancel this edit") { cancelPresented = true }
                     }

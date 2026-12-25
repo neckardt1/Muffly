@@ -3,6 +3,9 @@ import UIKit
 
 @MainActor @Observable
 final class ImportModel {
+    // One queue consumer for the shell, background wakes and USB/Files.
+    static let shared = ImportModel()
+
     enum Input: Equatable {
         case camera, sample, folder(URL)
     }
@@ -49,17 +52,45 @@ final class ImportModel {
         self.cameraFolder = cameraFolder ?? CameraFolder(owner: account.userID)
     }
 
-    func accountChanged() {
+    func accountChanged(openCamera: Bool) {
         task?.cancel()
         runID = UUID()
         UIApplication.shared.isIdleTimerDisabled = false
         isRunning = false
+        isStopping = false
+        stopped = false
+        error = nil
+        cardHint = nil
+        progress = ImportProgress()
         cameraFolder = CameraFolder(owner: account.userID)
         history = nil
         suggestions = []
         reviewError = nil
         activity = ImportActivity()
-        start(.camera)
+        if openCamera { start(.camera) }
+        else { input = .camera }
+    }
+
+    /// A background wake or app launch must never start USB discovery or mount Files.
+    func resumeSaved() async {
+        let id = runID
+        guard !isRunning, !deciding, !stopped, error == nil, input != .sample,
+              let owner = testService?.userID ?? account.userID else { return }
+        do {
+            let db = try ImportHistory(root: root, owner: owner)
+            let hasWork = try await db.pending().isEmpty == false
+            guard id == runID, !deciding else { return }
+            history = db
+            if hasWork { start(.camera, restored: true) }
+            else { await refreshSuggestions(id) }
+        } catch {
+            if id == runID { self.error = error.localizedDescription }
+        }
+    }
+
+    func finishSavedWork() async {
+        await resumeSaved()
+        if !waiting && input != .sample { await task?.value }
     }
 
     var waiting: Bool {
@@ -104,7 +135,8 @@ final class ImportModel {
     }
 
     func activate() {
-        guard !isRunning, ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+        guard !isRunning, progress.stage != .finished, error == nil || stopped,
+              ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
         #if targetEnvironment(simulator)
         // Keep the results visible when coming back from the simulated Photos app.
         guard input != .sample || progress.stage != .finished else { return }
@@ -141,7 +173,7 @@ final class ImportModel {
             suggestions.removeAll { $0.id == suggestion.id }
             reviewError = nil
             activity.record((keep ? "Queued " : "Dismissed ") + suggestion.shot.original.name)
-            if keep { start(input, restored: true) }
+            if keep { start(input == .sample ? .sample : .camera, restored: suggestion.onPhone) }
         } catch {
             if id == runID { reviewError = error.localizedDescription }
         }
@@ -184,6 +216,8 @@ final class ImportModel {
 
     func start(_ input: Input, restored: Bool = false, recovery: CameraImport.Recovery? = nil) {
         guard !isRunning || waiting else { return }
+        let recoveryJob = recovery == nil ? nil : progress.jobID
+        let queueOnly = restored && (input == .camera || input == .sample)
         let previous = task
         previous?.cancel()
         let id = UUID()
@@ -206,6 +240,7 @@ final class ImportModel {
         stopped = false
         isStopping = false
         progress = ImportProgress()
+        if queueOnly { progress.stage = .checking }
         cardHint = nil
         if needsSignIn {
             isRunning = false
@@ -228,6 +263,7 @@ final class ImportModel {
             defer {
                 if id == runID {
                     UIApplication.shared.isIdleTimerDisabled = false
+                    if input != .sample && testService == nil { PhotoBackground.endGrace() }
                     isRunning = false
                     isStopping = false
                     task = nil
@@ -240,7 +276,7 @@ final class ImportModel {
                     if !restored { await cameraFolder.remember(url) }
                     try Task.checkCancellation()
                 }
-                try await run(input, id: id, recovery: recovery)
+                try await run(input, id: id, recovery: recovery, recoveryJob: recoveryJob, queueOnly: queueOnly)
             } catch {
                 guard id == runID else { return }
                 if Task.isCancelled {
@@ -266,7 +302,8 @@ final class ImportModel {
         }
     }
 
-    private func run(_ input: Input, id: UUID, recovery: CameraImport.Recovery?) async throws {
+    private func run(_ input: Input, id: UUID, recovery: CameraImport.Recovery?, recoveryJob: UUID?,
+                     queueOnly: Bool) async throws {
         let sample = input == .sample
         let service: PhotoService
         if sample {
@@ -276,8 +313,12 @@ final class ImportModel {
             service = testService
         } else {
             guard let owner = account.userID else { throw PhotoAccount.Failure.expired }
-            service = SupabasePhotoService(userID: owner) { [account] refresh in
-                try await account.token(for: owner, forceRefresh: refresh)
+            service = SupabasePhotoService(userID: owner, transfers: .shared) { [account] refresh in
+                // A rotated refresh token must be writable to the unlocked Keychain.
+                while (refresh || account.needsTokenRefresh) && !UIApplication.shared.isProtectedDataAvailable {
+                    try await Task.sleep(for: .seconds(2))
+                }
+                return try await account.token(for: owner, forceRefresh: refresh)
             }
         }
 
@@ -291,14 +332,18 @@ final class ImportModel {
         let report: (ImportProgress) -> Void = { [self] state in
             guard id == runID else { return }
             activity.update(from: progress, to: state, preview: previewOnly)
-            UIApplication.shared.isIdleTimerDisabled = ![.finished, .offline].contains(state.stage)
+            if !sample && testService == nil {
+                if state.safeToUnplug && !progress.safeToUnplug { PhotoBackground.schedule() }
+                if state.stage == .finished { PhotoBackground.cancel() }
+            }
+            UIApplication.shared.isIdleTimerDisabled = !state.canBackground && ![.finished, .offline].contains(state.stage)
             progress = state
         }
 
         // A finished JPEG or lost receipt should never have to wait for the card to mount.
-        if input == .camera {
+        if input == .camera || queueOnly {
             do {
-                let result = try await pipeline.run(source: nil, recovery: recovery, update: report)
+                let result = try await pipeline.run(source: nil, recovery: recovery, recoveryJob: recoveryJob, update: report)
                 if result.stage == .finished { return }
             } catch ImportFailure.needsCard(let file) {
                 cardHint = "Reconnect the original card for " + file + "."
@@ -307,6 +352,7 @@ final class ImportModel {
             try Task.checkCancellation()
             progress.stage = .connecting
             UIApplication.shared.isIdleTimerDisabled = false
+            if queueOnly { return }
             if let name = cameraFolder.name {
                 activity.record("Watching saved folder · " + name)
                 cameraFolder.rearm()
@@ -320,8 +366,18 @@ final class ImportModel {
         _ = try await pipeline.run(source: source(for: input, run: id), update: report)
     }
 
+    @discardableResult
+    func pauseCameraIfNeeded() -> Bool {
+        guard isRunning, !progress.safeToUnplug,
+              [.connecting, .preparing, .reading, .transferring].contains(progress.stage) else { return false }
+        stop()
+        return true
+    }
+
     func stop() {
+        guard isRunning else { return }
         isStopping = true
+        if input != .sample && testService == nil { PhotoBackground.cancel() }
         activity.record("Stop requested")
         task?.cancel()
     }

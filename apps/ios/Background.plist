@@ -9,6 +9,8 @@
     <key>MufflyPushEntitlements</key>
     <string>$(MUFFLY_APNS_ENTITLEMENTS)</string>
     <key>UIBackgroundModes</key>
-    <array><string>audio</string></array>
+    <array><string>audio</string><string>processing</string></array>
+    <key>BGTaskSchedulerPermittedIdentifiers</key>
+    <array><string>com.neckardt.Muffly.photo-processing</string></array>
 </dict>
 </plist>

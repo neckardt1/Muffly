@@ -116,6 +116,10 @@ struct ImportActivity {
         } else if old.stage == .preparing {
             record(new.counts)
         }
+        if !old.safeToUnplug && new.safeToUnplug {
+            record("\(new.copied) originals copied" + (new.sourceName == "Saved queue" ? "" : " · Safe to unplug"))
+        }
+        if !old.canBackground && new.canBackground { record("You can switch apps") }
         if new.suggestionsAdded > old.suggestionsAdded {
             record("Optional picks added · \(new.suggestionsAdded - old.suggestionsAdded)")
         }

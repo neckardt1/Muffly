@@ -39,11 +39,12 @@ struct MufflyShell: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var confirmReplay = false
     @State private var replayingIntro = false
-    @State private var account = PhotoAccount()
+    private var account: PhotoAccount { camera.account }
     @State private var practice: PracticeStore?
     @State private var offlineShelf: BookShelf?
     @State private var listener: ListeningPlayer?
-    @State private var camera: ImportModel?
+    @State private var camera = ImportModel.shared
+    @State private var cameraOpened = false
     @State private var photoCommand: CameraImportView.Command?
     @State private var screen = Screen.home
     @State private var current = Module.tasks
@@ -61,7 +62,6 @@ struct MufflyShell: View {
     @State private var unavailable = false
 
     private var importing: Bool {
-        guard let camera else { return false }
         return camera.deciding || (camera.isRunning && !camera.waiting)
     }
 
@@ -85,7 +85,7 @@ struct MufflyShell: View {
                 if let listener {
                     ListeningView(player: listener).visible(screen == .work(.books))
                 }
-                if let camera {
+                if cameraOpened {
                     CameraImportView(model: camera, command: $photoCommand)
                         .visible(screen == .work(.photos))
                 }
@@ -138,7 +138,13 @@ struct MufflyShell: View {
             if kind == "habits" { study() } else { center(.photos) }
         }
         .task(id: phase) {
-            if phase == .active { await PushDevice.shared.connect(account) }
+            if phase == .active {
+                PhotoBackground.endGrace()
+                account.restoreIfUnlocked()
+                await PushDevice.shared.connect(account)
+            } else if phase == .background && camera.isRunning && camera.progress.safeToUnplug {
+                PhotoBackground.continueBriefly()
+            }
         }
         .onChange(of: account.userID) {
             if account.userID == nil {
@@ -155,12 +161,10 @@ struct MufflyShell: View {
             data = CommandData()
             unavailable = false
             if screen != .work(.photos) {
-                camera?.stop()
-                camera = nil
+                cameraOpened = false
                 if case .work(let app) = screen { screen = .commands(app) }
-            } else {
-                camera?.accountChanged()
             }
+            camera.accountChanged(openCamera: cameraOpened)
         }
         .task(id: phase == .active ? account.userID : nil) {
             guard phase == .active, let owner = account.userID else { return }
@@ -173,6 +177,8 @@ struct MufflyShell: View {
         }
         .task(id: account.userID) {
             guard let owner = account.userID else { return }
+            await camera.resumeSaved()
+            guard account.userID == owner else { return }
             let saved = PracticeStore(api: AccountAPI(account: account, owner: owner))
             if !saved.state.pending.isEmpty || !saved.state.feedback.isEmpty {
                 practice = saved
@@ -249,7 +255,7 @@ struct MufflyShell: View {
             row("Tasks", Module.tasks.icon, .blue, data.tasks.map { "\($0.tasks.count) open" }) { center(.tasks) }
             row("Habit practice", Module.habits.icon, .green, due) { center(.habits) }
             row("Alarm", Module.alarm.icon, .orange) { center(.alarm) }
-            if let camera, !camera.suggestions.isEmpty {
+            if !camera.suggestions.isEmpty {
                 row("Review suggestions", "photo.stack", .orange, "\(camera.suggestions.count)") { photos(.review) }
             }
         }
@@ -261,7 +267,7 @@ struct MufflyShell: View {
             }
         }
         Section("Library") {
-            row("Photos", Module.photos.icon, .orange, camera?.title) { center(.photos) }
+            row("Photos", Module.photos.icon, .orange, camera.activity.events.isEmpty ? nil : camera.title) { center(.photos) }
             row("Audiobooks", Module.books.icon, .purple, data.books.map { "\($0.count)" }) { center(.books) }
             row("Nounly", Module.nounly.icon, .indigo) { nounly() }
             row("Sites", Module.sites.icon, .teal, data.sites.map { "\($0.count)" }) { center(.sites) }
@@ -300,11 +306,11 @@ struct MufflyShell: View {
             }
         case .photos:
             Section("Import") {
-                row("Camera import", "camera", .orange, camera?.title) { photos() }
+                row("Camera import", "camera", .orange, camera.activity.events.isEmpty ? nil : camera.title) { photos() }
                 if account.userID != nil && !importing {
                     row("Import a folder", "folder", .orange) { photos(.folder) }
                 }
-                if let camera, !camera.suggestions.isEmpty {
+                if !camera.suggestions.isEmpty {
                     row("Review suggestions", "photo.stack", .orange, "\(camera.suggestions.count)") { photos(.review) }
                 }
                 row("Import activity", "clock.arrow.circlepath", .orange) { photos(.activity) }
@@ -469,8 +475,8 @@ struct MufflyShell: View {
     }
 
     private func photos(_ action: CameraImportView.Command? = nil, sample: Bool = false) {
-        if camera == nil { camera = ImportModel(account: account) }
-        if sample { camera?.start(.sample) }
+        cameraOpened = true
+        if sample { camera.start(.sample) }
         photoCommand = action
         current = .photos
         screen = .work(.photos)
@@ -510,7 +516,7 @@ struct MufflyShell: View {
                         current = app
                         if app == .nounly && account.userID != nil { nounly(); return }
                         if app == .habits && practice != nil { screen = .practice; return }
-                        screen = pages[app] != nil || (app == .books && listener != nil) || (app == .photos && camera != nil) ? .work(app) : .commands(app)
+                        screen = pages[app] != nil || (app == .books && listener != nil) || (app == .photos && cameraOpened) ? .work(app) : .commands(app)
                     } label: {
                         VStack {
                             Image(systemName: app.icon).font(.title).foregroundStyle(.white)

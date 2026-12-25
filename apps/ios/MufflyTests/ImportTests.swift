@@ -33,7 +33,7 @@ struct ImportTests {
         #expect(Shot.bursts(Shot.unprocessed(many, excluding: [])).map(\.count) == [20, 20, 3])
     }
 
-    @Test func previewsBeforeFinalistAndHistoryBeforeConfirmation() async throws {
+    @Test func allOriginalsBeforeNetworkAndHistoryBeforeConfirmation() async throws {
         defer { clean() }
         let card = Card()
         let db = try history()
@@ -41,12 +41,19 @@ struct ImportTests {
             #expect(self.library.dates == [card.files[2].capturedAt])
             #expect(try await db.processed() == Set(card.files.map(\.id)))
         }
+        service.onBegin = {
+            #expect(card.disconnects == 1)
+            #expect(card.downloads == ["first.ARW", "winner.DNG"])
+        }
         var events = [ImportProgress]()
         let result = try await importer().run(source: card) { events.append($0) }
+        #expect(events.first(where: \.safeToUnplug)?.copied == 2)
+        #expect(events.first(where: \.safeToUnplug)?.canBackground == false)
+        #expect(events.contains { $0.canBackground && $0.stage == .selecting })
         #expect(service.formats == ["arw", "dng"])
         #expect(service.events == ["begin", "preview0", "preview1", "status", "status", "raw",
                                    "status", "status", "status", "download", "saved"])
-        #expect(card.downloads == ["winner.DNG"])
+        #expect(card.downloads == ["first.ARW", "winner.DNG"])
         #expect(service.rawPaths.first?.hasSuffix("/raw/1.dng") == true)
         #expect(result.reviewed == 2 && result.picked == 1 && result.pending == 0)
         #expect(result.previews.count == 1)
@@ -73,7 +80,7 @@ struct ImportTests {
         #expect(result.previews.compactMap { $0.selection?.rank } == [1, 3])
         #expect(service.previews == [0, 1, 2])
         #expect(service.events.filter { $0.hasPrefix("keep") } == ["keep2", "keep0"])
-        #expect(card.downloads == ["third.DNG", "first.ARW"])
+        #expect(card.downloads == ["first.ARW", "winner.DNG", "third.DNG"])
         #expect(service.rawPaths == ["\(service.userID)/\(best.job)/raw/0.dng".lowercased(),
                                      "\(service.userID)/\(other.job)/raw/0.arw".lowercased()])
         #expect(library.dates == [card.files[4].capturedAt, card.files[0].capturedAt])
@@ -87,6 +94,11 @@ struct ImportTests {
         let suggestion = try #require(suggestions.first)
         #expect(suggestion.frame.rank == 2 && suggestion.frame.choice == optional)
         #expect(suggestion.shot.original.name == "winner.DNG")
+        #expect(suggestion.onPhone)
+        let copies = try FileManager.default.contentsOfDirectory(atPath: db.directory.path).filter {
+            $0.hasSuffix(".arw") || $0.hasSuffix(".dng")
+        }
+        #expect(copies.count == 1 && copies.first?.hasSuffix("-1.dng") == true)
         #expect(try Data(contentsOf: suggestion.preview).starts(with: [0xff, 0xd8]))
         let stranger = try ImportHistory(root: root, owner: UUID())
         #expect(try await stranger.suggestions().isEmpty)
@@ -103,15 +115,18 @@ struct ImportTests {
         #expect(service.events == before)
         #expect(try await db.suggestions().isEmpty)
         #expect(!FileManager.default.fileExists(atPath: suggestion.preview.path))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: db.directory.path).allSatisfy {
+            !$0.hasSuffix(".arw") && !$0.hasSuffix(".dng")
+        })
     }
 
-    @Test func emptyRankingFinishesWithoutRequestingAnOriginal() async throws {
+    @Test func emptyRankingDiscardsStagedCopiesWithoutUploadingAnOriginal() async throws {
         defer { clean() }
         service.steps = [.ranked]
         let card = Card()
         let result = try await importer().run(source: card) { _ in }
         #expect(result.reviewed == 2 && result.picked == 0 && result.pending == 0)
-        #expect(card.downloads.isEmpty && service.receipts.isEmpty)
+        #expect(service.rawPaths.isEmpty && service.receipts.isEmpty)
         #expect(try await history().processed() == Set(card.files.map(\.id)))
     }
 
@@ -135,7 +150,7 @@ struct ImportTests {
         service.choices = [optional]
         service.steps = [.ranked, .childReady, .childReady]
         _ = try await importer().run(source: card) { _ in }
-        #expect(card.downloads.isEmpty && service.receipts.isEmpty)
+        #expect(service.rawPaths.isEmpty && service.receipts.isEmpty)
         let db = try history()
         let suggestions = try await db.suggestions()
         let suggestion = try #require(suggestions.first)
@@ -151,15 +166,14 @@ struct ImportTests {
 
         service.offline = false
         library.fail = true
-        card.files.reverse()
-        await #expect(throws: SaveError.self) { try await importer().run(source: card) { _ in } }
+        await #expect(throws: SaveError.self) { try await importer().run(source: nil) { _ in } }
         #expect(service.receipts.isEmpty)
         #expect(try await db.pending().first?.saved == false)
         library.fail = false
         _ = try await importer().run(source: nil) { _ in }
         #expect(service.jobs.count == 1 && service.previews == [0, 1])
         #expect(service.events.filter { $0.hasPrefix("keep") } == ["keep1", "keep1"])
-        #expect(card.downloads == ["winner.DNG"])
+        #expect(card.downloads == ["first.ARW", "winner.DNG"])
         #expect(service.rawPaths == ["\(service.userID)/\(optional.job)/raw/0.dng".lowercased()])
         #expect(library.dates == [Date(timeIntervalSince1970: 9)])
         #expect(service.receipts == [optional.job])
@@ -183,7 +197,7 @@ struct ImportTests {
         #expect(try await history().pending().isEmpty)
     }
 
-    @Test func offlineQueueRestoresPreviewsAndRequiresOriginalCardOnlyForThePick() async throws {
+    @Test func offlineQueueRestoresPreviewsAndFinalistWithoutCamera() async throws {
         defer { clean() }
         service.offline = true
         let card = Card()
@@ -196,16 +210,89 @@ struct ImportTests {
         let wrong = CameraImport(service: service, destination: library, history: other)
         await #expect(throws: PhotoServiceError.self) { try await wrong.run(source: card) { _ in } }
         service.offline = false
-        await #expect(throws: ImportFailure.self) { try await importer().run(source: nil) { _ in } }
+        let result = try await importer().run(source: nil) { _ in }
+        #expect(result.picked == 1 && result.copied == 2)
         #expect(service.jobs == [queued[0].id, queued[0].id])
         #expect(service.previews == [0, 1])
-        #expect(card.downloads.isEmpty)
-        service.steps = [.needRaw, .ready]
-        card.files.reverse()
-        _ = try await importer().run(source: card) { _ in }
-        #expect(card.downloads == ["winner.DNG"])
-        #expect(service.previews == [0, 1])
+        #expect(card.downloads == ["first.ARW", "winner.DNG"])
+        #expect(card.disconnects == 1)
         #expect(library.dates == [Date(timeIntervalSince1970: 9)])
+    }
+
+    @Test func truncatedCopyNeverGrantsUnplugAndReconnectOnlyReadsMissingOriginal() async throws {
+        defer { clean() }
+        let card = Card()
+        card.truncate = "winner.DNG"
+        var events = [ImportProgress]()
+        await #expect(throws: USBError.self) {
+            try await importer().run(source: card) { events.append($0) }
+        }
+        #expect(!events.contains { $0.safeToUnplug || $0.canBackground })
+        #expect(events.last?.copied == 1)
+        #expect(service.events.isEmpty)
+        let db = try history()
+        let first = try #require(try await db.pending().first)
+        #expect(await db.staged(first, 0) != nil)
+        #expect(await db.staged(first, 1) == nil)
+        await #expect(throws: ImportFailure.self) { try await importer().run(source: nil) { _ in } }
+        card.truncate = nil
+        card.files.reverse()
+        let result = try await importer().run(source: card) { _ in }
+        #expect(result.safeToUnplug && result.picked == 1)
+        #expect(card.downloads == ["first.ARW", "winner.DNG", "winner.DNG"])
+        #expect(await db.staged(first, 0) == nil)
+        #expect(await db.staged(first, 1) == nil)
+    }
+
+    @Test func laterBurstsAreCopiedAndSubmittedBeforeFirstRanking() async throws {
+        defer { clean() }
+        let card = Card()
+        card.files += [file("later.DNG", 2), file("later.JPG", 2)]
+        service.onBegin = {
+            #expect(card.downloads == ["first.ARW", "winner.DNG", "later.DNG"])
+            #expect(card.disconnects == 1)
+        }
+        service.steps = [.rejected, .rejected]
+        let result = try await importer().run(source: card) { _ in }
+        #expect(service.events == ["begin", "begin", "preview0", "preview1", "preview0", "status", "status"])
+        #expect(result.copied == 3 && result.reviewed == 3)
+        #expect(service.rawPaths.isEmpty)
+    }
+
+    @Test func backgroundWakeRestoresStagedWorkWithoutBrowsingTheCamera() async throws {
+        defer { clean() }
+        let card = Card()
+        service.offline = true
+        await #expect(throws: URLError.self) { try await importer().run(source: card) { _ in } }
+        service.offline = false
+        service.steps = [.rejected]
+        let model = ImportModel(service: service, root: root)
+        service.onBegin = { [weak model] in
+            #expect(model?.progress.safeToUnplug == true)
+            #expect(model?.pauseCameraIfNeeded() == false)
+        }
+        await model.finishSavedWork()
+        #expect(model.progress.stage == .finished)
+        #expect(model.error == nil && !model.isRunning)
+        #expect(model.progress.sourceName == "Saved queue")
+        #expect(model.activity.source == nil)
+        #expect(try await history().pending().isEmpty)
+        await model.finishSavedWork()
+        #expect(service.previews == [0, 1] && card.disconnects == 1)
+    }
+
+    @Test func cancellingDisplayedEditNeverCancelsAnotherSubmittedBurst() async throws {
+        defer { clean() }
+        let db = try history()
+        let shots = Shot.unprocessed(Card().files, excluding: [])
+        let other = PhotoJob(shots: [shots[0]], started: true)
+        let target = PhotoJob(shots: [shots[1]], started: true)
+        try await db.enqueue([other, target])
+        service.steps = [.failed, .rejected]
+        let result = try await importer().run(source: nil, recovery: .cancel, recoveryJob: target.id) { _ in }
+        #expect(service.cancelled == [target.id])
+        #expect(result.skipped == 1 && result.reviewed == 2)
+        #expect(try await db.processed() == Set(other.ids))
     }
 
     @Test func lostResponsesRecheckStatusAndNeverReplayAcceptedUploads() async throws {
@@ -301,7 +388,7 @@ struct ImportTests {
         service.steps = [.wrongPath, .ready]
         let card = Card()
         await #expect(throws: PhotoServiceError.self) { try await importer().run(source: card) { _ in } }
-        #expect(card.downloads.isEmpty)
+        #expect(service.rawPaths.isEmpty)
         service.brokenJPEG = true
         await #expect(throws: (any Error).self) { try await importer().run(source: nil) { _ in } }
         #expect(library.dates.isEmpty && !service.events.contains("saved"))
@@ -319,6 +406,7 @@ private final class Card: CameraSource {
     var files = [file("first.ARW", 10), file("first.JPG", 10), file("winner.DNG", 9), file("winner.JPG", 9)]
     var downloads = [String]()
     var disconnects = 0
+    var truncate: String?
 
     func connect(skippingMetadataFor _: Set<String>) async throws -> CameraCatalog {
         CameraCatalog(name: "Test card", files: files)
@@ -334,7 +422,7 @@ private final class Card: CameraSource {
     func download(_ file: CameraFile, to directory: URL) async throws -> URL {
         downloads.append(file.name)
         let url = directory.appendingPathComponent(file.name)
-        try Data(repeating: 42, count: 123).write(to: url)
+        try Data(repeating: file.name == "winner.DNG" ? 42 : 21, count: file.name == truncate ? 90 : 123).write(to: url)
         return url
     }
 }
@@ -366,6 +454,7 @@ private final class Server: PhotoService {
     var jobs = [UUID]()
     var choices = [PhotoChoice]()
     var receipts = [UUID]()
+    var cancelled = [UUID]()
     var receiptStage = PhotoStatus.Stage.saved
     var events = [String]()
     var formats = [String]()
@@ -376,9 +465,11 @@ private final class Server: PhotoService {
     var dropRaw = false
     var dropReceipt = false
     var brokenJPEG = false
+    var onBegin: (() -> Void)?
     var onReceipt: (() async throws -> Void)?
 
     func begin(job: UUID, formats: [String]) async throws -> PhotoStatus {
+        onBegin?()
         jobs.append(job)
         events.append("begin")
         if offline { throw URLError(.notConnectedToInternet) }
@@ -425,7 +516,7 @@ private final class Server: PhotoService {
     func uploadRAW(_ url: URL, path: String) async throws {
         events.append("raw")
         rawPaths.append(path)
-        if choices.isEmpty { #expect(url.lastPathComponent == "winner.DNG") }
+        if choices.isEmpty { #expect(try Data(contentsOf: url) == Data(repeating: 42, count: 123)) }
         if dropRaw { throw URLError(.timedOut) }
     }
 
@@ -445,7 +536,9 @@ private final class Server: PhotoService {
             if dropReceipt { throw URLError(.networkConnectionLost) }
             return PhotoStatus(stage: receiptStage)
         case .retry: return PhotoStatus(stage: .rejected)
-        case .cancelled: return PhotoStatus(stage: .cancelled)
+        case .cancelled:
+            cancelled.append(job)
+            return PhotoStatus(stage: .cancelled)
         }
     }
 }

@@ -15,12 +15,16 @@ struct ImportProgress {
     var rawFiles = 0
     var knownShots = 0
     var total = 0
+    var copied = 0
+    var safeToUnplug = false
+    var canBackground = false
     var reviewed = 0
     var picked = 0
     var pending = 0
     var skipped = 0
     var current: Data?
     var selected: RankedFrame?
+    var jobID: UUID?
     var suggestionsAdded = 0
     var previews: [PickPreview] = []
 }
@@ -66,20 +70,29 @@ final class CameraImport {
     }
 
     /// Passing no source drains work that can finish without the camera, including pending receipts.
-    func run(source: CameraSource?, recovery: Recovery? = nil,
+    func run(source: CameraSource?, recovery: Recovery? = nil, recoveryJob: UUID? = nil,
              update: @escaping (ImportProgress) -> Void) async throws -> ImportProgress {
         guard service.userID == history.owner else { throw PhotoServiceError.invalidResponse }
         self.update = update
         self.source = source
         state = ImportProgress()
         defer {
-            source?.disconnect()
+            self.source?.disconnect()
             self.source = nil
             self.update = { _ in }
             available.removeAll()
         }
 
         var jobs = try await history.pending()
+        // Other bursts may also be in flight. Retry/cancel the *displayed*
+        // edit even if its parent was replaced after the others were queued.
+        if recovery != nil, let recoveryJob {
+            guard let index = jobs.firstIndex(where: { $0.id == recoveryJob }) else {
+                throw PhotoServiceError.invalidResponse
+            }
+            let target = jobs.remove(at: index)
+            jobs.insert(target, at: 0)
+        }
         if let source {
             let known = try await history.processed()
             try Task.checkCancellation()
@@ -102,7 +115,34 @@ final class CameraImport {
 
         state.total = jobs.reduce(0) { $0 + $1.shots.count }
         state.pending = jobs.count
+        // Nothing on the network may hold the camera open. Validate the entire
+        // manifest (including later bursts) before promising it can go away.
+        if recovery != .cancel {
+            for job in jobs {
+                try await stage(job)
+            }
+            try Task.checkCancellation()
+            self.source?.disconnect()
+            self.source = nil
+            available.removeAll()
+            state.safeToUnplug = state.total > 0 && state.copied == state.total
+            state.jobID = nil
+            state.selected = nil
+            if state.safeToUnplug { announce(.checking) }
+        }
+
+        if jobs.contains(where: \.started) { try await service.resumeTransfers() }
         var choice = recovery
+        var initial = [UUID: PhotoStatus]()
+        if state.safeToUnplug {
+            // Give iOS every burst's previews before waiting for a single ranking.
+            while true {
+                do {
+                    initial = try await submit(&jobs)
+                    break
+                } catch { try await retry(error) }
+            }
+        }
         // Reverse once so newly ranked keepers can run before the next burst.
         jobs.reverse()
         while var job = jobs.popLast() {
@@ -110,31 +150,18 @@ final class CameraImport {
             if job.saved { state.picked += 1 }
             state.current = nil
             state.selected = job.selection
+            state.jobID = job.id
             let directory = history.directory.appendingPathComponent(job.id.uuidString.lowercased())
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            // The child already has an approved preview. It only needs the original.
-            if job.selection == nil, !job.started, source != nil, choice != .cancel {
-                for index in job.shots.indices {
-                    _ = try await preview(job.shots[index], index: index, in: directory)
-                }
-            }
+            var status = initial.removeValue(forKey: job.id)
             var children: [PhotoJob]?
             while true {
                 try Task.checkCancellation()
                 do {
-                    children = try await process(&job, in: directory, recovery: &choice)
+                    children = try await process(&job, recovery: &choice, initial: status)
                     break
                 } catch {
-                    try Task.checkCancellation()
-                    let transient = (error as? PhotoServiceError)?.retryable == true ||
-                        (error as? URLError).map {
-                            [.notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotFindHost,
-                             .cannotConnectToHost, .dnsLookupFailed, .dataNotAllowed].contains($0.code)
-                        } == true
-                    guard transient, let retryDelay else { throw error }
-                    announce(.offline, detail: error.localizedDescription + " Queued on this iPhone. Retrying automatically.")
-                    try await Task.sleep(for: retryDelay)
-                    // Re-enter through status, even when an upload appeared to fail.
+                    status = nil
+                    try await retry(error)
                 }
             }
             if let children {
@@ -151,6 +178,7 @@ final class CameraImport {
         try Task.checkCancellation()
         state.current = nil
         state.selected = nil
+        state.jobID = nil
         announce(.finished)
         return state
     }
@@ -164,21 +192,79 @@ final class CameraImport {
         return (Shot.bursts(shots).map { PhotoJob(shots: $0) }, selection.known, Set(files.map(\.id)))
     }
 
-    private func process(_ job: inout PhotoJob, in directory: URL, recovery: inout Recovery?) async throws -> [PhotoJob]? {
+    private func retry(_ error: Error) async throws {
+        try Task.checkCancellation()
+        let transient = (error as? PhotoServiceError)?.retryable == true ||
+            (error as? URLError).map {
+                [.notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotFindHost, .cancelled,
+                 .cannotConnectToHost, .dnsLookupFailed, .dataNotAllowed].contains($0.code)
+            } == true
+        guard transient, let retryDelay else { throw error }
+        announce(.offline, detail: error.localizedDescription + " Queued on this iPhone. Retrying automatically.")
+        try await Task.sleep(for: retryDelay)
+        // Re-enter through status, even when an upload appeared to fail.
+    }
+
+    private func open(_ job: inout PhotoJob) async throws -> PhotoStatus {
+        try Task.checkCancellation()
+        if job.started { return try await service.status(job: job.id) }
+        let status: PhotoStatus
+        if let selected = job.selection {
+            status = try await service.keep(job: selected.parent, pick: selected.choice.pick)
+        } else {
+            status = try await service.begin(job: job.id, formats: job.formats)
+        }
+        job.started = true
+        try await history.store(job)
+        return status
+    }
+
+    private func submit(_ jobs: inout [PhotoJob]) async throws -> [UUID: PhotoStatus] {
+        var known = [UUID: PhotoStatus]()
+        var files = [PreviewUpload]()
+        for i in jobs.indices where jobs[i].selection == nil && !jobs[i].saved {
+            state.jobID = jobs[i].id
+            announce(.checking, detail: "Preparing burst \(i + 1) of \(jobs.count)")
+            let status = try await open(&jobs[i])
+            if status.stage == .previews && !status.missing.isEmpty {
+                files += try previews(jobs[i], missing: status.missing)
+            } else {
+                known[jobs[i].id] = status
+            }
+        }
+        state.jobID = nil
+        if !files.isEmpty {
+            state.current = try Data(contentsOf: files[0].url)
+            announce(.uploadingPreview, detail: "\(files.count) previews")
+            try await service.uploadPreviews(files) { [self] in
+                state.canBackground = true
+                announce(.uploadingPreview, detail: "\(files.count) queued with iOS")
+            }
+            state.current = nil
+        }
+        state.canBackground = true
+        return known
+    }
+
+    private func previews(_ job: PhotoJob, missing: [Int]) throws -> [PreviewUpload] {
+        guard Set(missing).count == missing.count, missing.allSatisfy(job.shots.indices.contains) else {
+            throw PhotoServiceError.invalidResponse
+        }
+        return try missing.map { index in
+            let url = previewURL(job, index)
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                throw ImportFailure.needsCard(job.shots[index].original.name)
+            }
+            return PreviewUpload(job: job.id, index: index, url: url)
+        }
+    }
+
+    private func process(_ job: inout PhotoJob, recovery: inout Recovery?,
+                         initial: PhotoStatus?) async throws -> [PhotoJob]? {
         announce(.checking, job.selection == nil ? nil : job.shots.first?.original, detail: job.selection?.label)
         var status: PhotoStatus
-        if job.started {
-            status = try await service.status(job: job.id)
-        } else {
-            if let selected = job.selection {
-                // The parent uses the original burst index. Every child uses index zero.
-                status = try await service.keep(job: selected.parent, pick: selected.choice.pick)
-            } else {
-                status = try await service.begin(job: job.id, formats: job.formats)
-            }
-            job.started = true
-            try await history.store(job)
-        }
+        if let initial { status = initial }
+        else { status = try await open(&job) }
         if recovery == .cancel, !job.saved {
             // Ranking may have finished while the phone was offline. That parent is already terminal.
             if status.stage == .ranked {
@@ -202,17 +288,12 @@ final class CameraImport {
             var wait = true
             switch status.stage {
             case .previews:
-                guard Set(status.missing).count == status.missing.count,
-                      status.missing.allSatisfy(job.shots.indices.contains) else { throw PhotoServiceError.invalidResponse }
-                if status.missing.isEmpty { announce(.queued, detail: "All previews received. Waiting for selection.") }
-                for (offset, i) in status.missing.enumerated() {
-                    let shot = job.shots[i]
-                    let data = try await preview(shot, index: i, in: directory)
-                    state.current = data
-                    let number = job.shots.count - status.missing.count + offset + 1
-                    announce(.uploadingPreview, shot.original, detail: "Preview \(number) of \(job.shots.count)")
-                    try Task.checkCancellation()
-                    try await service.uploadPreview(data, job: job.id, index: i)
+                if status.missing.isEmpty {
+                    announce(.queued, detail: "All previews received. Waiting for selection.")
+                } else {
+                    let files = try previews(job, missing: status.missing)
+                    announce(.uploadingPreview, detail: "\(files.count) remaining")
+                    try await service.uploadPreviews(files) {}
                     wait = false
                 }
             case .selecting:
@@ -234,14 +315,9 @@ final class CameraImport {
                     let file = picked.original
                     guard path == prefix + "raw/\(index).\(file.fileExtension)" else { throw PhotoServiceError.invalidResponse }
                     guard file.byteCount <= 52_428_800 else { throw PhotoServiceError.invalidRAW }
-                    let camera = try camera(for: file)
-                    let scratch = try temporaryDirectory()
-                    defer { try? FileManager.default.removeItem(at: scratch) }
-                    announce(.transferring, file)
-                    let original = try await camera.download(file, to: scratch)
-                    try Task.checkCancellation()
-                    let size = try original.resourceValues(forKeys: [.fileSizeKey]).fileSize
-                    guard file.byteCount <= 0 || size == Int(file.byteCount) else { throw USBError.incomplete(file.name) }
+                    guard let original = await history.staged(job, index) else {
+                        throw ImportFailure.needsCard(file.name)
+                    }
                     announce(.uploadingRAW, file, detail: job.selection?.label)
                     try await service.uploadRAW(original, path: path)
                     wait = false
@@ -305,34 +381,66 @@ final class CameraImport {
         announce(.recording, file)
     }
 
-    private func preview(_ shot: Shot, index: Int, in directory: URL) async throws -> Data {
+    private func previewURL(_ job: PhotoJob, _ index: Int) -> URL {
+        history.directory.appendingPathComponent(job.id.uuidString.lowercased()).appendingPathComponent("\(index).jpg")
+    }
+
+    private func stage(_ job: PhotoJob) async throws {
+        guard !job.saved else { return }
+        state.jobID = job.id
+        state.selected = job.selection
+        let directory = history.directory.appendingPathComponent(job.id.uuidString.lowercased())
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        for i in job.shots.indices {
+            try Task.checkCancellation()
+            let shot = job.shots[i]
+            let raw = shot.original
+            let original: URL
+            if let saved = await history.staged(job, i) {
+                original = saved
+            } else if source == nil && job.started {
+                // A pre-upgrade job may already have reached Photos or the server.
+                // Consult status first and request the card only if still needed.
+                continue
+            } else {
+                announce(.transferring, raw)
+                let camera = try camera(for: raw)
+                let scratch = try temporaryDirectory()
+                defer { try? FileManager.default.removeItem(at: scratch) }
+                let copy = try await camera.download(raw, to: scratch)
+                try Task.checkCancellation()
+                original = try await history.stage(copy, from: scratch, job: job, index: i)
+            }
+            if job.selection == nil {
+                let url = previewURL(job, i)
+                if !FileManager.default.fileExists(atPath: url.path) {
+                    announce(.reading, raw)
+                    let data = try await preview(shot, original: original)
+                    try data.write(to: url, options: .atomic)
+                }
+            }
+            state.copied += 1
+        }
+    }
+
+    private func preview(_ shot: Shot, original: URL) async throws -> Data {
+        // Prefer a companion when supplied. A RAW-only card needn't transfer
+        // anything twice if the original has an embedded thumbnail.
+        let companion = shot.companion.flatMap { available.contains($0.id) ? $0 : nil }
+        if companion == nil, let data = try? await processor.preview(original) { return data }
         try Task.checkCancellation()
-        let cache = directory.appendingPathComponent("\(index).jpg")
-        if let existing = try? Data(contentsOf: cache) { return existing }
-        let file = shot.companion.flatMap { available.contains($0.id) ? $0 : nil } ?? shot.original
+        let file = companion ?? shot.original
         let camera = try camera(for: file)
         let scratch = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: scratch) }
-        announce(.reading, file)
-        let data: Data
-        if let url = try await camera.preview(file, to: scratch), let small = try? await processor.preview(url) {
-            data = small
-        } else {
-            announce(.transferring, file)
-            let copy = try await camera.download(file, to: scratch)
-            do {
-                data = try await processor.preview(copy)
-            } catch where !file.isRAW {
-                try Task.checkCancellation()
-                let raw = shot.original
-                let source = try self.camera(for: raw)
-                announce(.transferring, raw, detail: "Reading embedded preview")
-                let original = try await source.download(raw, to: scratch)
-                data = try await processor.preview(original)
-            }
+        if let url = try await camera.preview(file, to: scratch), let data = try? await processor.preview(url) {
+            return data
         }
-        try data.write(to: cache, options: .atomic)
-        return data
+        if !file.isRAW {
+            let copy = try await camera.download(file, to: scratch)
+            if let data = try? await processor.preview(copy) { return data }
+        }
+        return try await processor.preview(original)
     }
 
     private func camera(for file: CameraFile) throws -> CameraSource {
