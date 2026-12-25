@@ -1,3 +1,4 @@
+import { inMuffly } from "../../shell/muffly";
 import { useCallback, useEffect } from "react";
 import { Navigate, useNavigate } from "react-router";
 import { siteConfig } from "../../shell/site-client";
@@ -30,7 +31,7 @@ function GuidedPractice({ day, daily }: { day: string; daily: DailyExits }) {
 export default function HabitPractice() {
   const guide = useDailyGuide();
   const navigate = useNavigate();
-  const suite = useCallback(() => { void navigate("/", {replace:true}); }, [navigate]);
+  const suite = useCallback(() => { void navigate(inMuffly ? "/recall/" : "/", {replace:true}); }, [navigate]);
   const daily = {suite, skip() {
     if (!guide.dismiss()) throw new Error("Could not save today's skip.");
     suite();

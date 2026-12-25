@@ -1,8 +1,16 @@
 # Muffly for iPhone
 
-Open [Muffly.xcodeproj](Muffly.xcodeproj), select **Muffly** and run on iOS 18 or later. For a physical device select your team under Signing & Capabilities. Keep signing settings local. On first launch, a ten-second muffin rave plays before [CameraImport](Muffly/CameraImport).
+Open [Muffly.xcodeproj](Muffly.xcodeproj), select **Muffly** and run on iOS 18 or later. For a physical device select your team under Signing & Capabilities. Keep signing settings local. On first launch, a ten-second muffin rave plays before Home.
 Tap **Skip** at any time. Reduce Motion bypasses it, and Silent Mode or other audio keeps it quiet.
 To replay it in the simulator, use the temporary Xcode launch argument pair `-hasSeenMuffinRave NO`.
+
+## Command center
+
+**Home** shows task and practice counts, pinned tasks and shortcuts. Tap a row for that app’s commands. **Apps** switches to the last open view of each app. The second dock button returns to the current app’s command list. **Resume** reopens your work. Choosing a different command starts that view fresh. Pull down to refresh counts.
+
+**Account** uses the existing iPhone Keychain session. Photos runs natively. The other tools need the matching web build at `https://apps.neckardt.com`. Their WebViews ask the native account for an access token when making requests. Only the main frame on the approved origin and the configured Supabase project qualify. A sign-out closes these views. Downloads and unsynced work stay in separate per-account WebKit stores. Cold launches of web tools require a connection.
+
+For a simulator smoke test, use a test account. Start a task draft, switch to Habits through Apps and switch back. Verify the draft survives, then open a private site, switch to Account and sign out. Verify the next account has its own views. Try Photos → Try sample import without an account. The SwiftUI preview is in [MufflyShell](Muffly/Shell/MufflyShell.swift).
 
 ## First import
 

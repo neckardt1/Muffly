@@ -1,3 +1,4 @@
+import { inMuffly } from "./muffly";
 import { createContext, useContext, useLayoutEffect } from "react";
 import { useLocation, useNavigate } from "react-router";
 import { useSiteSession } from "./session";
@@ -7,12 +8,21 @@ export function useAppView(home: string) {
   const location = useLocation();
   const navigate = useNavigate();
   const { user } = useSiteSession();
+  // Native commands can open a specific existing view. Subsequent in-app
+  // navigation removes the hint, so Back still restores the original view.
+  const params = new URLSearchParams(location.search);
+  const hint = inMuffly ? params.get("view") : null;
+  const allowed = home === "today"
+    ? /^(inbox|upcoming|completed|browse)$/
+    : /^(browse|(guided|study)\/[a-f0-9-]{36})$/;
+  const initial = hint && allowed.test(hint) ? hint : home;
   const entry = location.state?.appView;
-  const view: string = user && entry?.owner === user.id && entry.document === performance.timeOrigin ? entry.name : home;
+  const view: string = user && entry?.owner === user.id && entry.document === performance.timeOrigin ? entry.name : initial;
 
   function choose(name: string) {
     const { pathname, search, hash } = location;
-    void navigate({ pathname, search, hash }, {
+    if (inMuffly) params.delete("view");
+    void navigate({ pathname, search: inMuffly ? params.toString() : search, hash }, {
       state: name === home ? null : { appView: { owner: user?.id, document: performance.timeOrigin, name } },
       replace: name === view,
     });
