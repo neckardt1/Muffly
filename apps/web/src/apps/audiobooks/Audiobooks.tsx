@@ -6,8 +6,9 @@ import { SiteSharing } from "../sites/SiteSharing";
 import { audio, download, historyFor, needsSync, offlineAccount, read, record, refresh, removeAudio, saveAudio, shelf, sync, upload,
   type Book, type Listen } from "./library";
 import "./books.css";
+import { Segments } from "./Segments";
 
-function clock(n: number) {
+export function clock(n: number) {
   const h = Math.floor(n / 3600);
   const pad = (v: number) => String(Math.floor(v) % 60).padStart(2, "0");
   return (h ? h + ":" : "") + pad(n / 60) + ":" + pad(n);
@@ -25,6 +26,7 @@ function Player({user, book}: {user: string; book: Book}) {
   const [playing,setPlaying] = useState(false);
   const [time,setTime] = useState(0);
   const [length,setLength] = useState(0);
+  const [jump,setJump] = useState<{seconds:number}>();
   const last = useRef(0);
   const mine = log.find(item => item.listener === user)?.seconds ?? 0;
   const others = log.filter((item,i) => item.listener !== user && log.findIndex(x => x.listener === item.listener) === i);
@@ -45,6 +47,7 @@ function Player({user, book}: {user: string; book: Book}) {
   useEffect(() => {
     let active = true, src = "";
     setUrl("");
+    if (book.edition) return;
     void audio(user,book).then(blob => {
       if (active && blob) setUrl(src = URL.createObjectURL(blob));
     }, () => setMessage("Device storage unavailable."));
@@ -92,7 +95,7 @@ function Player({user, book}: {user: string; book: Book}) {
   }
   function moment(item: Listen) {
     const label = item.listener === user ? "You" : item.label + (item.listener === book.owner_id ? " · Owner" : "");
-    return <button className="moment" disabled={!url} key={item.listener+item.at_ms} onClick={() => seek(item.seconds)}>
+    return <button className="moment" disabled={!url && !book.edition} key={item.listener+item.at_ms} onClick={() => book.edition ? setJump({seconds:item.seconds}) : seek(item.seconds)}>
       <span>{label}<small>{new Date(item.at_ms).toLocaleString()}</small></span>
       <strong>{clock(item.seconds)}</strong>
     </button>;
@@ -115,7 +118,11 @@ function Player({user, book}: {user: string; book: Book}) {
         setTime(el.currentTime);
         if (!el.paused && Date.now()-last.current >= 10000) save(el);
       }}/>
-    {url ? <>
+    {book.edition ? <Segments user={user} book={book} speed={speed} rate={rate} resume={mine} jump={jump}
+      save={(time,played) => {
+        try { record(user,book.slug,time,played); update(); }
+        catch { setMessage("Storage full. Position couldn’t be saved."); }
+      }}/> : url ? <>
       <input type="range" aria-label="Position" min="0" max={length} value={time} step="0.1"
         onChange={e => seek(Number(e.target.value))} />
       <div className="times"><span>{clock(time)}</span><span>−{clock(length-time)}</span></div>
@@ -167,7 +174,7 @@ function Library({ user }: {user: string}) {
     window.addEventListener("online",load);
     window.addEventListener("offline",load);
     window.addEventListener("focus",load);
-    const interval = setInterval(() => { if (!document.hidden && selected && selected.owner_id !== user) void load(); }, 60000);
+    const interval = setInterval(() => { if (!document.hidden && selected && (selected.edition || selected.owner_id !== user)) void load(); }, 30000);
     return () => {
       active = false;
       clearInterval(interval);
@@ -200,7 +207,7 @@ function Library({ user }: {user: string}) {
     </> : <>
       <h1>Audiobooks</h1>
       {books.map(book => <button key={book.slug} className="book" onClick={() => setParams({book:book.slug})}>
-        {book.title}<small>{book.owner_id === user ? "Mine" : "Shared with me"}</small></button>)}
+        {book.title}<small>{book.edition ? (book.edition.segments.length ? clock(book.edition.segments.reduce((n,s)=>n+s.seconds,0))+" ready" : "Queued") : book.owner_id === user ? "Mine" : "Shared with me"}</small></button>)}
       <label className="primary">{progress === undefined ? "＋ Add book" : "Uploading " + progress + "%"}
         <input className="visually-hidden" type="file" accept=".mp3,.m4a,.m4b" disabled={progress !== undefined || !navigator.onLine}
           onChange={e => { const file = e.target.files?.[0]; if (file) void add(file); e.target.value = ""; }} />
