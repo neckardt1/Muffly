@@ -34,6 +34,7 @@ struct CameraImportView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 header
+                Text("TestFlight auto-deploy test").font(.subheadline.bold()).foregroundStyle(accent)
                 summary
                 if let error = model.reviewError { notice(error) }
                 if let first = model.suggestions.first {
