@@ -1,8 +1,6 @@
 import SwiftUI
 
-private enum Module: String, CaseIterable {
-    case tasks = "Tasks", habits = "Habits", photos = "Photos", books = "Audiobooks", nounly = "Nounly", sites = "Sites", account = "Account"
-
+private extension Module {
     var icon: String {
         switch self {
         case .tasks: "checklist"
@@ -33,6 +31,8 @@ struct MufflyShell: View {
         case home, commands(Module), work(Module), practice
     }
 
+    @Binding var incoming: MufflyLink?
+    @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var phase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var confirmReplay = false
@@ -46,7 +46,9 @@ struct MufflyShell: View {
     @State private var current = Module.tasks
     @State private var showApps = false
     @State private var showAccount = false
-    @State private var pending: (Module, String)?
+    @State private var pending: MufflyLink?
+    @State private var openingDot = false
+    @State private var dotFailed = false
     private struct Page: Identifiable {
         let id = UUID()
         let path: String
@@ -109,9 +111,20 @@ struct MufflyShell: View {
         }
         .sheet(isPresented: $showApps) { picker }
         .sheet(isPresented: $showAccount, onDismiss: {
-            if let (app, path) = pending, account.userID != nil { web(app, path) }
+            let afterSignIn = pending
             pending = nil
+            guard account.userID != nil else { incoming = nil; return }
+            if incoming != nil { followLink() }
+            else if let afterSignIn { navigate(afterSignIn) }
         }) { PhotoAccountView(account: account) }
+        .alert("Couldn’t open Dot", isPresented: $dotFailed) {
+            Button("Edit profile") { web(.account, "/profile") }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Check your connection and your private Dot link in Account → Edit profile.")
+        }
+        .onChange(of: incoming, initial: true) { followLink() }
+        .onChange(of: importing) { followLink() }
         .onChange(of: screen) {
             UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         }
@@ -125,8 +138,11 @@ struct MufflyShell: View {
             if phase == .active { await PushDevice.shared.connect(account) }
         }
         .onChange(of: account.userID) {
-            if account.userID == nil { PushDevice.shared.stop() }
-            else { Task { await PushDevice.shared.connect(account) } }
+            if account.userID == nil {
+                incoming = nil
+                dotFailed = false
+                PushDevice.shared.stop()
+            } else { Task { await PushDevice.shared.connect(account) } }
             practice = nil
             if screen == .practice { center(.habits) }
             listener?.close()
@@ -344,9 +360,57 @@ struct MufflyShell: View {
         screen = .commands(app)
     }
 
+    private func followLink() {
+        guard let link = incoming, !importing, !showAccount else { return }
+        incoming = nil
+        showApps = false
+        navigate(link)
+    }
+
+    private func navigate(_ link: MufflyLink) {
+        if account.userID == nil && link != .home && link != .apps {
+            pending = link
+            showAccount = true
+            return
+        }
+        switch link {
+        case .home: screen = .home
+        case .apps: showApps = true
+        case .commands(let app): center(app)
+        case .web(let app, let path): web(app, path)
+        case .nounly: nounly()
+        case .book(let slug):
+            current = .books
+            listen(slug)
+        case .dot: openDot()
+        }
+    }
+
+    private func openDot() {
+        guard let owner = account.userID, !openingDot else { return }
+        openingDot = true
+        Task {
+            defer { openingDot = false }
+            do {
+                let destination = try await CommandData.dotLink(account: account, owner: owner)
+                guard account.userID == owner else { return }
+                guard let destination else {
+                    if pages[.account]?.path == "/profile" { screen = .work(.account) }
+                    else { web(.account, "/profile") }
+                    return
+                }
+                openURL(destination) { opened in
+                    if !opened && owner == account.userID { dotFailed = true }
+                }
+            } catch {
+                if owner == account.userID { dotFailed = true }
+            }
+        }
+    }
+
     private func web(_ app: Module, _ path: String) {
         guard account.userID != nil else {
-            pending = (app, path)
+            pending = .web(app, path)
             showAccount = true
             return
         }
@@ -390,6 +454,8 @@ struct MufflyShell: View {
         HStack(spacing: 0) {
             tab("Account", Module.account.icon, screen == .commands(.account) || screen == .work(.account)) { center(.account) }
             tab(current.rawValue, current.icon, screen == .commands(current) || screen == .work(current) || screen == .practice) { center(current) }
+            tab("Dot", openingDot ? "hourglass" : "bubble.left", false) { navigate(.dot) }
+                .disabled(openingDot)
             tab("Apps", "square.grid.2x2", showApps) { showApps = true }
             tab("Home", "house", screen == .home) { screen = .home }
         }
@@ -442,4 +508,4 @@ private extension View {
     }
 }
 
-#Preview { MufflyShell() }
+#Preview { MufflyShell(incoming: .constant(nil)) }

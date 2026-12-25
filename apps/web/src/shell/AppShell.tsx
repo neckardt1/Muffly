@@ -1,7 +1,7 @@
 import { inMuffly } from "./muffly";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Link, NavLink, useLocation } from "react-router";
-import type { AccountProfile } from "./profile.ts";
+import { isDotLink, type AccountProfile } from "./profile.ts";
 import { apps } from "./apps.ts";
 import { AppHomeBusy } from "./app-navigation";
 import { AppTileGrid, AppTileIcon } from "./AppTileGrid.tsx";
@@ -111,6 +111,8 @@ export function AppShell({ profile, children }: Props) {
           aria-label="Apps" tabIndex={-1} data-popover-open="true">
           <nav aria-label="Apps">
             <AppTileGrid onSelect={closeApps} />
+            {profile?.dot_url && isDotLink(profile.dot_url) && <a className="all-apps-link"
+              href={profile.dot_url} target="_blank" rel="noopener noreferrer" onClick={() => setOpen(false)}>Dot ↗</a>}
             <Link className="all-apps-link" to="/apps/" onClick={closeApps}>All apps
               <svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
                 <path d="M3 8h9m-4-4 4 4-4 4" strokeLinecap="round" strokeLinejoin="round" />

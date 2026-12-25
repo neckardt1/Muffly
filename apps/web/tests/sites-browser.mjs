@@ -13,6 +13,12 @@ export async function checkSiteAndTaskRoutes(origin, remote) {
         expires_at: Math.floor(Date.now() / 1000) + 3600, user: { id: "fixture-owner", aud: "authenticated" } }));
     }, "sb-" + new URL(remote).hostname.split(".")[0] + "-auth-token");
     const external = [];
+    const destination = "https://chatgpt.com/dots?id=synthetic~profile";
+    await page.context().route("https://chatgpt.com/**", route => {
+      assert.equal(route.request().url(), destination);
+      assert.equal(route.request().headers().referer, undefined);
+      return route.fulfill({ body: "Synthetic return link", contentType: "text/plain" });
+    });
     await page.route("**/*", async route => {
       const request = route.request(), url = new URL(request.url());
       if (url.origin === origin) return route.continue();
@@ -20,6 +26,9 @@ export async function checkSiteAndTaskRoutes(origin, remote) {
       const headers = { "access-control-allow-origin": origin, "access-control-allow-headers": request.headers()["access-control-request-headers"] ?? "*" };
       if (request.method() === "OPTIONS") return route.fulfill({ status: 204, headers });
       assert.equal(request.headers().authorization, "Bearer fixture");
+      if (url.pathname.endsWith("/account_profiles")) {
+        return route.fulfill({ json: [{display_name: "", picture: null, dot_url: destination}], headers });
+      }
       const path = url.searchParams.get("path");
       const html = '<p>Private content</p><img src="https://fixture.invalid/image"><script>document.body.dataset.executed="yes"</script>';
       const rows = (url.pathname.endsWith("site_links") || url.pathname.endsWith("/sites")) ? [] : path === "eq.trips/packing"
@@ -40,6 +49,14 @@ export async function checkSiteAndTaskRoutes(origin, remote) {
       await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
       await checkSuiteNavigation(page, "Sites");
     }
+    await page.getByRole("button", { name: "Apps", exact: true }).tap();
+    const popup = page.waitForEvent("popup");
+    await page.getByRole("link", { name: "Dot ↗" }).tap();
+    const dot = await popup;
+    await dot.getByText("Synthetic return link").waitFor();
+    assert.equal(await dot.evaluate(() => window.opener), null);
+    await dot.close();
+    await frame.getByText("Private content").waitFor();
     await page.getByRole("link", { name: "Sites home" }).click();
     for (const size of phones) {
       await page.setViewportSize(size);

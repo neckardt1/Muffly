@@ -187,3 +187,23 @@ test("profile reads finishing after an account switch cannot replace the current
   await act(async () => controller.emit(null));
   expect(target.querySelector(".account-name")?.textContent).toBe("Account");
 });
+
+test("the web fallback opens only the current account’s private Dot in a separate tab", async () => {
+  const controller = session({ id: "first" });
+  const destination = "https://chatgpt.com/dots?id=fixture~one";
+  controller.api.profiles = {
+    load: async id => ({ display_name: "", picture: null, dot_url: id === "first" ? destination : "https://example.org/" }),
+    save: vi.fn()
+  };
+  await mount(controller.api);
+  await navigate("All apps");
+  await tap("Apps");
+  const dot = target.querySelector<HTMLAnchorElement>('a[target="_blank"]');
+  expect(dot?.href).toBe(destination);
+  expect(dot?.target).toBe("_blank");
+  expect(dot?.rel).toContain("noreferrer");
+  await act(async () => controller.emit({ id: "second" }));
+  expect(target.querySelector('a[target="_blank"]')).toBeNull();
+  await act(async () => controller.emit(null));
+  expect(target.textContent).not.toContain("Dot");
+});

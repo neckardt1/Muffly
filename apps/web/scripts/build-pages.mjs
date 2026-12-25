@@ -14,6 +14,8 @@ const out = process.argv[2] ? resolve(process.env.INIT_CWD ?? process.cwd(), pro
 // Validate before creating output, then refuse stale artifacts.
 loadPublicBuildConfig();
 const env = { ...process.env };
+const prefix = env.MUFFLY_APP_ID_PREFIX;
+if (prefix && !/^[A-Z0-9]{10}$/.test(prefix)) throw Error("Invalid Muffly App ID prefix.");
 // Keep the existing synthetic pilot working during migration. Vite only receives its digest.
 const legacyPilotId = env.RECALL_LEGACY_CANARY_USER_ID;
 delete env.RECALL_LEGACY_CANARY_USER_ID;
@@ -27,6 +29,24 @@ await mkdir(out);
 execFileSync(process.execPath, [vite, "build", "--emptyOutDir", "--outDir", out], { cwd: webRoot, stdio: "inherit", env });
 await copyFile(join(webRoot, "404.html"), join(out, "404.html"));
 console.log("Built the apps SPA, GitHub Pages fallback, and OAuth consent page.");
+
+// Claim only Muffly screens. Keep auth callbacks and fragment links in the browser.
+if (prefix) {
+  const paths = ["/", "/index.html", "/sites", "/sites/*", "/profile", "/profile/", "/settings/sharing", "/settings/sharing/"];
+  for (const path of ["/apps", "/tasks", "/recall", "/audiobooks", "/nounly"]) {
+    paths.push(path, path + "/", path + "/index.html");
+  }
+  const details = [{
+    appIDs: [prefix + ".com.neckardt.Muffly"],
+    components: [
+      { "#": "?*", exclude: true },
+      { "?": { code: "?*" }, exclude: true },
+      ...paths.map(path => ({ "/": path }))
+    ]
+  }];
+  await mkdir(join(out, ".well-known"));
+  await writeFile(join(out, ".well-known/apple-app-site-association"), JSON.stringify({ applinks: { details } }));
+}
 
 // Version the offline shell from Vite's hashed assets. No account responses enter this cache.
 const assets = (await readdir(join(out, "assets"))).map(name => "assets/" + name);
