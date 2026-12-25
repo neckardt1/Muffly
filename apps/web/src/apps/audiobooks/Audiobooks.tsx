@@ -33,6 +33,13 @@ function Player({user, book}: {user: string; book: Book}) {
   const mine = log.find(item => item.listener === user)?.seconds ?? 0;
   const others = log.filter((item,i) => item.listener !== user && log.findIndex(x => x.listener === item.listener) === i);
 
+  function catchUp(position:number, seekTo:(seconds:number)=>void) {
+    return others.filter(item => item.seconds > position).map(item =>
+      <button className="moment" key={item.listener} onClick={()=>seekTo(item.seconds)}>
+        Catch up to {item.label}<strong>{clock(item.seconds)}</strong>
+      </button>);
+  }
+
   function update() {
     setLog(historyFor(user,book.slug));
     if (navigator.onLine) void sync(user,book.slug).then(() => {
@@ -120,7 +127,7 @@ function Player({user, book}: {user: string; book: Book}) {
         setTime(el.currentTime);
         if (!el.paused && Date.now()-last.current >= 10000) save(el);
       }}/>
-    {book.edition ? <Segments user={user} book={book} speed={speed} rate={rate} resume={mine} jump={jump}
+    {book.edition ? <Segments user={user} book={book} speed={speed} rate={rate} resume={mine} jump={jump} catchUp={catchUp}
       save={(time,played) => {
         try { record(user,book.slug,time,played); update(); }
         catch { setMessage("Storage full. Position couldn’t be saved."); }
@@ -144,9 +151,9 @@ function Player({user, book}: {user: string; book: Book}) {
     </> : <button className="primary" disabled={progress !== undefined || !navigator.onLine} onClick={get}>
       {progress === undefined ? "Download to listen" : progress + "%"}</button>}
     {message && <p role="status">{message}</p>}
-    {others.map(moment)}
+    {!book.edition && length>0 && catchUp(time,seek)}
     <details><summary>Listen log</summary>{log.length ? log.map(moment) : "No listens yet"}</details>
-    {book.owner_id === user && <SiteSharing slug={book.slug} title={book.title} />}
+    {!book.household && book.owner_id === user && <SiteSharing slug={book.slug} title={book.title} />}
   </article>;
 }
 
@@ -255,7 +262,8 @@ function Library({ user }: {user: string}) {
     try {
       const book = await upload(user,file,setProgress);
       if (!isCurrent()) return;
-      const list = [...books,book];
+      const list = await refresh(user).catch(()=>[...books,book]);
+      if (!isCurrent()) return;
       localStorage.setItem(key,JSON.stringify(list));
       setBooks(list);
       try { await saveAudio(user,book,file); }
@@ -288,7 +296,7 @@ function Library({ user }: {user: string}) {
         <small>{offline} · While Audiobooks is open</small>
       </>}
       {books.map(book => <button key={book.slug} className="book" onClick={() => setParams({book:book.slug})}>
-        {book.title}<small>{usage && <>{storageLabel(usage[book.slug]??0)} local<br/></>}{book.edition ? (book.edition.segments.length ? clock(book.edition.segments.reduce((n,s)=>n+s.seconds,0))+" ready" : "Queued") : book.owner_id === user ? "Mine" : "Shared with me"}</small></button>)}
+        {book.title}<small>{usage && <>{storageLabel(usage[book.slug]??0)} local<br/></>}{book.edition ? (book.edition.segments.length ? clock(book.edition.segments.reduce((n,s)=>n+s.seconds,0))+" ready" : "Queued") : book.household ? "Shared library" : book.owner_id === user ? "Mine" : "Shared with me"}</small></button>)}
       <label className="primary">{progress === undefined ? "＋ Add book" : "Uploading " + progress + "%"}
         <input className="visually-hidden" type="file" accept=".mp3,.m4a,.m4b" disabled={progress !== undefined || !navigator.onLine}
           onChange={e => { const file = e.target.files?.[0]; if (file) void add(file); e.target.value = ""; }} />

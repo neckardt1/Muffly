@@ -8,9 +8,10 @@ const status = { queued:"Preparing more", ready:"2h buffer ready", complete:"Com
   credits:"Generation paused · add OpenRouter credit", paused:"Generation paused" };
 
 type Props = { user:string; book:Book; resume:number; speed:number; rate:(n:number)=>void;
+  catchUp:(position:number, seek:(time:number)=>void)=>React.ReactNode;
   save:(position:number,played:boolean)=>void; jump?:{seconds:number} };
 
-export function Segments({ user, book, resume, speed, rate, save, jump }:Props) {
+export function Segments({ user, book, resume, speed, rate, save, jump, catchUp }:Props) {
   const edition = book.edition!;
   const parts = edition.segments;
   let total = 0;
@@ -182,6 +183,7 @@ export function Segments({ user, book, resume, speed, rate, save, jump }:Props) 
         <strong>{(speed/100).toFixed(2)}×</strong>
         <button aria-label="Faster" disabled={speed>=300} onClick={()=>rate(speed+5)}>+</button>
       </div>
+      {catchUp(position,seek)}
       <details>
         <summary>{saving?"Downloading…":"Download now"}</summary>
         <small>Uses your current connection. Only saves existing audio.</small>

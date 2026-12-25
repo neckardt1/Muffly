@@ -3,6 +3,17 @@ import Testing
 @testable import Muffly
 
 struct ListeningTests {
+    @Test func catchUpUsesLatestPositionNotFurthest() {
+        let me = UUID(), peer = UUID()
+        var log = ListeningLog()
+        log.record(peer, seconds: 90, played: true)
+        log.record(peer, seconds: 45, played: false)
+        log.record(me, seconds: 25, played: true)
+        #expect(log.ahead(of: me, at: 25).map { $0.seconds } == [45])
+        #expect(log.ahead(of: me, at: 45).isEmpty)
+        #expect(log.ahead(of: peer, at: 45).isEmpty)
+    }
+
     @Test func segmentBoundariesAndStorageScope() throws {
         let owner = UUID()
         let slug = "audio-" + UUID().uuidString.lowercased()
