@@ -170,12 +170,18 @@ struct MufflyShell: View {
             }
             camera.accountChanged(openCamera: cameraOpened)
         }
+        .onChange(of: phase) {
+            if phase != .active {
+                listener?.flush()
+                offlineShelf?.stopBulk()
+            }
+        }
         .task(id: phase == .active ? account.userID : nil) {
             guard phase == .active, let owner = account.userID else { return }
             let shelf = library(owner)
             while !Task.isCancelled && shelf.api.active {
                 await shelf.refresh()
-                await shelf.saveReadyAudio()
+                if !Task.isCancelled { shelf.startBulk() }
                 try? await Task.sleep(for: .seconds(30))
             }
         }

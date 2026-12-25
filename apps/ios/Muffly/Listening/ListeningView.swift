@@ -182,9 +182,7 @@ struct ListeningView: View {
         Task {
             defer { saving = false; recount() }
             do {
-                for i in files {
-                    _ = try await shelf.download(book, i)
-                }
+                try await shelf.save(book, files: files)
                 if player.slug == book.slug { downloadNote = "Saved offline" }
             } catch {
                 if player.slug == book.slug { downloadNote = "Interrupted. Check storage or connection and retry." }
@@ -208,7 +206,7 @@ struct ListeningView: View {
 
     private func recount() {
         guard let book = player.book else { return }
-        saved = (0..<book.count).filter { shelf.cached(book, $0) }.count
+        saved = shelf.savedCounts[book.slug] ?? 0
     }
 
     private func clock(_ value: Double) -> String {
@@ -223,9 +221,9 @@ struct OfflineAudio: View {
     var body: some View {
         Text(shelf.storage() + " on this iPhone").font(.headline)
         Toggle("Auto-save generated audio", isOn: Binding(get: { shelf.automatic }, set: { shelf.autoSave($0) }))
-        Toggle("Allow cellular downloads", isOn: Binding(get: { shelf.cellular }, set: { shelf.allowCellular($0) }))
+        Toggle("Allow cellular library downloads", isOn: Binding(get: { shelf.cellular }, set: { shelf.allowCellular($0) }))
         if shelf.automatic && !shelf.canSave {
-            Text("Waiting for Wi-Fi · Play still works on cellular").font(.caption)
+            Text("Waiting for Wi-Fi · Playback buffers about 2 hours on cellular").font(.caption)
         }
         Text(shelf.offlineStatus).font(.caption).foregroundStyle(.secondary)
     }

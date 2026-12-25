@@ -10,7 +10,8 @@ final class ListeningPlayer {
     private var loading: Task<Void, Never>?
     private var lastCheckpoint = 0.0
     private var generation = 0
-    private var buffered: URL?
+    private var ahead: Task<Void, Never>?
+    private var bufferedUntil = 0.0
     private(set) var slug: String?
     private(set) var position: Double = 0
     private(set) var index = 0 {
@@ -108,19 +109,32 @@ final class ListeningPlayer {
             error = nil
             player.playImmediately(atRate: Float(speed) / 100)
             publish()
-            buffered = nil
-            if shelf.canSave && index + 1 < book.count {
-                let next = index + 1
-                Task { _ = try? await shelf.download(book, next, automaticFetch: true) }
-            }
+            buffer(book)
         } catch { self.error = "Audio output unavailable. Try Play again." }
     }
 
+    private func buffer(_ book: Book) {
+        guard book.edition != nil else { return }
+        ahead?.cancel()
+        bufferedUntil = position + 7200
+        let files = book.files(from: position, to: bufferedUntil).dropFirst()
+        ahead = Task { [shelf] in
+            try? await shelf.save(book, files: files)
+        }
+    }
+
+    func flush() {
+        guard let book else { return }
+        if playing { checkpoint() }
+        if shelf.logs[book.slug]?.pending.isEmpty == false { Task { await shelf.sync(book) } }
+    }
+
     func pause() {
+        ahead?.cancel()
         if preparing { generation += 1; loading?.cancel(); preparing = false }
         guard playing else { return }
         player.pause()
-        checkpoint()
+        flush()
         playing = false
         publish()
     }
@@ -150,7 +164,7 @@ final class ListeningPlayer {
         loading = Task {
             defer { if key == generation { preparing = false } }
             do {
-                let url = try await shelf.download(book, index)
+                let url = try await shelf.download(book, index, urgent: true)
                 let asset = AVURLAsset(url: url)
                 let length = try await asset.load(.duration).seconds
                 guard generation == key, shelf.api.active, self.book != nil else { return }
@@ -177,15 +191,7 @@ final class ListeningPlayer {
         guard book.count > 0, playing, !preparing, let item = player.currentItem else { return }
         let time = player.currentTime().seconds
         if time.isFinite {
-            // Cellular playback only buffers one file near the boundary.
-            if index + 1 < book.count, item.duration.seconds - time < 20 {
-                let next = index + 1
-                let file = shelf.file(book, next)
-                if buffered != file && !shelf.cached(book, next) {
-                    buffered = file
-                    Task { _ = try? await shelf.download(book, next) }
-                }
-            }
+            if book.edition != nil && position + 7140 >= bufferedUntil { buffer(book) }
             let old = position
             position = min(duration, book.start(index) + time)
             if chapters.contains(where: { old < $0.start && $0.start <= position }) { publish() }

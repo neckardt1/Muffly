@@ -1,7 +1,7 @@
 import { chapters } from "./chapters";
 import { ChapterNav } from "./ChapterNav";
 import { useEffect, useRef, useState } from "react";
-import { bulkAllowed, downloaded, segmentAudio, type Book } from "./library";
+import { pairs, bulkAllowed, downloaded, segmentAudio, type Book } from "./library";
 import { clock } from "./Audiobooks";
 
 const status = { queued:"Preparing more", ready:"2h buffer ready", complete:"Complete",
@@ -9,7 +9,7 @@ const status = { queued:"Preparing more", ready:"2h buffer ready", complete:"Com
 
 type Props = { user:string; book:Book; resume:number; speed:number; rate:(n:number)=>void;
   catchUp:(position:number, seek:(time:number)=>void)=>React.ReactNode;
-  save:(position:number,played:boolean)=>void; jump?:{seconds:number} };
+  save:(position:number,played:boolean,flush?:boolean)=>void; jump?:{seconds:number} };
 
 export function Segments({ user, book, resume, speed, rate, save, jump, catchUp }:Props) {
   const edition = book.edition!;
@@ -39,10 +39,10 @@ export function Segments({ user, book, resume, speed, rate, save, jump, catchUp 
   const latest = useRef({speed,save});
   latest.current = {speed,save};
 
-  function checkpoint(el:HTMLAudioElement) {
+  function checkpoint(el:HTMLAudioElement,flush=true) {
     if (!el.duration || el.seeking) return;
     const time = offset + (el.ended ? part.seconds : Math.min(el.currentTime,part.seconds));
-    latest.current.save(time,el.currentTime-playingFrom.current >= 0.5);
+    latest.current.save(time,el.currentTime-playingFrom.current >= 0.5,flush);
     last.current = Date.now();
     playingFrom.current = el.currentTime;
   }
@@ -86,6 +86,8 @@ export function Segments({ user, book, resume, speed, rate, save, jump, catchUp 
     // Other chapters may still be available when the resume file is missing.
     if (!navigator.onLine) void downloaded(user,book).then(setCached).catch(()=>{});
     const hide = () => { if (!el.paused) checkpoint(el); };
+    const background = () => { if (document.hidden) hide(); };
+    document.addEventListener("visibilitychange",background);
     window.addEventListener("pagehide",hide);
     void (async()=>{
       if (!target.play && !bulkAllowed(user)) {
@@ -108,6 +110,7 @@ export function Segments({ user, book, resume, speed, rate, save, jump, catchUp 
     })().catch(()=>{ if (active) {setWaiting(true);setError("Part unavailable. Check connection or storage.");} });
     return () => {
       active = false;
+      document.removeEventListener("visibilitychange",background);
       window.removeEventListener("pagehide",hide);
       el.onloadedmetadata = null;
       if (!switching.current && !el.paused && !el.ended) checkpoint(el);
@@ -122,11 +125,18 @@ export function Segments({ user, book, resume, speed, rate, save, jump, catchUp 
     window.addEventListener("online",retry);
     return () => window.removeEventListener("online",retry);
   },[available,part]);
-  const nearEnd = offset + (part?.seconds ?? 0) - position < 20;
+  // Only existing segments in this playing edition; this never requests narration.
+  const minute = Math.floor(position/60);
   useEffect(() => {
-    if ((!nearEnd && !bulkAllowed(user)) || !available || !playing || !parts[index+1] || !navigator.onLine) return;
-    void segmentAudio(user,book,index+1,!nearEnd).then(()=>downloaded(user,book)).then(setCached).catch(()=>{});
-  },[available,playing,index,parts.length,nearEnd]);
+    if (!available || !playing || !navigator.onLine) return;
+    let active = true;
+    const allowed = () => active && navigator.onLine && !!audio.current && !audio.current.paused;
+    const upcoming = starts.flatMap((start,i)=>i>index && start<position+7200 && !cached.has(i) ? [i] : []);
+    void pairs(upcoming,async i=>{
+      await segmentAudio(user,book,i,true,false,allowed);
+    },allowed).catch(()=>{ /* Retry next minute or on demand. */ });
+    return ()=>{active=false;};
+  },[available,playing,index,parts.length,minute]);
 
   useEffect(()=>{
     const saved = (event:Event) => {
@@ -143,10 +153,8 @@ export function Segments({ user, book, resume, speed, rate, save, jump, catchUp 
     setSaving(true);
     setNotice("");
     try {
-      for (let i=locate(from); i<parts.length && starts[i]<to; i++) {
-        if (!mounted.current) return;
-        await segmentAudio(user,book,i,true,false);
-      }
+      const files = starts.flatMap((start,i)=>i>=locate(from) && start<to ? [i] : []);
+      await pairs(files,async i=>{await segmentAudio(user,book,i,true,false,()=>mounted.current);},()=>mounted.current);
       setCached(await downloaded(user,book));
       setNotice("Saved offline");
     } catch { setNotice("Interrupted. Check storage or connection and retry."); }
@@ -163,7 +171,7 @@ export function Segments({ user, book, resume, speed, rate, save, jump, catchUp 
           const el=e.currentTarget;
           if (!el.duration) return;
           setPosition(offset+Math.min(el.currentTime,part.seconds));
-          if (!el.paused && Date.now()-last.current>10000) checkpoint(el);
+          if (!el.paused && Date.now()-last.current>10000) checkpoint(el,false);
         }}
         onEnded={e=>{
           checkpoint(e.currentTarget);
