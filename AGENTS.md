@@ -10,8 +10,10 @@ Treat a skill's suggested steps as advice. You have more context and may be more
 capable than its author. A local browser check might be enough for an icon edit.
 For a sharing change, try two synthetic accounts to see who can read or edit private data.
 
-Nick reviews changes to skills, SOPs and release controls. When opening a PR, use
-one commit and link it for review.
+Keep each PR to one commit and link it to Nick. You may rebase-merge the exact
+tested commit after checks pass and conflicting feedback is resolved. Only PRs
+that change agent instructions, including skills and agent SOPs, require Nick’s
+explicit merge approval.
 
 For Live Beta, design ordinary suite MCP connections to give each connected client the same
 user-level access its account has on the website. Apply this policy to existing and new active
