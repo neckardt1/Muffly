@@ -24,6 +24,7 @@ final class ImportModel {
     let account: PhotoAccount
     private(set) var cameraFolder: CameraFolder
     private let testService: PhotoService?
+    private let library: any PhotoDestination
     private let root: URL
     private(set) var cardHint: String?
     private var history: ImportHistory?
@@ -44,10 +45,12 @@ final class ImportModel {
     }
 
     init(account: PhotoAccount? = nil, cameraFolder: CameraFolder? = nil, service: PhotoService? = nil,
+         library: any PhotoDestination = PhotoLibrary(),
          root: URL = URL.applicationSupportDirectory.appendingPathComponent("Photography")) {
         let account = account ?? PhotoAccount()
         self.account = account
         self.root = root
+        self.library = library
         testService = service
         self.cameraFolder = cameraFolder ?? CameraFolder(owner: account.userID)
     }
@@ -165,20 +168,34 @@ final class ImportModel {
     }
 
     func decide(_ suggestion: PhotoSuggestion, keep: Bool) async {
-        guard canDecide, let history, suggestions.contains(where: { $0.id == suggestion.id }),
+        guard canDecide, let history, let item = suggestions.first(where: { $0.id == suggestion.id }),
               history.owner == (input == .sample ? sampleService?.userID : testService?.userID ?? account.userID)
         else { return }
         let id = runID
         deciding = true
         defer { deciding = false }
         do {
-            try await history.decide(suggestion.id, keep: keep)
+            if keep, let edit = item.edit {
+                try await PhotoProcessor().validateJPEG(edit)
+                if !previewOnly {
+                    try await library.prepare()
+                    guard id == runID, history.owner == (input == .sample ? sampleService?.userID : testService?.userID ?? account.userID)
+                    else { return }
+                    try await library.save(edit, capturedAt: item.shot.date)
+                }
+            }
+            try await history.decide(item.id, keep: keep)
             guard id == runID else { return }
-            suggestions.removeAll { $0.id == suggestion.id }
+            suggestions.removeAll { $0.id == item.id }
             if suggestions.isEmpty && input != .sample && testService == nil { PushDevice.shared.clearReview() }
             reviewError = nil
-            activity.record((keep ? "Queued " : "Dismissed ") + suggestion.shot.original.name)
-            if keep { start(input == .sample ? .sample : .camera, restored: suggestion.onPhone) }
+            if keep && item.edit == nil {
+                activity.record("Queued earlier pick " + item.shot.original.name)
+                start(.camera, restored: item.onPhone)
+            } else {
+                if keep { progress.picked += 1 }
+                activity.record((keep ? (previewOnly ? "Picked " : "Saved to Photos · ") : "Dismissed ") + item.shot.original.name)
+            }
         } catch {
             if id == runID { reviewError = error.localizedDescription }
         }
@@ -295,7 +312,8 @@ final class ImportModel {
                     let underlying = error as NSError
                     if underlying.domain == NSCocoaErrorDomain && underlying.code == NSFileWriteOutOfSpaceError {
                         recoveryHint = "Free up storage on your iPhone and retry."
-                    } else if progress.stage == .recording && progress.filename != nil && input != .sample {
+                    } else if progress.stage == .recording && progress.selected?.verdict?.decision != .review &&
+                                progress.filename != nil && input != .sample {
                         recoveryHint = "The last edit was saved to Photos. Retrying could save another copy."
                     } else if case .folder = input, [.connecting, .transferring].contains(progress.stage) {
                         recoveryHint = "Check that the card appears in Files, then select the same folder again."
@@ -332,7 +350,7 @@ final class ImportModel {
         self.history = history
         await refreshSuggestions(id)
         try Task.checkCancellation()
-        let pipeline = CameraImport(service: service, destination: previewOnly ? nil : PhotoLibrary(), history: history,
+        let pipeline = CameraImport(service: service, destination: previewOnly ? nil : library, history: history,
                                     pollInterval: sample ? .milliseconds(650) : .seconds(3))
         let report: (ImportProgress) -> Void = { [self] state in
             guard id == runID else { return }

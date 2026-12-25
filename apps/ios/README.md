@@ -31,7 +31,7 @@ Test from Messages or Dot on a freshly installed signed build, first cold and th
 2. On the Sony α7C, turn off **Ctrl w/ Smartphone** and **PC Remote**. Choose **Mass Storage** under **Setup → USB Connection**. Shoot RAW or RAW + JPEG. Use a USB-C data cable, power on the camera and unlock the iPhone.
 3. If the card mounts in Files, choose **Import a folder → Browse → Locations** and select **DCIM**. Muffly remembers DCIM or a folder inside it for this account. Another folder works for one import. If the camera doesn't mount in Files, try MTP for direct discovery through ImageCaptureCore.
 4. Allow camera and add-only Photos access when prompted. Keep Muffly open and the camera connected until **Safe to unplug**. Muffly copies every new RAW and makes a small preview before contacting the server. Leave room on the phone for those files and keep the card as your backup.
-5. Wait for **You can switch apps**. iOS handles file uploads in the background. Codex ranks previews and the server develops selected originals. Reopen Muffly to finish if iOS pauses work or needs permission.
+5. Wait for **You can switch apps**. iOS handles file uploads in the background. Codex shortlists promising frames from previews. The server develops all shortlisted originals, including maybes. Reopen Muffly to finish if iOS pauses work or needs permission.
 6. Look under **Recently Saved** in Photos for the automatic picks. Edits retain the original capture date. **Review suggestions** lets you choose the rest.
 
 On later imports, connect the camera and open Muffly in either order. The app checks its remembered folder every two seconds while active and idle. Use **Reconnect folder** to renew a grant, or **? → Forget folder** to return to direct USB discovery.
@@ -44,16 +44,16 @@ The [photo API](../backend/photos/README.md) handles selection and editing. The 
 
 - The manifest contains an opaque job ID and ordered RAW formats. Filenames, folder paths and capture dates stay on the phone.
 - The phone creates upright JPEG previews up to 1024 pixels and 2 MiB using camera thumbnails, companions or embedded previews. Camera metadata is stripped. Without a usable preview, include the matching JPEG.
-- Codex can reject a burst, choose multiple automatic keepers and suggest other frames. Only automatic picks and frames you choose send an original, including its metadata, to private storage (50 MiB per RAW). The server runs darktable and Codex reviews the render. There is no local RAW development path.
+- Only shortlisted RAWs upload to private storage with their metadata (50 MiB per RAW). The server runs darktable. Codex judges a stripped image made from the finished export and chooses save, review or reject. Editing maybes increases uploads, processing time and temporary storage. There is no local RAW development path.
 - The phone downloads and checks the returned JPEG. After PhotoKit confirms the save and the local history is updated, Muffly acknowledges it for server cleanup. Rejections and cancellations also trigger cleanup. Camera files stay untouched.
 
 ## Reviewing suggestions
 
-Codex ranks the distinct moments in a burst and scores each out of ten. Its automatic picks go straight to editing, independent of score. Tap **Review suggestions** to see the others. **Keep & edit** queues that frame. **Dismiss** removes the preview and Muffly’s local RAW copy. Leave suggestions alone to decide later, even after importing another card.
+Codex scores finished edits out of ten and decides which to save, suggest or skip. The score orders the review list. It does not determine the decision. Automatic saves go to Photos. Tap **Review suggestions** to see the other finished edits. **Keep** adds the full edited JPEG to Photos with the original capture date, even offline. **Dismiss** removes the working copy from Muffly. Neither action starts another edit.
 
-Suggestions live on this iPhone under the signed-in account. A suggestion marked **RAW on iPhone** can be kept without reconnecting the card. Older suggestions may still need the original card through the same Files folder or USB route. The phone records the burst as reviewed once the ranked choices are safely queued. Each keeper has its own save receipt.
+Review files live on this iPhone under the signed-in account. The phone records the finished JPEG and preview before it acknowledges delivery, so the server can clear the files. A failed Photos save leaves the suggestion available to retry. Camera originals stay untouched.
 
-New bursts require the [ranked photo API](https://github.com/neckardt1/Muffly/pull/132). In-progress single-pick jobs continue from their previous status.
+New imports use `photo_begin_shortlist`. Earlier single-pick and ranked jobs finish under their original rules. Previous unedited suggestions remain marked **Earlier preview**. **Keep & edit** uploads that RAW only when chosen and may require reconnecting the original card.
 
 ## Progress and recovery
 
@@ -104,7 +104,7 @@ A request never edits the card or its schedule. Custom sets and browsing stay in
 
 The local **Photo picks ready** alert works independently of APNs. Enable it under **Account → Account settings & sign out → Enable notifications**. The importing iPhone posts one alert when an import finishes with new optional suggestions. Tap to open those suggestions under the same account. Automatic-only imports, samples, and retries of an already announced batch stay quiet. No photo or filename goes into the alert.
 
-Muffly needs runtime on that iPhone to fetch and store the ranked choices. If iOS suspends work or you force quit, you may need to reopen Muffly to finish and receive the alert.
+Muffly needs runtime on that iPhone to fetch and store the finished edits. If iOS suspends work or you force quit, you may need to reopen Muffly to finish and receive the alert.
 
 Push registration stays off until the provider is configured. When enabling it,
 copy the associated-domains entry into `Muffly.entitlements` so links keep working,

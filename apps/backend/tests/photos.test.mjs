@@ -162,10 +162,93 @@ with tempfile.TemporaryDirectory() as folder:
     await db.query("update photos.jobs set cleaned=true,ticket=null,until_at=null where ticket=$1",[clean.ticket]);
   }
   assert.equal(await claim(),undefined);
+
+  // Exercise the new RPC and real worker decisions with a synthetic export.
+  const processJob = async (job, decision, delivered = false) => {
+    assert.equal(job.shortlist,true);
+    const sql=execFileSync("python3",["-B","-c",`
+import json,sys,tempfile
+from pathlib import Path
+import worker,develop
+job,decision,delivered=json.load(sys.stdin)
+dest=job['prefix']+'result.jpg'
+def db(sql):
+    if sql.startswith('select'): return json.dumps([dest] if delivered else [])
+    print(sql+';')
+    return '1'
+def storage(job,path,method='GET',data=None):
+    if path==dest:
+        assert delivered or (method=='POST' and data==b'final')
+        return b'final'
+    assert not delivered
+    return b'input'
+def export(folder,raw,progress):
+    assert not delivered
+    (folder/'result.jpg').write_bytes(b'final')
+    return folder/'result.jpg'
+def ask(folder,pictures,prompt,fields):
+    if decision is None:
+        assert len(pictures)==4 and list(fields)==['picks']
+        return dict(picks=[0,1,2])
+    assert pictures==['finished.jpg'] and (folder/'result.jpg').read_bytes()==b'final'
+    return dict(decision=decision,score=8)
+worker.db,worker.storage,worker.develop=db,storage,export
+develop.sandbox=lambda *_: []
+develop.subprocess.run=lambda *a,**kw: None
+develop.ask=ask
+with tempfile.TemporaryDirectory() as folder:
+    worker.process(job,Path(folder))
+`],{cwd:new URL("../photos/",import.meta.url),input:JSON.stringify([job,decision,delivered]),encoding:"utf8"});
+    await db.exec(sql);
+  };
+  const cleanJob = async () => {
+    const clean=await claim();
+    assert.ok(["ranked","rejected","saved"].includes(clean.stage));
+    await worker(clean.ticket,"delete from storage.objects");
+    await db.query("update photos.jobs set cleaned=true,ticket=null,until_at=null where ticket=$1",[clean.ticket]);
+  };
+  id=randomUUID();
+  const frames=["dng","arw","dng","arw"];
+  assert.equal((await rpc(a,"begin_ranked",frames)).shortlist,false);
+  assert.equal((await rpc(a,"begin_shortlist",frames)).shortlist,false,"Existing rankings keep their protocol");
+  id=randomUUID();
+  const burst=id;
+  assert.equal((await rpc(a,"begin_shortlist",frames)).shortlist,true);
+  assert.equal((await rpc(a,"begin_ranked",frames)).shortlist,true);
+  for (const index of frames.keys()) await put(a,"preview/"+index+".jpg");
+  await processJob(await claim(),null);
+  const candidates=(await rpc(a,"status")).choices;
+  assert.deepEqual(candidates.map(({job,...rest})=>rest),[{pick:0},{pick:1},{pick:2}]);
+  await cleanJob();
+  await assert.rejects(rpc(a,"keep",3),/unavailable/);
+  await assert.rejects(rpc(b,"keep",0),/unavailable/);
+  await db.query("insert into muffly_push.devices(installation,owner_id,token,sandbox) values($1,$1,repeat('a',64),true)",[a]);
+  for (const [pick,decision] of ["reject","save","review"].entries()) {
+    const child=await rpc(a,"keep",pick);
+    id=candidates[pick].job;
+    assert.equal(child.raw,a+"/"+id+"/raw/0."+frames[pick]);
+    await put(a,"raw/0."+frames[pick]);
+    const edit=await claim();
+    assert.equal(edit.stage,"developing");
+    await worker(edit.ticket,insert,[edit.prefix+"result.jpg"]);
+    await processJob(edit,decision,pick===2);
+    const result=await rpc(a,"status");
+    assert.deepEqual(result.verdict,{decision,score:8});
+    assert.equal(result.stage,pick===0?"rejected":"ready");
+    assert.equal(result.result,pick===0?null:edit.prefix+"result.jpg");
+    await assert.rejects(rpc(b,"status"),/unavailable/);
+    if (pick!==0) await rpc(a,"action","saved");
+    id=burst;
+    assert.equal((await rpc(a,"keep",pick)).stage,pick===0?"rejected":"saved");
+    await cleanJob();
+  }
+  assert.equal((await db.query("select photo_ready from muffly_push.devices")).rows[0].photo_ready,null);
+  assert.equal(await claim(),undefined);
 });
 
 test("reject malformed Codex choices before writing a ranking", () => {
   execFileSync("python3",["-B","-c",`
+import develop
 from develop import validate_choices
 item=dict(pick=0,score=9,auto=True)
 for choices in [[item,item],[dict(item,pick=-1)],[dict(item,pick=2)],[dict(item,pick=True)],
@@ -173,6 +256,18 @@ for choices in [[item,item],[dict(item,pick=-1)],[dict(item,pick=2)],[dict(item,
     try: validate_choices(choices,2)
     except ValueError: continue
     raise AssertionError(choices)
+develop.sandbox=lambda *_: []
+develop.subprocess.run=lambda *a,**kw: None
+for picks in [[1,1],[0,2],[False],[1.2],None]:
+    develop.ask=lambda *_: dict(picks=picks)
+    try: develop.select(None,2,shortlist=True)
+    except ValueError: continue
+    raise AssertionError(picks)
+for bad in [dict(decision="maybe",score=7),dict(decision="save",score=True),dict(decision="review",score=11)]:
+    develop.ask=lambda *_: bad
+    try: develop.judge(None)
+    except ValueError: continue
+    raise AssertionError(bad)
 `],{cwd:new URL("../photos/",import.meta.url)});
 });
 

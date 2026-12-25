@@ -5,9 +5,9 @@ import Foundation
 final class SimulatedPhotoService: PhotoService {
     let userID = UUID()
     private let choices = [
-        PhotoChoice(pick: 0, score: 9, auto: true, job: UUID()),
-        PhotoChoice(pick: 2, score: 8, auto: false, job: UUID()),
-        PhotoChoice(pick: 1, score: 7, auto: false, job: UUID())
+        PhotoChoice(pick: 0, score: nil, auto: nil, job: UUID()),
+        PhotoChoice(pick: 2, score: nil, auto: nil, job: UUID()),
+        PhotoChoice(pick: 1, score: nil, auto: nil, job: UUID())
     ]
     private var parent: UUID?
     private var missing: [Int] = []
@@ -33,9 +33,9 @@ final class SimulatedPhotoService: PhotoService {
             if !missing.isEmpty { return PhotoStatus(stage: .previews, missing: missing) }
             if !selecting {
                 selecting = true
-                return PhotoStatus(stage: .selecting, detail: "Simulating preview ranking")
+                return PhotoStatus(stage: .selecting, detail: "Simulating the shortlist")
             }
-            return PhotoStatus(stage: .ranked, choices: choices)
+            return PhotoStatus(stage: .ranked, choices: choices, shortlist: true)
         }
         let prefix = "\(userID)/\(job)/".lowercased()
         let raw = prefix + "raw/0.dng"
@@ -43,7 +43,9 @@ final class SimulatedPhotoService: PhotoService {
         if developing.insert(job).inserted {
             return PhotoStatus(stage: .developing, pick: 0, detail: "Simulating the server edit")
         }
-        return PhotoStatus(stage: .ready, pick: 0, result: prefix + "result.jpg")
+        guard let index = choices.firstIndex(where: { $0.job == job }) else { throw PhotoServiceError.invalidResponse }
+        let verdict = EditVerdict(decision: index == 0 ? .save : .review, score: 9 - index)
+        return PhotoStatus(stage: .ready, pick: 0, result: prefix + "result.jpg", verdict: verdict)
     }
 
     func uploadPreview(_ data: Data, job: UUID, index: Int) async throws {

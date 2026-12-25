@@ -93,7 +93,7 @@ struct RankHistoryTests {
         #expect(!FileManager.default.fileExists(atPath: last.preview.path))
     }
 
-    @Test func alertOnceForNewReviewChoicesAfterAllBurstsAndAutoEditsFinish() async throws {
+    @Test func earlierUneditedChoicesNeverTriggerAFinishedEditAlert() async throws {
         defer { try? FileManager.default.removeItem(at: root) }
         let db = try ImportHistory(root: root, owner: owner)
         let first = burst(90)
@@ -109,7 +109,7 @@ struct RankHistoryTests {
         for edit in try await restored.pending() { try await restored.remove(edit) }
         let other = try ImportHistory(root: root, owner: UUID())
         #expect(try await !other.takeReviewAlert())
-        #expect(try await restored.takeReviewAlert())
+        #expect(try await !restored.takeReviewAlert())
         #expect(try await !db.takeReviewAlert())
         #expect(try await db.suggestions().count == 2)
 

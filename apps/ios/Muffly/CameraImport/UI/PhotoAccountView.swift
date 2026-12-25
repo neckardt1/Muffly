@@ -16,8 +16,8 @@ struct PhotoAccountView: View {
         NavigationStack {
             Form {
                 Section("Private uploads") {
-                    Text("During imports, Muffly sends small previews to the server so Codex can rank shots and choose automatic keepers.")
-                    Text("Muffly uploads the original RAW with its metadata for automatic picks and suggestions you keep. Darktable edits them and Codex reviews the edits.")
+                    Text("Codex uses small previews to shortlist photos worth editing. Only those RAWs, including maybes, upload with their metadata.")
+                    Text("Codex judges the finished darktable edits. Automatic picks go to Photos. The rest are skipped or saved on this iPhone for your review.")
                 }
                 if account.userID == nil && FileManager.default.fileExists(
                     atPath: URL.applicationSupportDirectory.appendingPathComponent("imports.sqlite").path

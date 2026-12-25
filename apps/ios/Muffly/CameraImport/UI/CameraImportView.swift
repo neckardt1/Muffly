@@ -214,7 +214,7 @@ struct CameraImportView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 if !model.needsSignIn && !model.waiting { milestones }
                 if model.needsSignIn {
-                    Text("Connect your Sony and sign in with your Neckardt Apps account. Codex ranks small previews. Muffly saves automatic picks to Photos and lets you review other suggestions.").foregroundStyle(.secondary)
+                    Text("Connect your Sony and sign in with your Neckardt Apps account. Codex shortlists frames from previews and judges the finished edits. Review suggestions on this iPhone.").foregroundStyle(.secondary)
                 } else if let message = model.error {
                     Text(failedOperation).font(.subheadline.weight(.semibold)).foregroundStyle(.orange)
                     Text(message).foregroundStyle(.secondary)
@@ -309,7 +309,7 @@ struct CameraImportView: View {
         if state.skipped > 0 { return "Canceled shots stay on the camera." }
         if state.total == 0 { return "Muffly has already reviewed every supported shot here." }
         if state.picked == 0 && state.suggestionsAdded > 0 {
-            return model.suggestions.isEmpty ? "All suggestions dismissed." : "No automatic picks. Keep any suggestions you like or continue importing."
+            return model.suggestions.isEmpty ? "All suggestions dismissed." : "Review the finished edits and keep any you like."
         }
         if state.picked == 0 {
             return "Codex didn’t choose a frame from these bursts."

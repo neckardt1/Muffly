@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 import urllib.request
 from uuid import uuid4
 
-from develop import select, develop
+from develop import select, develop, judge
 
 CONFIG = json.loads((Path(__file__).resolve().parents[1]/'supabase/functions/_shared/public-config.json').read_text())
 
@@ -55,13 +55,13 @@ def process(job, folder):
 
     try:
         if job['stage']=='selecting':
-            progress('Comparing previews')
+            progress('Shortlisting frames for editing' if job.get('shortlist') else 'Comparing previews')
             def download(i):
                 (folder/f'input-{i}.jpg').write_bytes(storage(job,prefix+f'preview/{i}.jpg'))
             with ThreadPoolExecutor(max_workers=2) as previews:
                 list(previews.map(download,range(job['count'])))
             if job['ranked']:
-                choices = select(folder,job['count'],ranked=True)
+                choices = select(folder,job['count'],ranked=True,shortlist=job.get('shortlist'))
                 for choice in choices:
                     choice['job'] = str(uuid4())
                 stage = 'ranked' if choices else 'rejected'
@@ -80,7 +80,17 @@ def process(job, folder):
                 jpeg = develop(folder,raw,progress)
                 progress('Uploading JPEG')
                 storage(job,dest,'POST',jpeg.read_bytes())
-            update("stage='ready',detail=null",True)
+            if job.get('shortlist'):
+                progress('Choosing from the finished edit')
+                # If a previous upload lost its response, use that exact export.
+                jpeg = folder/'result.jpg'
+                if not jpeg.exists():
+                    jpeg.write_bytes(storage(job,dest))
+                verdict = judge(folder)
+                stage = 'rejected' if verdict['decision']=='reject' else 'ready'
+                update(f"stage='{stage}',verdict='{json.dumps(verdict)}',detail=null",True)
+            else:
+                update("stage='ready',detail=null",True)
         else:
             objects = paths()
             if objects:
