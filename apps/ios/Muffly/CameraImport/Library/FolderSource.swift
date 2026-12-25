@@ -1,0 +1,99 @@
+import Foundation
+import ImageIO
+
+/// A Files picker gives scoped access when the camera mounts as a drive.
+@MainActor
+final class FolderSource: CameraSource {
+    private let directory: URL
+    private let onActivity: @MainActor @Sendable (SourceActivity) -> Void
+    private var accessing = false
+    private var originals: [String: URL] = [:]
+
+    init(directory: URL, onActivity: @escaping @MainActor @Sendable (SourceActivity) -> Void = { _ in }) {
+        self.directory = directory
+        self.onActivity = onActivity
+    }
+
+    func connect(skippingMetadataFor known: Set<String>) async throws -> CameraCatalog {
+        try Task.checkCancellation()
+        onActivity(.scanning(files: 0, filename: nil))
+        accessing = directory.startAccessingSecurityScopedResource()
+        let entries = try await Self.enumerate(directory, known: known, onActivity: onActivity)
+        try Task.checkCancellation()
+        onActivity(.scanning(files: entries.count, filename: nil))
+        originals = Dictionary(entries.map { ($0.0.id, $0.1) }, uniquingKeysWith: { first, _ in first })
+        return CameraCatalog(name: directory.lastPathComponent, files: entries.map(\.0))
+    }
+
+    func download(_ file: CameraFile, to directory: URL) async throws -> URL {
+        guard let source = originals[file.id] else { throw CocoaError(.fileNoSuchFile) }
+        let copy = directory.appendingPathComponent(source.lastPathComponent)
+        try await Self.copy(source, to: copy)
+        return copy
+    }
+
+    func disconnect() {
+        if accessing { directory.stopAccessingSecurityScopedResource() }
+        accessing = false
+        originals = [:]
+    }
+
+    private nonisolated static func copy(_ source: URL, to destination: URL) async throws {
+        try Task.checkCancellation()
+        var coordinationError: NSError?
+        var copyError: Error?
+        NSFileCoordinator().coordinate(readingItemAt: source, error: &coordinationError) { url in
+            do { try FileManager.default.copyItem(at: url, to: destination) }
+            catch { copyError = error }
+        }
+        if let error = copyError ?? coordinationError { throw error }
+    }
+
+    private nonisolated static func enumerate(
+        _ root: URL, known: Set<String>, onActivity: @MainActor @Sendable (SourceActivity) -> Void
+    ) async throws -> [(CameraFile, URL)] {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
+        var failure: Error?
+        guard let items = FileManager.default.enumerator(
+            at: root, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles, .skipsPackageDescendants],
+            errorHandler: { _, error in failure = error; return false }
+        ) else { throw CocoaError(.fileReadNoPermission) }
+        var result = [(CameraFile, URL)]()
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.dateFormat = "yyyy:MM:dd HH:mm:ss"
+        var nextUpdate = ContinuousClock.now
+        while let url = items.nextObject() as? URL {
+            try Task.checkCancellation()
+            guard CameraFile.supportedExtensions.contains(url.pathExtension.lowercased()) else { continue }
+            let info = try url.resourceValues(forKeys: keys)
+            guard info.isRegularFile == true, info.isSymbolicLink != true else { continue }
+            let size = Int64(info.fileSize ?? 0)
+            let filename = url.lastPathComponent
+            // Notify before reading EXIF, including on the first file of a slow card.
+            if ContinuousClock.now >= nextUpdate {
+                await onActivity(.scanning(files: result.count + 1, filename: filename))
+                try Task.checkCancellation()
+                nextUpdate = .now + .milliseconds(200)
+            }
+            let folder = url.deletingLastPathComponent().path
+            let stamp = info.contentModificationDate
+            let relative = url.pathComponents.dropFirst(root.pathComponents.count - 1).joined(separator: "/")
+            let id = "folder|\(relative)|\(size)|\(stamp?.timeIntervalSince1970 ?? 0)"
+            // A copy time shared by an entire folder would falsely collapse it into one burst.
+            let capture = autoreleasepool { () -> Date? in
+                // Keep known filenames for pairing, without reopening each RAW over USB.
+                guard !known.contains(id) else { return nil }
+                let options = [kCGImageSourceShouldCache: false] as CFDictionary
+                guard let source = CGImageSourceCreateWithURL(url as CFURL, options),
+                      let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                      let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any],
+                      let date = exif[kCGImagePropertyExifDateTimeOriginal] as? String else { return nil }
+                return format.date(from: date)
+            }
+            result.append((CameraFile(id: id, name: filename, folder: folder, byteCount: size, capturedAt: capture), url))
+        }
+        if let failure { throw failure }
+        return result
+    }
+}

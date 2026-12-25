@@ -9,7 +9,7 @@
   <script>
     // Pages serves this document at the requested URL. Send app routes to the real
     // entry; the fragment carries the path, original query and hash across the hop.
-    const base = location.pathname.startsWith("/NeckardtApps/") ? "/NeckardtApps/" : "/";
+    const base = location.pathname.match(/^\/(?:Muffly|NeckardtApps)\//)?.[0] ?? "/";
     const route = location.pathname.slice(base.length);
     const leaf = route.split("/").pop();
     if (route && !/^oauth(?:\/|$)/.test(route) && (!leaf.includes(".") || leaf === "index.html")) {

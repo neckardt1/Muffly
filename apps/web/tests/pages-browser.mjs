@@ -28,7 +28,7 @@ export async function checkBrowserRoutes(origin) {
     page.on("request", request => {
       if (request.isNavigationRequest()) documents.push(request.url());
     });
-    for (const base of ["/", "/NeckardtApps/"]) {
+    for (const base of ["/", "/Muffly/", "/NeckardtApps/"]) {
       const root = origin + base;
       const deep = root + "recall/?tag=a%2Bb&tag=x%26y#saved%23detail";
       await page.goto(deep, { waitUntil: "commit" });

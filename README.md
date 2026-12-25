@@ -1,7 +1,10 @@
-# NeckardtApps
+# Muffly
 
-Small personal web apps at [apps.neckardt.com](https://apps.neckardt.com/).
+Personal tools for iPhone and the [web](https://apps.neckardt.com/).
 
+- [iOS](apps/ios/) contains the SwiftUI camera importer. Open
+  [Muffly.xcodeproj](apps/ios/Muffly.xcodeproj) in Xcode and run the Muffly scheme.
+- [Photography worker](workers/photography/) is reserved for server-side photo selection and RAW development.
 - [Web](apps/web/) contains the React/Vite launcher, [Habit Practice](apps/web/src/apps/habit-practice/README.md)
   at `/recall/`, and the separate [OAuth consent page](apps/web/src/oauth/README.md).
 - [Private sites](/apps/web/src/apps/sites/Sites.tsx) at `/sites` displays HTML to its owner and permitted viewers. Use `upload_private_site` to create a site. Owners share by login email and give the recipient the link. Shares to missing or unconfirmed logins stay pending until the recipient signs in with the confirmed address. Manage viewers in Account → Settings → Sharing. The [publishing skill](.agents/skills/publish-site/SKILL.md) also supports updating and linking sites.
@@ -74,7 +77,7 @@ Unverified pushes run the full suite. Unrelated changes can skip publication aft
 successful Pages run. Manual dispatch always checks and rebuilds, including for config changes.
 
 The launcher and Habit Practice share a React Router entry. The Pages fallback
-preserves direct links on the custom domain and the `/NeckardtApps/` project path.
+supports direct links on the custom domain and at either project base, `/Muffly/` or `/NeckardtApps/`.
 OAuth consent has its own HTML entry and sign-in session.
 
 The [shared public config](apps/backend/supabase/functions/_shared/public-config.json) holds the

@@ -5,7 +5,7 @@ import { join, resolve, sep } from "node:path";
 export async function servePages(out) {
   const files = createServer(async (req, res) => {
     try {
-      const path = new URL(req.url, "http://127.0.0.1").pathname.replace(/^\/NeckardtApps(?=\/)/, "");
+      const path = new URL(req.url, "http://127.0.0.1").pathname.replace(/^\/(?:Muffly|NeckardtApps)(?=\/)/, "");
       const file = resolve(out, "." + path + (path.endsWith("/") ? "index.html" : ""));
       if (!file.startsWith(out + sep)) throw Error("Not found");
       const body = await readFile(file);
