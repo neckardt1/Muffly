@@ -11,6 +11,7 @@ struct PhotoSuggestion: Identifiable, Sendable {
     let frame: RankedFrame
     let shot: Shot
     let preview: URL
+    let onPhone: Bool
     var id: UUID { frame.choice.job }
 }
 
@@ -77,13 +78,56 @@ actor ImportHistory {
     func suggestions() throws -> [PhotoSuggestion] {
         try jobs("SELECT manifest FROM suggestions ORDER BY captured DESC, rowid").map { job in
             guard let frame = job.selection, let shot = job.shots.first else { throw HistoryError() }
-            return PhotoSuggestion(frame: frame, shot: shot, preview: previewURL(job.id))
+            return PhotoSuggestion(frame: frame, shot: shot, preview: previewURL(job.id),
+                                   onPhone: staged(job, 0) != nil)
         }
     }
 
-    private func jobs(_ sql: String) throws -> [PhotoJob] {
+    // Ranked children still refer to the parent's original slot. The SQLite
+    // transaction hands off ownership without copying or renaming a RAW.
+    private func original(_ job: PhotoJob, _ index: Int) -> URL {
+        let id = (job.selection?.parent ?? job.id).uuidString.lowercased()
+        let slot = job.selection?.choice.pick ?? index
+        let ext = job.shots[index].original.fileExtension
+        return directory.appendingPathComponent("\(id)-\(slot).\(ext)")
+    }
+
+    func staged(_ job: PhotoJob, _ index: Int) -> URL? {
+        let url = original(job, index)
+        return validCopy(url, of: job.shots[index].original) ? url : nil
+    }
+
+    private func validCopy(_ url: URL, of file: CameraFile) -> Bool {
+        guard file.isRAW,
+              let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+              info.isRegularFile == true, info.isSymbolicLink != true,
+              let size = info.fileSize, size > 0 else { return false }
+        return file.byteCount <= 0 || file.byteCount == Int64(size)
+    }
+
+    /// Only publish a complete, app-owned download. Never move a camera item.
+    func stage(_ copy: URL, from scratch: URL, job: PhotoJob, index: Int) throws -> URL {
+        let file = job.shots[index].original
+        guard copy.isFileURL,
+              copy.deletingLastPathComponent().standardizedFileURL.path == scratch.standardizedFileURL.path,
+              validCopy(copy, of: file) else { throw USBError.incomplete(file.name) }
+        let url = original(job, index)
+        let files = FileManager.default
+        if files.fileExists(atPath: url.path) { try files.removeItem(at: url) }
+        try files.moveItem(at: copy, to: url)
+        guard let verified = staged(job, index) else { throw USBError.incomplete(file.name) }
+        return verified
+    }
+
+    private func release(_ job: PhotoJob, except kept: Set<Int> = []) {
+        for index in job.shots.indices where !kept.contains(index) {
+            try? FileManager.default.removeItem(at: original(job, index))
+        }
+    }
+
+    private func jobs(_ sql: String, _ params: [String] = []) throws -> [PhotoJob] {
         var jobs = [PhotoJob]()
-        try query(sql) { row in
+        try query(sql, params) { row in
             guard let bytes = sqlite3_column_blob(row, 0) else { throw HistoryError() }
             let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(row, 0)))
             jobs.append(try JSONDecoder().decode(PhotoJob.self, from: data))
@@ -130,9 +174,10 @@ actor ImportHistory {
                     }
                 }
                 try record(job.ids)
-                try remove(job)
+                try deletePending(job)
                 guard sqlite3_changes(database) == 1 else { throw HistoryError() }
             }
+            release(job, except: Set(choices.map(\.pick)))
             return keepers
         } catch {
             for url in copies { try? FileManager.default.removeItem(at: url) }
@@ -142,12 +187,16 @@ actor ImportHistory {
 
     func decide(_ id: UUID, keep: Bool) throws {
         let key = [id.uuidString.lowercased()]
+        var dismissed: PhotoJob?
         try transaction {
             if keep {
                 try query("INSERT OR IGNORE INTO pending SELECT id, manifest FROM suggestions WHERE id=?", key)
+            } else {
+                dismissed = try jobs("SELECT manifest FROM suggestions WHERE id=?", key).first
             }
             try query("DELETE FROM suggestions WHERE id=?", key)
         }
+        if let dismissed { release(dismissed) }
         try? FileManager.default.removeItem(at: previewURL(id))
     }
 
@@ -164,6 +213,11 @@ actor ImportHistory {
     }
 
     func remove(_ job: PhotoJob) throws {
+        try deletePending(job)
+        release(job)
+    }
+
+    private func deletePending(_ job: PhotoJob) throws {
         try query("DELETE FROM pending WHERE id=?", [job.id.uuidString.lowercased()])
     }
 

@@ -1,15 +1,34 @@
 import Foundation
 
+struct PreviewUpload: Sendable {
+    let job: UUID
+    let index: Int
+    let url: URL
+}
+
 @MainActor
 protocol PhotoService: AnyObject {
     var userID: UUID { get }
+    func resumeTransfers() async throws
     func begin(job: UUID, formats: [String]) async throws -> PhotoStatus
     func keep(job: UUID, pick: Int) async throws -> PhotoStatus
     func status(job: UUID) async throws -> PhotoStatus
     func action(job: UUID, action: PhotoAction) async throws -> PhotoStatus
     func uploadPreview(_ data: Data, job: UUID, index: Int) async throws
+    func uploadPreviews(_ files: [PreviewUpload], queued: @escaping @MainActor () -> Void) async throws
     func uploadRAW(_ url: URL, path: String) async throws
     func download(path: String, to: URL) async throws
+}
+
+extension PhotoService {
+    func resumeTransfers() async throws {}
+
+    func uploadPreviews(_ files: [PreviewUpload], queued: @escaping @MainActor () -> Void) async throws {
+        for file in files {
+            try Task.checkCancellation()
+            try await uploadPreview(Data(contentsOf: file.url), job: file.job, index: file.index)
+        }
+    }
 }
 
 enum PhotoAction: String, Codable, Sendable {
@@ -76,13 +95,20 @@ final class SupabasePhotoService: PhotoService {
     let userID: UUID
     private let token: @MainActor (Bool) async throws -> String
     private let session: URLSession
+    private let transfers: PhotoTransfers?
     private var owner: String { userID.uuidString.lowercased() }
 
     init(userID: UUID, session: URLSession = URLSession(configuration: .ephemeral),
+         transfers: PhotoTransfers? = nil,
          token: @escaping @MainActor (_ forceRefresh: Bool) async throws -> String) {
         self.userID = userID
         self.session = session
+        self.transfers = transfers
         self.token = token
+    }
+
+    func resumeTransfers() async throws {
+        try await transfers?.settle(owner: userID)
     }
 
     func begin(job: UUID, formats: [String]) async throws -> PhotoStatus {
@@ -115,12 +141,31 @@ final class SupabasePhotoService: PhotoService {
         return status
     }
 
-    func uploadPreview(_ data: Data, job: UUID, index: Int) async throws {
-        guard (0..<20).contains(index), (1...2_097_152).contains(data.count) else {
+    private func previewPath(_ job: UUID, _ index: Int, size: Int) throws -> String {
+        guard (0..<20).contains(index), (1...2_097_152).contains(size) else {
             throw PhotoServiceError.invalidPreview
         }
-        let path = "\(owner)/\(job.uuidString.lowercased())/preview/\(index).jpg"
-        try await send("storage/v1/object/photos/\(path)", type: "image/jpeg", body: data)
+        return "storage/v1/object/photos/\(owner)/\(job.uuidString.lowercased())/preview/\(index).jpg"
+    }
+
+    func uploadPreview(_ data: Data, job: UUID, index: Int) async throws {
+        try await send(previewPath(job, index, size: data.count), type: "image/jpeg", body: data)
+    }
+
+    func uploadPreviews(_ files: [PreviewUpload], queued: @escaping @MainActor () -> Void) async throws {
+        var remaining = Set(files.map(\.url))
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for file in files {
+                let size = try file.url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+                let path = try previewPath(file.job, file.index, size: size)
+                group.addTask { @MainActor [self] in
+                    try await send(path, type: "image/jpeg", upload: file.url) {
+                        if remaining.remove(file.url) != nil && remaining.isEmpty { queued() }
+                    }
+                }
+            }
+            try await group.waitForAll()
+        }
     }
 
     func uploadRAW(_ url: URL, path: String) async throws {
@@ -145,7 +190,8 @@ final class SupabasePhotoService: PhotoService {
 
     @discardableResult
     private func send(_ path: String, type: String? = nil, body: Data? = nil,
-                      upload: URL? = nil, download: URL? = nil) async throws -> Data {
+                      upload: URL? = nil, download: URL? = nil,
+                      queued: @MainActor () -> Void = {}) async throws -> Data {
         var request = URLRequest(url: PhotoProject.url.appending(path: path), cachePolicy: .reloadIgnoringLocalCacheData)
         request.httpMethod = download == nil ? "POST" : "GET"
         request.setValue(PhotoProject.key, forHTTPHeaderField: "apikey")
@@ -159,7 +205,11 @@ final class SupabasePhotoService: PhotoService {
             let response: URLResponse
             var temporary: URL?
             defer { if let temporary { try? FileManager.default.removeItem(at: temporary) } }
-            if let upload {
+            if let upload, let transfers {
+                (data, response) = try await transfers.upload(request, file: upload) {
+                    if !refresh { queued() }
+                }
+            } else if let upload {
                 (data, response) = try await session.upload(for: request, fromFile: upload, delegate: PhotoRedirectBlocker.shared)
             } else if download != nil {
                 (temporary, response) = try await session.download(for: request, delegate: PhotoRedirectBlocker.shared)

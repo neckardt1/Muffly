@@ -52,6 +52,7 @@ final class PhotoAccount {
 
     var userID: UUID? { session?.user.id }
     var email: String? { session?.user.email }
+    var needsTokenRefresh: Bool { (session?.expiresAt ?? 0) < Date.now.timeIntervalSince1970 + 60 }
 
     init(service: String = "com.neckardt.Muffly.supabase",
          send: @escaping Send = { try await PhotoAccount.client.data(for: $0, delegate: PhotoRedirectBlocker.shared) }) {
@@ -61,6 +62,12 @@ final class PhotoAccount {
             kSecAttrService as String: service,
             kSecAttrAccount as String: PhotoProject.url.absoluteString
         ]
+        restoreIfUnlocked()
+    }
+
+    // A background URLSession event can launch the process with Keychain locked.
+    func restoreIfUnlocked() {
+        guard session == nil else { return }
         var result: CFTypeRef?
         var query = keychain
         query[kSecReturnData as String] = true
@@ -90,7 +97,7 @@ final class PhotoAccount {
     func token(for userID: UUID, forceRefresh: Bool = false) async throws -> String {
         guard let current = session, current.user.id == userID else { throw Failure.expired }
         // Supabase rotates refresh tokens. Share one exchange across concurrent requests.
-        if refresh == nil, forceRefresh || current.expiresAt < Date.now.timeIntervalSince1970 + 60 {
+        if refresh == nil, forceRefresh || needsTokenRefresh {
             refresh = Task {
                 defer { if !Task.isCancelled { refresh = nil } }
                 do {

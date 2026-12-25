@@ -10,7 +10,7 @@ struct SuggestionReview: View {
                 LazyVStack(alignment: .leading, spacing: 22) {
                     Text(model.input == .sample
                          ? "These are sample previews. Try keeping one to simulate the edit."
-                         : "Rank is within each burst. Keep a frame to edit its RAW and save it to Photos. You may need the card again.")
+                         : "Codex ranks each burst. Keep a frame to edit its RAW and save it to Photos. Dismiss frees its local copy. The camera original stays untouched.")
                         .font(.subheadline).foregroundStyle(.secondary)
                     if let error = model.reviewError {
                         Text(error).foregroundStyle(.orange)
@@ -34,6 +34,11 @@ struct SuggestionReview: View {
                                 Label("Preview unavailable", systemImage: "photo.badge.exclamationmark")
                             }
                             Text(item.shot.original.name).font(.caption).foregroundStyle(.secondary)
+                            if model.input != .sample {
+                                Label(item.onPhone ? "RAW on iPhone" : "Reconnect the card to keep",
+                                      systemImage: item.onPhone ? "iphone" : "cable.connector")
+                                    .font(.subheadline)
+                            }
                             HStack {
                                 Button("Dismiss") { decide(item, keep: false) }
                                     .buttonStyle(.bordered).tint(.primary)

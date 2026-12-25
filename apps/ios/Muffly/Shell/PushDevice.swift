@@ -6,7 +6,19 @@ import Observation
 final class PushDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         UNUserNotificationCenter.current().delegate = self
+        PhotoBackground.register()
         return true
+    }
+
+    func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String,
+                     completionHandler: @escaping () -> Void) {
+        guard identifier == PhotoTransfers.identifier else { completionHandler(); return }
+        PhotoBackground.continueBriefly()
+        PhotoTransfers.shared.reconnect(completion: completionHandler)
+        Task {
+            await ImportModel.shared.finishSavedWork()
+            PhotoBackground.endGrace()
+        }
     }
 
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {

@@ -1,5 +1,6 @@
 import Foundation
 import Photos
+import UIKit
 
 struct PhotoLibrary: PhotoDestination {
     struct AccessDenied: LocalizedError {
@@ -8,7 +9,13 @@ struct PhotoLibrary: PhotoDestination {
         }
     }
 
-    func prepare() async throws {
+    @MainActor func prepare() async throws {
+        // Permission prompts require the foreground. A background wake can
+        // finish an authorized save, or wait here for first-time consent.
+        while PHPhotoLibrary.authorizationStatus(for: .addOnly) == .notDetermined &&
+                UIApplication.shared.applicationState != .active {
+            try await Task.sleep(for: .seconds(1))
+        }
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         guard status == .authorized || status == .limited else { throw AccessDenied() }
     }
