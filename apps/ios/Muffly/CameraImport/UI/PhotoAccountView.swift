@@ -93,6 +93,9 @@ private struct NotificationPermissionSection: View {
         Section("Notifications") {
             if let status {
                 LabeledContent("Permission", value: description(for: status))
+                if !PushDevice.configured {
+                    Text("Push delivery is pending Apple setup. You can set permission now.")
+                }
                 if status == .notDetermined {
                     Text("Get a morning reminder when practice is due and a notification when photo edits are ready.")
                     Button("Enable notifications") {
@@ -102,7 +105,7 @@ private struct NotificationPermissionSection: View {
                     .disabled(requesting)
                     if failed { Text("Couldn’t request permission. Try again.") }
                 } else {
-                    if status != .denied {
+                    if PushDevice.configured && status != .denied {
                         if let detail = PushDevice.shared.status { Text(detail).font(.footnote) }
                         Button("Retry registration") { Task { await PushDevice.shared.connect(account) } }
                     }
