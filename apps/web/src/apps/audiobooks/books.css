@@ -52,3 +52,13 @@
 .books summary::after { content: "+"; }
 .books details[open] summary::after { content: "−"; }
 .books details { margin-bottom: .7rem; }
+.books .chapter-nav { display: flex; align-items: center; justify-content: space-between; position: relative; }
+.books .chapter-nav details { margin: 0; }
+.books .chapter-nav summary { cursor: pointer; gap: .4rem; }
+.books .chapter-list { position: absolute; inset: 100% 0 auto; z-index: 2; background: Canvas; color: CanvasText; padding: 0 1rem 1rem; max-height: 45dvh; overflow: auto; box-shadow: 0 4px 16px #0003; }
+.books .chapter-list .moment { color: inherit; }
+.books .chapter-list small { flex: none; }
+.books .chapter-list [aria-current] { color: var(--green); font-weight: 700; }
+.books .chapter-nav > button { padding-inline: .55rem; }
+.books .chapter-nav > button:disabled { opacity: .45; }
+.books .chapter-list .moment { justify-content: space-between; }

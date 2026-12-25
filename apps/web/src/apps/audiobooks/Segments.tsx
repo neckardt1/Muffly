@@ -1,3 +1,5 @@
+import { chapters } from "./chapters";
+import { ChapterNav } from "./ChapterNav";
 import { useEffect, useRef, useState } from "react";
 import { downloaded, segmentAudio, type Book } from "./library";
 import { clock } from "./Audiobooks";
@@ -42,7 +44,7 @@ export function Segments({ user, book, resume, speed, rate, save, jump }:Props) 
   function seek(time:number, play=playing, log=true) {
     const next = Math.min(total,Math.max(0,time));
     const i = locate(next);
-    if (!navigator.onLine && !cached.has(i)) { setError("Download this part online first."); return; }
+    if (!navigator.onLine && !cached.has(i)) { setError("Download this section online first."); return; }
     const el = audio.current!;
     if (i === index && el.duration) {
       el.currentTime = next-offset;
@@ -74,6 +76,8 @@ export function Segments({ user, book, resume, speed, rate, save, jump }:Props) 
     setAvailable(false);
     setError("");
     setPlaying(false);
+    // Other chapters may still be available when the resume file is missing.
+    if (!navigator.onLine) void downloaded(user,book).then(setCached).catch(()=>{});
     const hide = () => { if (!el.paused) checkpoint(el); };
     window.addEventListener("pagehide",hide);
     void segmentAudio(user,book,index).then(async blob => {
@@ -123,14 +127,13 @@ export function Segments({ user, book, resume, speed, rate, save, jump }:Props) 
   return <>
     <small>{clock(total)} ready · {status[edition.status]}</small>
     {part && <>
-      <h3>{part.title} · {index+1}/{parts.length}</h3>
       <audio ref={audio} key={index}
         onPlay={()=>{setPlaying(true);last.current=Date.now();}}
-        onPause={e=>{setPlaying(false);if (!e.currentTarget.ended) checkpoint(e.currentTarget);}}
+        onPause={e=>{setPlaying(false);if (!switching.current && !e.currentTarget.ended) checkpoint(e.currentTarget);}}
         onTimeUpdate={e=>{
           const el=e.currentTarget;
           if (!el.duration) return;
-          setPosition(offset+el.currentTime);
+          setPosition(offset+Math.min(el.currentTime,part.seconds));
           if (!el.paused && Date.now()-last.current>10000) checkpoint(el);
         }}
         onEnded={e=>{
@@ -138,9 +141,8 @@ export function Segments({ user, book, resume, speed, rate, save, jump }:Props) 
           if (parts[index+1]) seek(starts[index+1],true,false);
           else setPlaying(false);
         }}/>
-      <input type="range" aria-label="Position" min="0" max={total} value={position} step="1"
-        onChange={e=>seek(Number(e.target.value))}/>
-      <div className="times"><span>{clock(position)}</span><span>{clock(total)}</span></div>
+      <ChapterNav time={position} seek={seek} list={chapters(parts)}
+        saved={c=>starts.every((t,i)=>t>=c.end || t+parts[i].seconds<=c.start || cached.has(i))}/>
       <div className="transport">
         <button aria-label="Back 15 seconds" onClick={()=>seek(position-15)}>−15</button>
         <button className="primary" disabled={!available} onClick={()=>playing ? audio.current!.pause() :
@@ -153,11 +155,6 @@ export function Segments({ user, book, resume, speed, rate, save, jump }:Props) 
         <button aria-label="Faster" disabled={speed>=300} onClick={()=>rate(speed+5)}>+</button>
       </div>
       <button disabled={loading || !navigator.onLine} onClick={offline}>{loading?"Saving…":"Save up to 2h offline"}</button>
-      <details><summary>Parts · {cached.size} saved</summary>
-        {parts.map((p,i)=><button key={i} className="book" onClick={()=>seek(starts[i])}>
-          {i+1}. {p.title} <small>{clock(p.seconds)}{cached.has(i)?" ✓":""}</small>
-        </button>)}
-      </details>
     </>}
     {error && <button onClick={()=>setTarget({...target,time:position})}>{error} Retry</button>}
   </>;

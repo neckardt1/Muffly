@@ -5,6 +5,7 @@ struct ListeningView: View {
     @State private var saving = false
     @State private var saved = 0
     @State private var scrub: Double?
+    @State private var showingChapters = false
     private var shelf: BookShelf { player.shelf }
 
     var body: some View {
@@ -52,27 +53,47 @@ struct ListeningView: View {
                 try? await Task.sleep(for: .seconds(1))
             }
         }
-        .onChange(of: player.slug, initial: true) { recount(); scrub = nil }
+        .sheet(isPresented: $showingChapters) { chapterMenu }
+        .onChange(of: player.slug, initial: true) { recount(); scrub = nil; showingChapters = false }
         .onChange(of: player.preparing) { recount() }
     }
 
     @ViewBuilder private func controls(_ book: Book) -> some View {
+        let chapters = player.chapters
+        let current = chapters.lastIndex { $0.start <= player.position } ?? 0
         Section {
             if let edition = book.edition {
                 Text("\(clock(book.duration)) ready · \(edition.status.capitalized)").foregroundStyle(.secondary)
-                if edition.segments.indices.contains(player.index) { Text(edition.segments[player.index].title).bold() }
             }
-            if player.duration > 0 {
-                Slider(value: Binding(get: { min(scrub ?? player.position, player.duration) }, set: { scrub = $0 }),
-                       in: 0...player.duration, onEditingChanged: { editing in
-                    if !editing, let scrub { player.seek(scrub); self.scrub = nil }
-                }).accessibilityLabel("Position")
+            if chapters.indices.contains(current) {
+                let chapter = chapters[current]
+                if !chapter.part.isEmpty && chapter.part != chapter.title {
+                    Text(chapter.part).font(.caption).foregroundStyle(.secondary)
+                }
+                Text(chapter.heading).bold()
+                Slider(value: Binding(get: { min(max(scrub ?? player.position, chapter.start), chapter.end) },
+                                      set: { scrub = $0 }),
+                       in: chapter.start...chapter.end, onEditingChanged: { editing in
+                    if !editing, let scrub {
+                        player.seek(max(chapter.start, min(scrub, chapter.end - 0.05)))
+                        self.scrub = nil
+                    }
+                }).accessibilityLabel("Chapter position")
+                HStack {
+                    Text(clock(max(0, (scrub ?? player.position) - chapter.start)))
+                    Spacer()
+                    Text(clock(chapter.length))
+                }.monospacedDigit()
+                if chapters.count > 1 {
+                    HStack {
+                        Button("‹ Previous") { player.seek(chapters[current - 1].start) }.disabled(current == 0)
+                        Spacer()
+                        Button("Chapters") { showingChapters = true }
+                        Spacer()
+                        Button("Next ›") { player.seek(chapters[current + 1].start) }.disabled(current + 1 == chapters.count)
+                    }.buttonStyle(.borderless)
+                }
             }
-            HStack {
-                Text(clock(scrub ?? player.position))
-                Spacer()
-                if player.duration > 0 { Text(clock(player.duration)) }
-            }.monospacedDigit()
             HStack {
                 Button { player.seek(player.position - 15) } label: { Image(systemName: "gobackward.15") }
                 Spacer()
@@ -113,13 +134,6 @@ struct ListeningView: View {
                 shelf.removeDownloads(book)
             }
         }
-        if let parts = book.edition?.segments {
-            Section("Parts") {
-                ForEach(parts.indices, id: \.self) { index in
-                    Button(parts[index].title) { player.seek(book.start(index)) }
-                }
-            }
-        }
         Section("Listening log") {
             if player.moments.isEmpty { Text("No listens yet") }
             ForEach(Array(player.moments.enumerated()), id: \.offset) { _, moment in
@@ -135,6 +149,33 @@ struct ListeningView: View {
                     }
                 }
             }
+        }
+    }
+
+    private var chapterMenu: some View {
+        let chapters = player.chapters
+        let current = chapters.lastIndex { $0.start <= player.position } ?? 0
+        return NavigationStack {
+            List {
+                ForEach(chapters.indices, id: \.self) { i in
+                    let c = chapters[i]
+                    if !c.part.isEmpty && c.part != c.title && (i == 0 || chapters[i-1].part != c.part) {
+                        Text(c.part).font(.headline)
+                    }
+                    if c.section == 1 { Text(c.title).bold() }
+                    Button { showingChapters = false; player.seek(c.start) } label: {
+                        HStack {
+                            if i == current { Image(systemName: "speaker.wave.2") }
+                            Text(c.label)
+                            Spacer()
+                            Text(clock(c.length)).font(.caption).monospacedDigit()
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Chapters")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("Done") { showingChapters = false } }
         }
     }
 

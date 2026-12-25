@@ -1,3 +1,5 @@
+import { chapters } from "./chapters";
+import { ChapterNav } from "./ChapterNav";
 import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router";
 import { AccountSignIn } from "../../shell/AccountSignIn";
@@ -123,9 +125,7 @@ function Player({user, book}: {user: string; book: Book}) {
         try { record(user,book.slug,time,played); update(); }
         catch { setMessage("Storage full. Position couldn’t be saved."); }
       }}/> : url ? <>
-      <input type="range" aria-label="Position" min="0" max={length} value={time} step="0.1"
-        onChange={e => seek(Number(e.target.value))} />
-      <div className="times"><span>{clock(time)}</span><span>−{clock(length-time)}</span></div>
+      {length>0 && <ChapterNav time={time} seek={seek} list={chapters([{title:book.title,seconds:length}])}/>}
       <div className="transport">
         <button aria-label="Back 15 seconds" onClick={() => seek(time-15)}>−15</button>
         <button className="primary" onClick={() => playing ? ref.current!.pause() :
