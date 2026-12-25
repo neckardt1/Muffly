@@ -40,7 +40,7 @@ def ask(folder, pictures, prompt, fields):
     return json.loads(result.stdout)
 
 
-def select(folder, count):
+def select(folder, count, ranked=False):
     pictures = []
     for i in range(count):
         dest = f'frame-{i}.jpg'
@@ -48,6 +48,19 @@ def select(folder, count):
             f'jpeg:input-{i}.jpg[0]','-auto-orient','-thumbnail','1024x1024>','-strip',dest],
             capture_output=True,check=True,timeout=20)
         pictures.append(dest)
+    if ranked:
+        fields = dict(pick=dict(type='integer',enum=list(range(count))),
+                      score=dict(type='integer',enum=list(range(1,11))),auto=dict(type='boolean'))
+        answer = ask(folder,pictures,
+            f'Rank distinct keepers from this burst, best first. Frames are numbered 0 through {count-1} in order. '
+            'A genuinely funny or candid moment can be as valuable as a flattering portrait. '
+            'Keep the best of each distinct moment or vibe, avoiding near duplicates and accidental unflattering shots. '
+            'Score each out of ten. Set auto true for confident saves, false for worthwhile personal calls. '
+            'Leave out the rest. An empty list is fine.',
+            {'choices':dict(type='array',items=dict(type='object',properties=fields,
+                required=list(fields),additionalProperties=False))})
+        return validate_choices(answer['choices'],count)
+
     answer = ask(folder,pictures,
         f'Choose one keeper from these {count} burst frames in attachment order, numbered 0 through {count-1}. '
         'Prefer expressive moments, sharp subject and eyes, good composition, natural exposure. '
@@ -57,6 +70,21 @@ def select(folder, count):
     if type(pick) is not int or not -1 <= pick < count:
         raise ValueError('Invalid frame')
     return pick
+
+
+def validate_choices(choices, count):
+    if not isinstance(choices,list) or len(choices)>count:
+        raise ValueError('Invalid ranking')
+    seen = set()
+    for item in choices:
+        if not isinstance(item,dict) or set(item)!={'pick','score','auto'}:
+            raise ValueError('Invalid choice')
+        pick,score = item['pick'],item['score']
+        if (type(pick) is not int or not 0<=pick<count or pick in seen or
+            type(score) is not int or not 1<=score<=10 or type(item['auto']) is not bool):
+            raise ValueError('Invalid choice')
+        seen.add(pick)
+    return choices
 
 
 def sidecar(ev, vibrance):

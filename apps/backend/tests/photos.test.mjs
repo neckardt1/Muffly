@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
@@ -28,7 +29,8 @@ test("private bursts require previews, restrict RAWs to the pick and isolate wor
   const dir = new URL("../supabase/migrations/",import.meta.url);
   for (const file of (await readdir(dir)).filter(name=>name.endsWith(".sql")).sort())
     await db.exec(await readFile(new URL(file,dir),"utf8"));
-  const [a,b,c,id] = Array.from({length:4},()=>randomUUID());
+  let id = randomUUID();
+  const [a,b,c] = Array.from({length:3},()=>randomUUID());
   for (const user of [a,b,c]) {
     await db.query("insert into auth.users(id) values ($1)",[user]);
     await db.query("insert into auth.sessions(id,user_id) values ($1,$1)",[user]);
@@ -92,4 +94,84 @@ test("private bursts require previews, restrict RAWs to the pick and isolate wor
   assert.deepEqual(await run(a,read),[]);
   const cleanup=await claim();
   assert.equal((await worker(cleanup.ticket,"delete from storage.objects returning name")).length,4);
+  await db.exec("update photos.jobs set cleaned=true, ticket=null, until_at=null");
+
+  // Run the actual worker with synthetic Codex output and no image or network access.
+  const rank = async choices => {
+    id=randomUUID();
+    const formats=["arw","dng","arw","dng"];
+    assert.deepEqual((await rpc(a,"begin_ranked",formats)).choices,[]);
+    for (const i of formats.keys()) await put(a,"preview/"+i+".jpg");
+    const job=await claim();
+    assert.equal(job.ranked,true);
+    const sql=execFileSync("python3",["-B","-c",`
+import json,sys,tempfile
+from pathlib import Path
+import worker,develop
+job,choices=json.load(sys.stdin)
+worker.storage=lambda *_: b''
+develop.sandbox=lambda *_: []
+develop.subprocess.run=lambda *a,**kw: None
+develop.ask=lambda *_: dict(choices=choices)
+worker.db=lambda sql: print(sql+';') or '1'
+with tempfile.TemporaryDirectory() as folder:
+    worker.process(job,Path(folder))
+`],{cwd:new URL("../photos/",import.meta.url),input:JSON.stringify([job,choices]),encoding:"utf8"});
+    await db.exec(sql);
+    const status=await rpc(a,"status");
+    const cleanup=await claim();
+    assert.equal(cleanup.stage,status.stage);
+    assert.equal((await worker(cleanup.ticket,"delete from storage.objects returning name")).length,4);
+    await db.query("update photos.jobs set cleaned=true,ticket=null,until_at=null where ticket=$1",[cleanup.ticket]);
+    return status;
+  };
+  assert.equal((await rank([])).stage,"rejected");
+  const choices=[{pick:1,score:9,auto:true},{pick:2,score:8,auto:true},{pick:0,score:8,auto:false}];
+  const ranked=await rank(choices);
+  assert.equal(ranked.stage,"ranked");
+  assert.deepEqual(ranked.choices.map(({job,...choice})=>choice),choices);
+  assert.deepEqual((await rpc(a,"status")).choices,ranked.choices);
+  await assert.rejects(rpc(b,"keep",1),/unavailable/);
+  await assert.rejects(rpc(a,"keep",3),/unavailable/);
+  await assert.rejects(put(a,"raw/1.dng"),/row-level/);
+  const parent=id;
+  for (const {job,pick} of ranked.choices) {
+    // Optional choices stay local until explicitly selected.
+    assert.equal(await claim(),undefined);
+    id=job;
+    await assert.rejects(rpc(a,"status"),/unavailable/);
+    id=parent;
+    const child=await rpc(a,"keep",pick);
+    assert.equal(child.pick,0);
+    const raw=pick===1?"raw/0.dng":"raw/0.arw";
+    assert.equal(child.raw,a+"/"+job+"/"+raw);
+    id=job;
+    await assert.rejects(put(b,raw),/row-level/);
+    await put(a,raw);
+    const develop=await claim();
+    assert.equal(develop.stage,"developing");
+    assert.equal(develop.raw,child.raw);
+    await worker(develop.ticket,insert,[develop.prefix+"result.jpg"]);
+    await db.query("update photos.jobs set stage='ready',ticket=null,until_at=null where ticket=$1",[develop.ticket]);
+    assert.deepEqual(await run(b,read),[]);
+    assert.equal((await rpc(a,"action","saved")).stage,"saved");
+    id=parent;
+    assert.equal((await rpc(a,"keep",pick)).stage,"saved");
+    const clean=await claim();
+    assert.equal((await worker(clean.ticket,"delete from storage.objects returning name")).length,2);
+    await db.query("update photos.jobs set cleaned=true,ticket=null,until_at=null where ticket=$1",[clean.ticket]);
+  }
+  assert.equal(await claim(),undefined);
+});
+
+test("reject malformed Codex choices before writing a ranking", () => {
+  execFileSync("python3",["-B","-c",`
+from develop import validate_choices
+item=dict(pick=0,score=9,auto=True)
+for choices in [[item,item],[dict(item,pick=-1)],[dict(item,pick=2)],[dict(item,pick=True)],
+                [dict(item,score=11)],[dict(item,auto='yes')],[dict(item,job='bogus')]]:
+    try: validate_choices(choices,2)
+    except ValueError: continue
+    raise AssertionError(choices)
+`],{cwd:new URL("../photos/",import.meta.url)});
 });

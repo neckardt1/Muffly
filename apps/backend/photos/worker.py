@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 import urllib.request
+from uuid import uuid4
 
 from develop import select, develop
 
@@ -56,6 +57,14 @@ def process(job, folder):
             progress('Comparing previews')
             for i in range(job['count']):
                 (folder/f'input-{i}.jpg').write_bytes(storage(job,prefix+f'preview/{i}.jpg'))
+            if job['ranked']:
+                choices = select(folder,job['count'],ranked=True)
+                for choice in choices:
+                    choice['job'] = str(uuid4())
+                stage = 'ranked' if choices else 'rejected'
+                # Only validated integers, booleans and locally generated UUIDs.
+                update(f"stage='{stage}',choices='{json.dumps(choices)}',detail=null",True)
+                return
             pick = select(folder,job['count'])
             update("stage='rejected',detail=null" if pick==-1 else
                    f"stage='need_raw',pick={pick},detail=null",True)
