@@ -1,7 +1,7 @@
 import { inMuffly } from "../../shell/muffly";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useLocation } from "react-router";
-import type { CompletedTask, Task, TaskList, TaskSnapshot, TasksAdapter } from "./contract";
+import type { CompletedTask, Task, TaskFields, TaskList, TaskSnapshot, TasksAdapter } from "./contract";
 import { taskTimeZone } from "./contract";
 import { useAppHomeBusy, useAppView } from "../../shell/app-navigation";
 import { gateOpen, inboxTasks, pacificDate, todaySections, upcomingSections } from "./model";
@@ -16,6 +16,14 @@ import "./tasks.css";
 type Panel = { kind: "create"; listId: string; requestId: string } | { kind: "edit"; task: Task }
   | { kind: "history"; task: CompletedTask } | { kind: "date"; task: Task; keyboard: boolean };
 type Notice = { text: string; error?: boolean };
+type Change = (snapshot: TaskSnapshot) => TaskSnapshot;
+function patchTask(task: Task, fields: Partial<TaskFields>): Change {
+  // Only the server resolves a changed Pacific visibility gate to an instant.
+  const gateChanged = ("showAfterDate" in fields && fields.showAfterDate !== task.showAfterDate)
+    || ("showAfterTime" in fields && fields.showAfterTime !== task.showAfterTime);
+  return data => gateChanged ? data : { ...data, tasks: data.tasks.map(item =>
+    item.id === task.id && item.version === task.version ? { ...item, ...fields, version: item.version + 1 } : item) };
+}
 const weekday = new Intl.DateTimeFormat("en-US", { weekday: "long", timeZone: taskTimeZone });
 const agendaDate = new Intl.DateTimeFormat("en-US", { weekday: "short", month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
 const views = [
@@ -41,7 +49,11 @@ export type TaskLayout = {
 };
 
 export function TasksPage({ adapter, isCurrent, renderHome, footer }: TaskLayout & { adapter: TasksAdapter; isCurrent: () => boolean }) {
-  const [snapshot, setSnapshot] = useState<TaskSnapshot | null>(null);
+  const [confirmed, setConfirmed] = useState<TaskSnapshot | null>(null);
+  // Dropping a failed change rolls back only that row, even if another write succeeded.
+  const writes = useRef(new Map<string, Change>());
+  const [pending, setPending] = useState(new Map<string, Change>());
+  const snapshot = confirmed && [...pending.values()].reduce((data, apply) => apply(data), confirmed);
   const [view, chooseView] = useAppView("today");
   const { key: entry } = useLocation();
   const previousEntry = useRef(entry);
@@ -65,48 +77,58 @@ export function TasksPage({ adapter, isCurrent, renderHome, footer }: TaskLayout
   const [notice, setNotice] = useState<Notice | null>(null);
   const [toast, setToast] = useState<UndoToast | null>(null);
   const dismissToast = useCallback(() => setToast(null), []);
-  const [writing, setWriting] = useState(false);
+  const writing = pending.size > 0;
   useAppHomeBusy(writing);
   const [loading, setLoading] = useState(true);
+  const [refreshFailed, setRefreshFailed] = useState(false);
   const [now, setNow] = useState(() => new Date());
   const mounted = useRef(false);
-  const readNumber = useRef(0);
-  const writeLock = useRef(false);
+  const reading = useRef<Promise<TaskSnapshot> | null>(null);
 
   const read = useCallback(async () => {
-    if (!mounted.current || !isCurrent()) return false;
-    const request = ++readNumber.current;
-    const current = () => mounted.current && isCurrent() && request === readNumber.current;
+    if (!mounted.current || !isCurrent() || reading.current || writes.current.size) return;
+    const request = adapter.read();
+    reading.current = request;
+    const current = () => mounted.current && isCurrent() && request === reading.current;
     setLoading(true);
     try {
-      const result = await adapter.read();
-      if (!current()) return false;
-      setSnapshot(result);
+      const result = await request;
+      if (!current()) return;
+      setConfirmed(result);
+      setPanel(open => {
+        if (!open) return null;
+        const id = open.kind === "create" ? open.listId : open.kind === "history" ? open.task.list_id : open.task.listId;
+        return result.lists.some(list => list.id === id) ? open : null;
+      });
+      setRefreshFailed(false);
       setNow(new Date());
-      return true;
-    } catch {
-      if (current()) {
-        setSnapshot(null);
-        setPanel(null);
-        setNotice({ text: "Couldn’t load Tasks. Use Refresh to try again.", error: true });
+    } catch (cause) {
+      if (!current()) return;
+      if (cause instanceof Error && cause.name === "TaskAccessError") {
+        clearPrivateState();
       }
-      return false;
-    } finally { if (current()) setLoading(false); }
+      setRefreshFailed(true);
+    } finally {
+      if (current()) { reading.current = null; setLoading(false); }
+    }
   }, [adapter, isCurrent]);
   useEffect(() => {
     mounted.current = true;
     void read();
-    return () => { mounted.current = false; readNumber.current++; };
+    return () => { mounted.current = false; reading.current = null; };
   }, [read]);
   const atHome = !!renderHome;
   useEffect(() => {
     if (!atHome || panel) return;
+    let timer: ReturnType<typeof setTimeout>;
     const refresh = () => {
-      if (!document.hidden && !writeLock.current) { setNotice(null); void read(); }
+      clearTimeout(timer);
+      if (!document.hidden) timer = setTimeout(read, 100);
     };
     window.addEventListener("focus", refresh);
     document.addEventListener("visibilitychange", refresh);
     return () => {
+      clearTimeout(timer);
       window.removeEventListener("focus", refresh);
       document.removeEventListener("visibilitychange", refresh);
     };
@@ -128,48 +150,63 @@ export function TasksPage({ adapter, isCurrent, renderHome, footer }: TaskLayout
     setConflict(false);
     setNotice(null);
   }
+  function clearPrivateState() {
+    close();
+    setConfirmed(null);
+    setToast(null);
+  }
   useLayoutEffect(() => {
     if (entry === previousEntry.current) return;
     previousEntry.current = entry;
-    if (writeLock.current || panel?.kind === "create" || panel?.kind === "edit") return;
+    if (writes.current.size || panel?.kind === "create" || panel?.kind === "edit") return;
     close();
     window.scrollTo({ top: 0, behavior: "instant" });
   }, [entry, panel]);
 
-  async function write(action: () => Promise<string | null | void>, success: string, undoEvent?: string): Promise<SaveResult> {
-    if (!mounted.current || !isCurrent() || writeLock.current || loading) return "failed";
-    writeLock.current = true;
-    setWriting(true);
+  async function write(action: () => Promise<string | null | void>, success: string,
+    { id = "dialog", apply = data => data, undoEvent }: { id?: string; apply?: Change; undoEvent?: string } = {}): Promise<SaveResult> {
+    if (!mounted.current || !isCurrent() || writes.current.has(id) || writes.current.has("dialog")) return "failed";
+    // A read started before this change cannot confirm it. Reconcile once the last write settles.
+    reading.current = null;
+    setLoading(false);
+    writes.current.set(id, apply);
+    setPending(new Map(writes.current));
     setNotice(null);
     try {
       const eventId = await action();
       if (!mounted.current || !isCurrent()) return "failed";
-      close();
+      setConfirmed(data => data && apply(data));
+      setPanel(current => current === panel ? null : current);
       setToast(eventId ? { text: success, eventId } : null);
-      setNotice({ text: success });
-      await read();
+      setNotice(previous => previous?.error ? previous : { text: success });
       return "saved";
     } catch (cause) {
       if (!mounted.current || !isCurrent()) return "failed";
       const error = cause instanceof Error ? cause : Error("Couldn’t confirm this change. Try again.");
+      if (error.name === "TaskAccessError") {
+        clearPrivateState();
+        setNotice({ text: error.message, error: true });
+        return "failed";
+      }
       if (undoEvent) {
         setToast({ text: error.message, eventId: error.name === "TaskRequestError" ? undoEvent : undefined });
         setNotice({ text: error.message });
-        if (error.name === "TaskConflictError") await read();
         return "failed";
       }
       if (error.name === "TaskConflictError") {
-        setConflict(panel?.kind === "edit");
-        if (panel?.kind !== "edit") setPanel(null);
+        if (panel?.kind === "edit") setConflict(true);
+        else setPanel(current => current === panel ? null : current);
         setNotice({ text: error.message, error: true });
-        await read();
         return "conflict";
       }
       setNotice({ text: error.message, error: true });
       return error.name === "TaskValidationError" ? "invalid" : "failed";
     } finally {
-      writeLock.current = false;
-      if (mounted.current && isCurrent()) setWriting(false);
+      writes.current.delete(id);
+      if (mounted.current && isCurrent()) {
+        setPending(new Map(writes.current));
+        if (!writes.current.size) void read();
+      }
     }
   }
 
@@ -179,7 +216,7 @@ export function TasksPage({ adapter, isCurrent, renderHome, footer }: TaskLayout
   const day = pacificDate(now);
   const { focus, everythingElse } = snapshot ? todaySections(snapshot, now) : { focus: [], everythingElse: [] };
   const focusIds = new Set(focus.map(task => task.id));
-  const busy = writing || loading;
+  const busy = pending.has("dialog") || (!snapshot && loading);
   const editor = panel?.kind === "create" || panel?.kind === "edit" ? panel : null;
 
   function create() {
@@ -206,33 +243,44 @@ export function TasksPage({ adapter, isCurrent, renderHome, footer }: TaskLayout
   }
   function save(draft: FormDraft): Promise<SaveResult> {
     if (editor?.kind === "create") return write(async () => { await adapter.create(draft.listId, editor.requestId, draft.fields); }, "Task added.");
-    if (editor?.kind === "edit") return write(() => adapter.edit(editor.task, draft.fields), "Task saved.");
+    if (editor?.kind === "edit") return write(() => adapter.edit(editor.task, draft.fields), "Task saved.",
+      { apply: patchTask(editor.task, draft.fields) });
     return Promise.resolve("failed");
   }
-  function promote(task: Task) {
-    if (!gateOpen(task, new Date())) {
+  function prioritize(task: Task, state: "promoted" | "deprioritized") {
+    const promote = state === "promoted";
+    if (promote && !gateOpen(task, new Date())) {
       setNotice({ text: "The Show after time has not arrived.", error: true });
       return;
     }
-    void write(() => adapter.promote(task), `Moved “${task.title}” to the top of ${atHome ? "today’s picks" : "Focus"}.`);
+    void write(() => promote ? adapter.promote(task) : adapter.deprioritize(task),
+      promote ? `Moved “${task.title}” to the top of ${atHome ? "today’s picks" : "Focus"}.` : `Deprioritized “${task.title}”.`, {
+        id: task.id,
+        apply: data => ({ ...data, focusDay: day, focus: [{ taskId: task.id, state },
+          ...data.focus.filter(entry => entry.taskId !== task.id && (entry.state === "promoted" || data.focusDay === day))] }),
+      });
   }
-  function drop(task: Task) { void write(() => adapter.deprioritize(task), `Deprioritized “${task.title}”.`); }
   function rows(tasks: Task[]) {
     return <ul className="tasks-rows">{tasks.map(task => {
       const list = lists.find(item => item.id === task.listId)!;
       const inFocus = focusIds.has(task.id);
       const datePanel = panel?.kind === "date" && panel.task.id === task.id ? panel : null;
+      const rowBusy = busy || pending.has(task.id);
       return <li key={task.id} aria-label={task.title}>
-        <TaskRow {...{ task, list, today: day, inFocus, atHome, busy }} gated={!gateOpen(task, now)} expanded={!!datePanel}
+        <TaskRow {...{ task, list, today: day, inFocus, atHome }} busy={rowBusy} gated={!gateOpen(task, now)} expanded={!!datePanel}
           onEdit={() => edit(task)} onSchedule={keyboard => {
             setNotice(null);
             setPanel(datePanel ? null : { kind: "date", task, keyboard });
           }}
-          onPromote={() => promote(task)} onDrop={() => drop(task)}
-          onComplete={() => { void write(() => adapter.complete(task), `Completed “${task.title}”.`); }} />
-        {datePanel && <TaskCalendar task={datePanel.task} today={day} inFocus={inFocus} busy={busy} focusOnOpen={datePanel.keyboard}
-          onClose={close} onDrop={() => drop(task)} onChoose={(date, time) => {
-            void write(() => adapter.reschedule(datePanel.task, date, time), `Rescheduled “${task.title}”.`);
+          onPromote={() => prioritize(task, "promoted")} onDrop={() => prioritize(task, "deprioritized")}
+          onComplete={() => { void write(() => adapter.complete(task), `Completed “${task.title}”.`, {
+            id: task.id, apply: data => ({ ...data, tasks: data.tasks.filter(item => item.id !== task.id) }),
+          }); }} />
+        {datePanel && <TaskCalendar task={datePanel.task} today={day} inFocus={inFocus} busy={rowBusy} focusOnOpen={datePanel.keyboard}
+          onClose={close} onDrop={() => prioritize(task, "deprioritized")} onChoose={(date, time) => {
+            void write(() => adapter.reschedule(datePanel.task, date, time), `Rescheduled “${task.title}”.`, {
+              id: task.id, apply: patchTask(datePanel.task, { plannedDate: date, plannedTime: time }),
+            });
           }} />}
       </li>;
     })}</ul>;
@@ -247,7 +295,7 @@ export function TasksPage({ adapter, isCurrent, renderHome, footer }: TaskLayout
   function viewContent() {
     if (!snapshot) return loading && <p className="tasks-empty" role="status">Loading tasks…</p>;
     if (!lists.length) return <p className="tasks-empty">Your private list is unavailable. Refresh Tasks to try again.</p>;
-    if (view === "completed") return !loading && <CompletedTasks adapter={adapter} lists={lists}
+    if (view === "completed") return <CompletedTasks adapter={adapter} lists={lists}
       open={task => setPanel({ kind: "history", task })} />;
     if (view === "browse") return <>
       <nav aria-label="Task lists" className="tasks-navigation tasks-directory">
@@ -273,18 +321,23 @@ export function TasksPage({ adapter, isCurrent, renderHome, footer }: TaskLayout
   }
   const edited = editor?.kind === "edit" ? editor.task : undefined;
   const focusAction = !edited || !gateOpen(edited, now) ? undefined : focusIds.has(edited.id)
-    ? { label: "Deprioritize", run: () => drop(edited) } : { label: "Prioritize", run: () => promote(edited) };
+    ? { label: "Deprioritize", run: () => prioritize(edited, "deprioritized") } : { label: "Prioritize", run: () => prioritize(edited, "promoted") };
   const dialog = editor && <TaskEditor key={editor.kind === "create" ? editor.requestId : editor.task.id + "/" + editor.task.version}
     task={edited} listId={editor.kind === "create" ? editor.listId : editor.task.listId} lists={lists}
-    busy={writing || (conflict && loading)} error={notice?.error ? notice.text : null} conflict={conflict}
-    latest={snapshot?.tasks.find(task => task.id === edited?.id)} focusAction={focusAction}
+    busy={busy || (!!edited && pending.has(edited.id)) || (conflict && (writing || loading))}
+    error={conflict && refreshFailed ? "Couldn’t load the latest version. Close and refresh Tasks." : notice?.error ? notice.text : null} conflict={conflict}
+    latest={refreshFailed ? undefined : snapshot?.tasks.find(task => task.id === edited?.id)} focusAction={focusAction}
     history={edited && <TaskHistory adapter={adapter} taskId={edited.id} atHome={atHome} />}
     onClose={close} onSave={save} onLoadLatest={edit} />;
   const feedback = <>
-    {toast && <TaskToast key={toast.eventId ?? toast.text} toast={toast} busy={busy} dismiss={dismissToast}
-      undo={() => { const id = toast.eventId; if (id) void write(() => adapter.undo(id), "Change undone.", id); }} />}
+    {toast && <TaskToast key={toast.eventId ?? toast.text} toast={toast} busy={writing} dismiss={dismissToast}
+      undo={() => { const id = toast.eventId; if (id) void write(() => adapter.undo(id), "Change undone.", { undoEvent: id }); }} />}
     <div role="status" className="visually-hidden">{notice && !notice.error ? notice.text + (toast?.eventId ? " Undo available." : "") : ""}</div>
     {notice?.error && !editor && <p role="alert" className="tasks-error">{notice.text}</p>}
+    {refreshFailed && !editor && <p role="alert" className="tasks-error">
+      {snapshot ? "Couldn’t refresh Tasks. Some changes may be missing." : "Couldn’t load Tasks. Use Refresh to try again."}
+      {atHome && snapshot && <button className="home-link-action" disabled={writing || loading} onClick={() => void read()}>Refresh</button>}
+    </p>}
   </>;
   if (renderHome) {
     const content = !snapshot ? loading ? <p role="status">Loading tasks…</p>
@@ -301,7 +354,7 @@ export function TasksPage({ adapter, isCurrent, renderHome, footer }: TaskLayout
       <header className="tasks-heading">
         <h1>{title}</h1>
         {view === "today" && <time dateTime={day}>{dateLabel(day)}<span className="tasks-heading-weekday"> · {weekday.format(now)}</span></time>}
-        <button type="button" className="tasks-icon-button tasks-refresh" aria-label="Refresh" title="Refresh" disabled={busy}
+        <button type="button" className="tasks-icon-button tasks-refresh" aria-label="Refresh" title="Refresh" disabled={writing || loading}
           onClick={() => { setNotice(null); void read(); }}><TaskIcon name="refresh" size={17} /></button>
         <div className="tasks-heading-actions" ref={dock}>
           <nav aria-label="Task views" className="tasks-mobile-tabs">
@@ -319,6 +372,6 @@ export function TasksPage({ adapter, isCurrent, renderHome, footer }: TaskLayout
         <TaskHistory adapter={adapter} taskId={panel.task.task_id} /></section>
     </TasksDialog>}
     {dialog}
-    {footer?.(busy || !snapshot || !!panel)}
+    {footer?.(writing || !snapshot || !!panel)}
   </div>;
 }

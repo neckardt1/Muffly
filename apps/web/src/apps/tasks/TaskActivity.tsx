@@ -30,29 +30,35 @@ const homeActions: typeof actions = {
   deprioritized: ["Deprioritized task", "deprioritization"],
 };
 
-function Pages<T>({ load, empty, children }: {
-  load: (last?: T) => Promise<T[]>; empty: string; children: (row: T) => ReactNode;
+function Pages<T>({ load, empty, children, lists }: {
+  load: (last?: T) => Promise<T[]>; empty: string; children: (row: T) => ReactNode; lists?: TaskList[];
 }) {
   const [rows, setRows] = useState<T[]>([]);
-  const [page, setPage] = useState<{ after?: T }>({});
+  const [page, setPage] = useState<{ after?: T; lists?: TaskList[] }>({ lists });
   const [state, setState] = useState<"loading" | "more" | "done" | "error">("loading");
+  // A new snapshot refreshes Completed from the start without blanking the previous page.
+  const after = page.lists === lists ? page.after : undefined;
   useEffect(() => {
     let active = true;
-    void load(page.after).then(next => {
+    void load(after).then(next => {
       if (!active) return;
-      setRows(previous => page.after ? [...previous, ...next] : next);
+      setRows(previous => after ? [...previous, ...next] : next);
       setState(next.length === 50 ? "more" : "done");
-    }, () => { if (active) setState("error"); });
+    }, error => {
+      if (!active) return;
+      if (error instanceof Error && error.name === "TaskAccessError") setRows([]);
+      setState("error");
+    });
     return () => { active = false; };
-  }, [load, page]);
-  function request(after?: T) { setState("loading"); setPage({ after }); }
+  }, [load, page, lists]);
+  function request(after?: T) { setState("loading"); setPage({ after, lists }); }
   return <>
     {rows.length > 0 && <ul className="tasks-activity-list">{rows.map(children)}</ul>}
     {state === "done" && !rows.length && <p className="tasks-empty">{empty}</p>}
     {state === "more" && <button type="button" className="tasks-page-link" onClick={() => request(rows.at(-1))}>Show older</button>}
     {state === "loading" && <p className="tasks-empty" role="status">Loading…</p>}
     {state === "error" && <p className="tasks-error" role="alert">Couldn’t load this page.{" "}
-      <button type="button" className="tasks-page-link" onClick={() => request(page.after)}>Try again</button></p>}
+      <button type="button" className="tasks-page-link" onClick={() => request(after)}>Try again</button></p>}
   </>;
 }
 
@@ -71,10 +77,11 @@ export function TaskHistory({ adapter, taskId, atHome = false }: { adapter: Task
 export function CompletedTasks({ adapter, lists, open }: {
   adapter: TasksAdapter; lists: TaskList[]; open: (task: CompletedTask) => void;
 }) {
-  return <Pages load={adapter.completed} empty="No completed tasks.">{task => {
+  return <Pages load={adapter.completed} lists={lists} empty="No completed tasks.">{task => {
     const list = lists.find(l => l.id === task.list_id);
+    if (!list) return null;
     return <li key={task.task_id}><button type="button" className="tasks-closed-task" aria-label={`Activity for ${task.title}`} aria-haspopup="dialog" onClick={() => open(task)}>
-      <strong>{task.title}</strong><small>{list && listName(list) + " · "}
+      <strong>{task.title}</strong><small>{listName(list) + " · "}
         <time dateTime={task.completed_at}>{timestamp.format(new Date(task.completed_at))}</time></small>
     </button></li>;
   }}</Pages>;

@@ -22,8 +22,10 @@ function check(error: { code: string } | null, promoting = false) {
   if (!error) return;
   if (error.code === "PT409") throw new TaskConflictError();
   if (error.code === "PT422" && promoting) throw new Error("The Show after time has not arrived.");
-  if (error.code === "42501" || error.code === "PT403" || error.code === "PT404") {
-    throw new Error("This task or list is unavailable to this account.");
+  if (["42501", "PT403", "PT404", "PGRST301", "PGRST303"].includes(error.code)) {
+    const denied = new Error("This task or list is unavailable to this account.");
+    denied.name = "TaskAccessError";
+    throw denied;
   }
   if (error.code.startsWith("22") || ["PT422", "23502", "23514"].includes(error.code)) {
     const invalid = new Error("Check the title, dates and times, then try again.");
