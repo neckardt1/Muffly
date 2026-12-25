@@ -15,6 +15,10 @@ struct ListeningTests {
         #expect(book.locate(3599) == 0)
         #expect(book.locate(3600) == 1)
         #expect(book.start(2) == 7200)
+        #expect(book.files(from: 0, to: 7200) == 0..<2)
+        #expect(book.files(from: 3600, to: 7200) == 1..<2)
+        #expect(book.files(from: 3700, to: 10900) == 1..<3)
+        #expect(book.files(from: 10800, to: 12000).isEmpty)
         #expect(try book.paths(1) == [key])
         book.edition = Book.Edition(status: "ready", segments: [.init(title: "Other", seconds: 12, paths: ["../other"])])
         #expect(throws: URLError.self) { try book.paths(0) }

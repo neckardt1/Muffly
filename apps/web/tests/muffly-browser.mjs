@@ -22,6 +22,7 @@ export async function checkMuffly(origin, remote) {
       return token;
     });
     await page.addInitScript(() => {
+      Object.defineProperty(navigator,"connection",{value:Object.assign(new EventTarget(),{type:"unknown"})});
       window.webkit = { messageHandlers: { muffly: { postMessage: window.host } } };
     });
     const rows = {
@@ -114,7 +115,13 @@ export async function checkMuffly(origin, remote) {
     await page.getByRole("button",{name:"Next ›"}).click();
     await page.getByRole("heading",{name:"Tides"}).waitFor();
     assert.equal(await slider.getAttribute("max"),"204");
+    assert.equal(await page.locator(".chapter-list").count(),0);
+    await page.getByRole("button",{name:/Contents/}).click();
     await page.getByRole("navigation",{name:"Chapters"}).waitFor();
+    await page.getByRole("searchbox").fill("preface");
+    assert.equal(await page.locator(".chapter-list button").count(),1);
+    await page.getByRole("button",{name:"Current",exact:true}).click();
+    await page.locator(".chapter-list [aria-current]").waitFor();
     assert.equal(await page.locator(".chapter-list button").count(),2);
     await page.locator(".chapter-list button").first().click();
     await page.getByRole("heading",{name:"Preface"}).waitFor();
@@ -126,14 +133,36 @@ export async function checkMuffly(origin, remote) {
       title:"Ocean › Waves",seconds:3600,paths:["extra"+i]
     }))};
     await open("/audiobooks/");
+    await page.getByText(/can’t detect Wi-Fi/).waitFor();
+    await page.getByText(/4 \/ 7 files offline/).waitFor();
+    assert.deepEqual(fetched,[]);
+    const network = type=>page.evaluate(t=>{
+      navigator.connection.type=t;
+      navigator.connection.dispatchEvent(new Event("change"));
+    },type);
+    await network("cellular");
+    await page.getByText(/Waiting for Wi-Fi/).waitFor();
+    await page.getByRole("button",{name:/Second edition/}).click();
+    await page.getByText("Download now").click();
+    assert.deepEqual(fetched,[]);
+    await page.getByRole("button",{name:"Next 2 hours"}).click();
+    await page.getByText("Saved offline",{exact:true}).waitFor();
+    assert.deepEqual(fetched,["extra0","extra1"]);
+    await page.getByRole("button",{name:/‹ Library/}).click();
+    await network("wifi");
     await page.getByText(/7 \/ 7 files offline/).waitFor();
     await page.getByText("3.1 MB on this device").waitFor();
     await page.getByText(/3 KB local/).waitFor();
+    await network("cellular");
     growing.segments.push({title:"Ocean › Depth",seconds:180,paths:["extra3"]});
     await page.evaluate(()=>window.dispatchEvent(new Event("focus")));
+    await page.getByText(/7 \/ 8 files offline/).waitFor();
+    await page.getByLabel(/Allow cellular/).check();
     await page.getByText(/8 \/ 8 files offline/).waitFor();
     await page.getByText(/4 KB local/).waitFor();
     assert.deepEqual(fetched,["extra0","extra1","extra2","extra3"]);
+    await page.reload();
+    await page.getByLabel(/Allow cellular/).and(page.locator(":checked")).waitFor();
     await open("/sites/");
     await page.getByRole("link", { name: "My site" }).click();
     const frame = page.frameLocator("iframe");

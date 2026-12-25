@@ -15,11 +15,12 @@ struct AccountAPI {
         let code: String?
     }
 
-    func request(_ path: String, body: Data? = nil) async throws -> Data {
+    func request(_ path: String, body: Data? = nil, allowsCellular: Bool = true) async throws -> Data {
         let url = PhotoProject.url.appending(path: path)
         for retry in [false, true] {
             let token = try await account.token(for: owner, forceRefresh: retry)
             var request = URLRequest(url: url, timeoutInterval: 30)
+            request.allowsCellularAccess = allowsCellular
             request.setValue(PhotoProject.key, forHTTPHeaderField: "apikey")
             request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
             if let body {

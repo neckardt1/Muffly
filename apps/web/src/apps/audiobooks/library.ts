@@ -93,26 +93,38 @@ export async function removeAudio(user: string, book: Book) {
   if (book.edition) await Promise.all(book.edition.segments.map((_,i) => cache.delete(localPath(book)+"/"+i)));
 }
 
+export const network = (navigator as Navigator & {connection?: EventTarget & {type?:string}}).connection;
+export function bulkAllowed(user:string) {
+  const key = shelf(user);
+  return read(key+":auto",true) && (network?.type==="wifi" || network?.type==="ethernet" ||
+    read(key+":cellular",false));
+}
+
 const transfers = new Map<string,Promise<Blob>>();
-export async function segmentAudio(user:string,book:Book,index:number,requireSave=false) {
+export async function segmentAudio(user:string,book:Book,index:number,requireSave=false,bulk=requireSave):Promise<Blob> {
   const id = shelf(user)+":"+book.slug+":"+index;
   let task = transfers.get(id);
   if (!task) {
-    task = fetchSegment(user,book,index).finally(()=>transfers.delete(id));
+    task = fetchSegment(user,book,index,bulk).finally(()=>transfers.delete(id));
     transfers.set(id,task);
   }
-  const blob = await task;
+  const blob = await task.catch(error=>{
+    if (!bulk && error instanceof Paused) return segmentAudio(user,book,index,requireSave,false);
+    throw error;
+  });
   if (requireSave && !await (await audioCache(user)).match(localPath(book)+"/"+index)) throw Error("Storage full");
   return blob;
 }
 
-async function fetchSegment(user: string, book: Book, index: number) {
+class Paused extends Error {}
+async function fetchSegment(user: string, book: Book, index: number, bulk:boolean) {
   const cache = await audioCache(user);
   const key = localPath(book)+"/"+index;
   const saved = await cache.match(key);
   if (saved) return saved.blob();
   const blobs: Blob[] = [];
   for (const path of book.edition!.segments[index].paths) {
+    if (bulk && !bulkAllowed(user)) throw new Paused();
     const { data, error } = await storage().download(path);
     if (error) throw error;
     blobs.push(data);

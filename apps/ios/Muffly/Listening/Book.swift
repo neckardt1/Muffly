@@ -35,6 +35,15 @@ struct Book: Codable, Identifiable {
         }
         return max(0, count - 1)
     }
+    // Include only existing files that overlap this absolute playback interval.
+    func files(from start: Double, to end: Double) -> Range<Int> {
+        guard count > 0, start < end, start < duration else { return 0..<0 }
+        let first = locate(start)
+        var limit = first
+        while limit < count && self.start(limit) < end { limit += 1 }
+        return first..<limit
+    }
+
     func paths(_ index: Int) throws -> [String] {
         guard valid, (0..<count).contains(index) else { throw URLError(.badURL) }
         let prefix = owner_id.uuidString.lowercased() + "/" + slug + "/"

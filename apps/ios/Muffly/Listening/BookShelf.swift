@@ -1,5 +1,11 @@
 import Foundation
 import Observation
+import Network
+
+private final class AudioNetwork {
+    let monitor = NWPathMonitor()
+    deinit { monitor.cancel() }
+}
 
 @MainActor @Observable
 final class BookShelf {
@@ -8,6 +14,18 @@ final class BookShelf {
     private(set) var books: [Book] = []
     private(set) var logs: [String: ListeningLog] = [:]
     var message: String?
+    private let network = AudioNetwork()
+    private(set) var wifi = false
+    private(set) var cellular: Bool
+    var canSave: Bool { automatic && (wifi || cellular) }
+    var priority: (slug: String, index: Int)?
+
+    func allowCellular(_ enabled: Bool) {
+        cellular = enabled
+        UserDefaults.standard.set(enabled, forKey: "Listening.cellular." + api.id)
+        if enabled { Task { await saveReadyAudio() } }
+    }
+
     private var syncing = Set<String>()
     private var refreshing = false
     private var transfers: [URL: Task<URL, Error>] = [:]
@@ -40,9 +58,15 @@ final class BookShelf {
 
     init(api: AccountAPI) {
         self.api = api
+        cellular = UserDefaults.standard.bool(forKey: "Listening.cellular." + api.id)
         automatic = UserDefaults.standard.object(forKey: "Listening.auto." + api.id) as? Bool ?? true
         root = URL.applicationSupportDirectory.appending(path: "Listening/" + api.id)
         books = (try? JSONDecoder().decode([Book].self, from: Data(contentsOf: root.appending(path: "library.json")))) ?? []
+        network.monitor.pathUpdateHandler = { [weak self] path in
+            let local = path.status == .satisfied && (path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet))
+            Task { @MainActor [weak self] in self?.wifi = local }
+        }
+        network.monitor.start(queue: DispatchQueue(label: "Muffly.AudioNetwork"))
         measure()
         for book in books where book.valid {
             logs[book.slug] = try? JSONDecoder().decode(ListeningLog.self, from: Data(contentsOf: logFile(book)))
@@ -110,8 +134,9 @@ final class BookShelf {
         offlineStatus = "\(done) / \(total) files offline"
         var failed = Set<String>()
         var batchStart = Date()
-        for (book, index) in missing.sorted(by: { $0.1 < $1.1 }) {
-            guard automatic, api.active, !Task.isCancelled else { return }
+        missing.sort { $0.1 < $1.1 }
+        while !missing.isEmpty {
+            guard canSave, api.active, !Task.isCancelled else { return }
             // Recheck access and prioritize fresh material even during a large initial fill.
             if Date().timeIntervalSince(batchStart) > 60 {
                 await refresh()
@@ -120,9 +145,13 @@ final class BookShelf {
                     !editions.contains(where: { $0.slug == current.slug && $0.count == current.count }) && current.edition != nil
                 }) { return }
             }
+            let next = priority.flatMap { focus in
+                missing.firstIndex { $0.0.slug == focus.slug && ($0.1 == focus.index || $0.1 == focus.index + 1) }
+            }
+            let (book, index) = missing.remove(at: next ?? 0)
             guard !failed.contains(book.slug) else { continue }
             do {
-                _ = try await download(book, index)
+                _ = try await download(book, index, automaticFetch: true)
                 done += 1
                 offlineStatus = "\(done) / \(total) files offline"
             } catch CocoaError.fileWriteOutOfSpace {
@@ -133,16 +162,24 @@ final class BookShelf {
         if !failed.isEmpty { offlineStatus += " · Interrupted, will retry" }
     }
 
-    func download(_ book: Book, _ index: Int) async throws -> URL {
+    func download(_ book: Book, _ index: Int, automaticFetch: Bool = false) async throws -> URL {
         let output = file(book, index)
-        if let pending = transfers[output] { return try await pending.value }
-        let pending = Task { try await fetch(book, index) }
+        if let pending = transfers[output] {
+            do { return try await pending.value }
+            catch {
+                // A Wi-Fi transfer may fail as the listener switches to cellular.
+                if automaticFetch { throw error }
+            }
+        }
+        let pending = Task {
+            defer { transfers[output] = nil }
+            return try await fetch(book, index, automaticFetch)
+        }
         transfers[output] = pending
-        defer { transfers[output] = nil }
         return try await pending.value
     }
 
-    private func fetch(_ book: Book, _ index: Int) async throws -> URL {
+    private func fetch(_ book: Book, _ index: Int, _ automaticFetch: Bool) async throws -> URL {
         guard api.active, books.contains(where: { $0.slug == book.slug }) else { throw CancellationError() }
         let output = file(book, index)
         if cached(book, index) { return output }
@@ -160,7 +197,9 @@ final class BookShelf {
         let handle = try FileHandle(forWritingTo: temporary)
         defer { try? handle.close() }
         for path in paths {
-            let bytes = try await api.request("storage/v1/object/authenticated/audiobooks/" + path)
+            guard !automaticFetch || canSave else { throw CancellationError() }
+            let bytes = try await api.request("storage/v1/object/authenticated/audiobooks/" + path,
+                                              allowsCellular: !automaticFetch || cellular)
             guard api.active, !Task.isCancelled, books.contains(where: { $0.slug == book.slug }) else { throw CancellationError() }
             guard !bytes.isEmpty else { throw URLError(.zeroByteResource) }
             try handle.write(contentsOf: bytes)

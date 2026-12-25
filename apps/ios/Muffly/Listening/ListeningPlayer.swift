@@ -10,9 +10,12 @@ final class ListeningPlayer {
     private var loading: Task<Void, Never>?
     private var lastCheckpoint = 0.0
     private var generation = 0
+    private var buffered: URL?
     private(set) var slug: String?
     private(set) var position: Double = 0
-    private(set) var index = 0
+    private(set) var index = 0 {
+        didSet { shelf.priority = slug.map { ($0, index) } }
+    }
     private(set) var playing = false
     private(set) var preparing = false
     private(set) var speed: Int
@@ -79,6 +82,7 @@ final class ListeningPlayer {
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
         targets = []
+        shelf.priority = nil
         slug = nil
         singleDuration = 0
         error = nil
@@ -104,9 +108,10 @@ final class ListeningPlayer {
             error = nil
             player.playImmediately(atRate: Float(speed) / 100)
             publish()
-            if index + 1 < book.count {
+            buffered = nil
+            if shelf.canSave && index + 1 < book.count {
                 let next = index + 1
-                Task { _ = try? await shelf.download(book, next) }
+                Task { _ = try? await shelf.download(book, next, automaticFetch: true) }
             }
         } catch { self.error = "Audio output unavailable. Try Play again." }
     }
@@ -172,6 +177,15 @@ final class ListeningPlayer {
         guard book.count > 0, playing, !preparing, let item = player.currentItem else { return }
         let time = player.currentTime().seconds
         if time.isFinite {
+            // Cellular playback only buffers one file near the boundary.
+            if index + 1 < book.count, item.duration.seconds - time < 20 {
+                let next = index + 1
+                let file = shelf.file(book, next)
+                if buffered != file && !shelf.cached(book, next) {
+                    buffered = file
+                    Task { _ = try? await shelf.download(book, next) }
+                }
+            }
             let old = position
             position = min(duration, book.start(index) + time)
             if chapters.contains(where: { old < $0.start && $0.start <= position }) { publish() }
