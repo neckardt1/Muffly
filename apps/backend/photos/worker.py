@@ -1,4 +1,5 @@
 """One VPS timer drains ready bursts. All input files stay in a temporary job folder."""
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import json
 import os
 from pathlib import Path
@@ -41,7 +42,7 @@ def process(job, folder):
     def update(values, finish=False):
         if finish:
             values += ',ticket=null,until_at=null'
-        if not db(f"update photos.jobs set {values} where ticket='{ticket}' returning 1"):
+        if not db(f"update photos.jobs set {values} where ticket='{ticket}' returning 1") and not finish:
             raise InterruptedError('Job cancelled')
 
     def progress(label):
@@ -55,8 +56,10 @@ def process(job, folder):
     try:
         if job['stage']=='selecting':
             progress('Comparing previews')
-            for i in range(job['count']):
+            def download(i):
                 (folder/f'input-{i}.jpg').write_bytes(storage(job,prefix+f'preview/{i}.jpg'))
+            with ThreadPoolExecutor(max_workers=2) as previews:
+                list(previews.map(download,range(job['count'])))
             if job['ranked']:
                 choices = select(folder,job['count'],ranked=True)
                 for choice in choices:
@@ -94,15 +97,33 @@ def process(job, folder):
         # Retry failed cleanup after lease expiry without losing the saved state.
 
 
+def run_job(row):
+    with TemporaryDirectory(prefix='photo-') as folder:
+        process(json.loads(row),Path(folder))
+
+
+def drain():
+    # Claim only when a slot is free. While one job runs, keep checking at the timer cadence.
+    active = set()
+    with ThreadPoolExecutor(max_workers=2) as jobs:
+        while True:
+            if len(active)<2 and (row := db(CLAIM)):
+                active.add(jobs.submit(run_job,row))
+                continue
+            if not active:
+                return
+            done,active = wait(active,timeout=10 if len(active)==1 else None,return_when=FIRST_COMPLETED)
+            for job in done:
+                job.result()
+
+
 def main():
     cfg_path = Path.home()/'db-release-state'
     cfg = json.loads((cfg_path/'config.json').read_text())
     os.environ.update(PGHOST=cfg['host'],PGPORT=str(cfg['port']),PGDATABASE=cfg['database'],
         PGUSER=cfg['user'],PGPASSFILE=cfg['passfile'],PGSSLMODE='verify-full',
         PGSSLROOTCERT=str(cfg_path/'root.crt'))
-    while row := db(CLAIM):
-        with TemporaryDirectory(prefix='photo-') as folder:
-            process(json.loads(row),Path(folder))
+    drain()
 
 
 if __name__ == '__main__':

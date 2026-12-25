@@ -5,6 +5,11 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+from threading import Lock
+
+
+# One full-size darktable pipeline already uses both VPS cores and over 1 GiB.
+render_slot = Lock()
 
 
 def sandbox(folder, vision=False):
@@ -102,9 +107,10 @@ def sidecar(ev, vibrance):
 def render(folder, raw, name, settings, full=False):
     (folder/'edit.xmp').write_text(sidecar(*settings))
     size = [] if full else ['--width','1120','--height','1120']
-    subprocess.run(sandbox(folder)+['darktable-cli',raw,'edit.xmp',name,*size,'--core',
-        '--disable-opencl','--library',':memory:','--conf','plugins/imageio/format/jpeg/quality=95'],
-        check=True,capture_output=True,timeout=180)
+    with render_slot:
+        subprocess.run(sandbox(folder)+['darktable-cli',raw,'edit.xmp',name,*size,'--core',
+            '--disable-opencl','--library',':memory:','--conf','plugins/imageio/format/jpeg/quality=95'],
+            check=True,capture_output=True,timeout=180)
     image = folder/name
     if not image.is_file() or image.stat().st_size < 256:
         raise ValueError('Invalid export')

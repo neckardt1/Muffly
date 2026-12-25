@@ -70,7 +70,9 @@ Never mark a failed save as imported. No local development fallback.
 
 The VPS user timer runs `python3 -B apps/backend/photos/worker.py` from the trusted checkout
 with the existing private SQL connection, Codex CLI login, bubblewrap, ImageMagick and
-darktable 5.4. The worker claims one job at a time. Each Storage request needs its random
+darktable 5.4. The worker runs up to two independent jobs, each in its own temporary folder.
+Each burst can fetch two previews at a time. Only one darktable render runs at a time
+so downloads and Codex waits can overlap within the VPS memory budget. Each Storage request needs its random
 30-minute job ticket. Codex receives stripped previews and rendered proofs. It returns ranked choices, a legacy
 frame index or bounded edit values. RAW decoding and JPEG rendering run without networking.
 
