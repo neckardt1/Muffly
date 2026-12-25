@@ -57,6 +57,10 @@ New bursts require the [ranked photo API](https://github.com/neckardt1/Muffly/pu
 
 ## Progress and recovery
 
+Muffly keeps one camera request in flight. Both USB and Files can read the next original while ImageIO prepares the last local preview, including across bursts. With a matching companion, Muffly uses an embedded preview only if it’s at least 512 pixels on the long side and 256 on the short side. Otherwise it requests a thumbnail or reads the companion. The safe-to-unplug message waits for every required preview and verified copy.
+
+The displayed MB/s divides bytes returned by the source by time in read requests, including temporary file writes, thumbnails and companions. The camera, cable, card, iPhone and Files can all affect it. Activity shows the wall time from the start of copying to disconnect, after cataloging, alongside time spent verifying and staging, making previews, and how many extra preview bytes were read. These times overlap.
+
 Activity shows camera discovery, file transfers, preview counts, selection, proof and export progress, saves and errors. **Copy activity report** copies the last 100 events locally and can include filenames and system messages.
 
 Muffly keeps the ordered queue, originals and small previews in per-account app storage excluded from backup. Interrupted copies resume at the next missing file when you reconnect the same card. Muffly verifies each finished copy against the camera size when available. It frees local RAWs after a completed save, rejection, cancellation or dismissal. This is temporary working storage. Leave your originals on the card.
@@ -98,10 +102,13 @@ A request never edits the card or its schedule. Custom sets and browsing stay in
 
 ## Notifications
 
+The local **Photo picks ready** alert works independently of APNs. Enable it under **Account → Account settings & sign out → Enable notifications**. The importing iPhone posts one alert when an import finishes with new optional suggestions. Tap to open those suggestions under the same account. Automatic-only imports, samples, and retries of an already announced batch stay quiet. No photo or filename goes into the alert.
+
+Muffly needs runtime on that iPhone to fetch and store the ranked choices. If iOS suspends work or you force quit, you may need to reopen Muffly to finish and receive the alert.
+
 Push registration stays off until the provider is configured. When enabling it,
 copy the associated-domains entry into `Muffly.entitlements` so links keep working,
 set `MUFFLY_APNS_ENTITLEMENTS = Muffly.entitlements` and verify the signed archive.
-Users can already grant notification permission.
 
 Account → Account settings & sign out → Enable notifications opts a configured iPhone into
 morning practice reminders and alerts for completed photo edits. Turn these off in

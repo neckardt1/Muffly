@@ -102,7 +102,12 @@ struct CameraImportView: View {
         }
         .tint(accent)
         .sheet(isPresented: $accountPresented) { PhotoAccountView(account: model.account) }
-        .sheet(isPresented: $reviewPresented) { SuggestionReview(model: model).tint(accent) }
+        .sheet(isPresented: $reviewPresented, onDismiss: {
+            if scenePhase == .active && (model.waiting || wasBackgrounded) {
+                wasBackgrounded = false
+                model.activate()
+            }
+        }) { SuggestionReview(model: model).tint(accent) }
         .onChange(of: model.account.userID) { reviewPresented = false }
         #if targetEnvironment(simulator)
         .onChange(of: model.suggestions.isEmpty) { _, empty in
@@ -133,7 +138,7 @@ struct CameraImportView: View {
                 // durable queue and system-owned transfers do not.
                 wasBackgrounded = model.pauseCameraIfNeeded()
             }
-            guard new == .active else { return }
+            guard new == .active, !reviewPresented, command != .review else { return }
             photos = PHPhotoLibrary.authorizationStatus(for: .addOnly)
             if !model.isRunning && (old == new || wasBackgrounded || model.activity.events.isEmpty) {
                 wasBackgrounded = false
@@ -264,6 +269,9 @@ struct CameraImportView: View {
                 ProgressView(value: Double(state.copied), total: Double(state.total))
                     .accessibilityLabel("Originals copied")
             }
+        }
+        if !sample, let speed = state.timing.speed {
+            Text(speed).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
         }
     }
 

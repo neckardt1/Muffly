@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 
 /// Keep ImageIO work off the main actor. Only the server develops a RAW.
 actor PhotoProcessor {
-    func preview(_ url: URL) async throws -> Data {
+    func preview(_ url: URL, requireDetail: Bool = false) throws -> Data {
         try Task.checkCancellation()
         return try autoreleasepool {
             let options = [kCGImageSourceShouldCache: false] as CFDictionary
@@ -17,6 +17,9 @@ actor PhotoProcessor {
             let raster = [UTType.jpeg, .heic, .heif].contains { $0.identifier == type }
             guard let image = thumbnail(source, fromImage: raster) else {
                 throw raster ? ProcessingError.unreadable(url) : ProcessingError.missingPreview(url)
+            }
+            if requireDetail && (max(image.width, image.height) < 512 || min(image.width, image.height) < 256) {
+                throw ProcessingError.missingPreview(url)
             }
             try Task.checkCancellation()
 

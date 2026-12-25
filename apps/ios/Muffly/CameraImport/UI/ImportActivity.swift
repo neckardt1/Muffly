@@ -28,6 +28,19 @@ extension RankedFrame {
     var label: String { (choice.auto ? "Auto pick" : "Your pick") + " · " + rating }
 }
 
+extension CopyTiming {
+    var speed: String? {
+        guard bytes > 0, read > 0 else { return nil }
+        let mb = Double(bytes) / 1_000_000
+        return String(format: "Read %.1f MB in %.2f s · %.1f MB/s", mb, read, mb / read)
+    }
+
+    var breakdown: String {
+        String(format: "Copy phase %.2f s · Stage %.2f s · Preview tasks %.2f s (overlap) · Extra preview reads %.1f MB",
+               elapsed, staging, preview, Double(previewBytes) / 1_000_000)
+    }
+}
+
 extension ImportProgress {
     var operation: String {
         switch stage {
@@ -117,6 +130,10 @@ struct ImportActivity {
             record(new.counts)
         }
         if !old.safeToUnplug && new.safeToUnplug {
+            if let speed = new.timing.speed {
+                record(speed)
+                record(new.timing.breakdown)
+            }
             record("\(new.copied) originals copied" + (new.sourceName == "Saved queue" ? "" : " · Safe to unplug"))
         }
         if !old.canBackground && new.canBackground { record("You can switch apps") }

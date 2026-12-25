@@ -155,6 +155,10 @@ final class ImportModel {
             guard id == runID else { return }
             suggestions = items
             reviewError = nil
+            if !items.isEmpty, input != .sample, testService == nil, history.owner == account.userID,
+               try await history.takeReviewAlert(), id == runID {
+                await PushDevice.shared.reviewReady(for: history.owner, account: account)
+            }
         } catch {
             if id == runID { reviewError = error.localizedDescription }
         }
@@ -171,6 +175,7 @@ final class ImportModel {
             try await history.decide(suggestion.id, keep: keep)
             guard id == runID else { return }
             suggestions.removeAll { $0.id == suggestion.id }
+            if suggestions.isEmpty && input != .sample && testService == nil { PushDevice.shared.clearReview() }
             reviewError = nil
             activity.record((keep ? "Queued " : "Dismissed ") + suggestion.shot.original.name)
             if keep { start(input == .sample ? .sample : .camera, restored: suggestion.onPhone) }
@@ -298,7 +303,7 @@ final class ImportModel {
                     activity.finish("\(error.localizedDescription) (\(underlying.domain) \(underlying.code))", issue: true)
                 }
             }
-            if progress.suggestionsAdded > 0 { await refreshSuggestions(id) }
+            if progress.suggestionsAdded > 0 || progress.stage == .finished { await refreshSuggestions(id) }
         }
     }
 

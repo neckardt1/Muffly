@@ -134,6 +134,10 @@ struct MufflyShell: View {
         .onChange(of: PushDevice.shared.destination, initial: true) {
             guard let kind = PushDevice.shared.destination else { return }
             PushDevice.shared.destination = nil
+            if kind == "photo-review", account.userID != nil {
+                photos(.review)
+                return
+            }
             guard !importing else { return }
             if kind == "habits" { study() } else { center(.photos) }
         }

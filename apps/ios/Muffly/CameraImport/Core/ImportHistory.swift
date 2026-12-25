@@ -52,6 +52,7 @@ actor ImportHistory {
             CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS pending (id TEXT PRIMARY KEY, manifest BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS suggestions (id TEXT PRIMARY KEY, captured REAL NOT NULL, manifest BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS review_alerts (id TEXT PRIMARY KEY);
             """
         guard sqlite3_open(folder.appendingPathComponent("imports.sqlite").path, &handle) == SQLITE_OK,
               let handle, sqlite3_exec(handle, schema, nil, nil, nil) == SQLITE_OK else {
@@ -171,6 +172,7 @@ actor ImportHistory {
                         try Data(contentsOf: source).write(to: preview, options: .atomic)
                         copies.append(preview)
                         try query("INSERT INTO suggestions VALUES (?, ?, ?)", [id, captured], JSONEncoder().encode(child))
+                        try query("INSERT INTO review_alerts VALUES (?)", [id])
                     }
                 }
                 try record(job.ids)
@@ -195,9 +197,17 @@ actor ImportHistory {
                 dismissed = try jobs("SELECT manifest FROM suggestions WHERE id=?", key).first
             }
             try query("DELETE FROM suggestions WHERE id=?", key)
+            try query("DELETE FROM review_alerts WHERE id=?", key)
         }
         if let dismissed { release(dismissed) }
         try? FileManager.default.removeItem(at: previewURL(id))
+    }
+
+    /// One alert for the whole import, even across process restarts. Existing
+    /// suggestions from before this feature never create a new alert.
+    func takeReviewAlert() throws -> Bool {
+        try query("DELETE FROM review_alerts WHERE NOT EXISTS (SELECT 1 FROM pending)")
+        return sqlite3_changes(database) > 0
     }
 
     private func previewURL(_ id: UUID) -> URL {
