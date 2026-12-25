@@ -175,3 +175,70 @@ for choices in [[item,item],[dict(item,pick=-1)],[dict(item,pick=2)],[dict(item,
     raise AssertionError(choices)
 `],{cwd:new URL("../photos/",import.meta.url)});
 });
+
+test("two isolated jobs overlap preview reads and proof reviews but serialize RAW renders", () => {
+  execFileSync("python3",["-B","-c",`
+import json, threading
+from pathlib import Path
+import worker, develop
+
+jobs = iter(['a','b','c','d','lost','bad'])
+active, folders, updates, uploads, reviews, renders = set(), set(), [], [], [], []
+downloads = threading.Barrier(4,timeout=5)
+proofs = threading.Barrier(2,timeout=5)
+
+def db(sql):
+    if sql == worker.CLAIM:
+        assert len(active) < 2
+        ticket = next(jobs,None)
+        if not ticket: return ''
+        active.add(ticket)
+        return json.dumps(dict(ticket=ticket,prefix=ticket+'/',count=4,ranked=True,
+            stage='developing' if ticket in ('c','d') else 'selecting',raw=ticket+'/0.dng'))
+    if sql.startswith('select'): return '[]'
+    ticket = sql.split("where ticket='")[1].split("'")[0]
+    if 'ticket=null' in sql:
+        active.remove(ticket)
+        if ticket=='lost': return ''  # Cancelled while a request was in flight.
+        updates.append((ticket,sql.split("stage='")[1].split("'")[0]))
+    return '1'
+
+def storage(job,path,method='GET',data=None):
+    ticket = job['ticket']
+    assert path.startswith(ticket+'/')
+    if ticket in ('lost','bad'): raise OSError()
+    if method=='POST':
+        assert data==ticket.encode()*256
+        uploads.append(ticket)
+    elif '/preview/' in path:
+        downloads.wait()  # Two frames from each burst before either can complete.
+    return path.encode()
+
+def run(cmd,**kwargs):
+    folder = Path(cmd[0])
+    if cmd[1]=='darktable-cli':
+        assert develop.render_slot.locked()
+        ticket = (folder/cmd[2]).read_text()[0]
+        renders.append(ticket)
+        (folder/cmd[4]).write_text(ticket*256)
+
+def ask(folder,pictures,*args):
+    folders.add(folder)
+    if len(pictures)==4:
+        ticket = (folder/'input-0.jpg').read_text()[0]
+        assert [(folder/f'input-{i}.jpg').read_text() for i in range(4)]==[f'{ticket}/preview/{i}.jpg' for i in range(4)]
+        reviews.append(ticket)
+        return dict(choices=[dict(pick=0,score=8,auto=False)])
+    reviews.append((folder/pictures[0]).read_text()[0])
+    proofs.wait()
+    return dict(ev=.5,vibrance=0)
+
+worker.db, worker.storage = db, storage
+develop.sandbox, develop.subprocess.run, develop.ask = lambda folder: [str(folder)], run, ask
+worker.drain()
+assert not active and sorted(reviews)==list('abcd')
+assert sorted(renders)==list('ccdd') and sorted(uploads)==list('cd')
+assert len(folders)==4 and not any(path.exists() for path in folders)
+assert sorted(updates)==[('a','ranked'),('b','ranked'),('bad','failed'),('c','ready'),('d','ready')]
+`],{cwd:new URL("../photos/",import.meta.url),timeout:20000});
+});
