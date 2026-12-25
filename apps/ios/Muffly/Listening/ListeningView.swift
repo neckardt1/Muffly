@@ -4,33 +4,32 @@ struct ListeningView: View {
     let player: ListeningPlayer
     @State private var saving = false
     @State private var saved = 0
+    @State private var downloadNote = ""
     @State private var scrub: Double?
     private var shelf: BookShelf { player.shelf }
 
     var body: some View {
         NavigationStack {
-            ScrollViewReader { proxy in
-                List {
-                    if let message = shelf.message {
-                        Text(message).foregroundStyle(.secondary)
-                        Button("Retry") { Task { await shelf.refresh() } }
-                    }
-                    if let book = player.book {
-                        controls(book, proxy)
-                    } else {
-                        Section { OfflineAudio(shelf: shelf) }
-                        Section("Library") {
-                            ForEach(shelf.books) { book in
-                                Button { player.open(book) } label: {
-                                    VStack(alignment: .leading) {
-                                        Text(book.title).foregroundStyle(.primary)
-                                        Text((book.owner_id == shelf.api.owner ? "Mine" : "Shared with me") + " · " + shelf.storage(book.slug))
-                                            .font(.caption).foregroundStyle(.secondary)
-                                    }
+            List {
+                if let message = shelf.message {
+                    Text(message).foregroundStyle(.secondary)
+                    Button("Retry") { Task { await shelf.refresh() } }
+                }
+                if let book = player.book {
+                    controls(book)
+                } else {
+                    Section { OfflineAudio(shelf: shelf) }
+                    Section("Library") {
+                        ForEach(shelf.books) { book in
+                            Button { player.open(book) } label: {
+                                VStack(alignment: .leading) {
+                                    Text(book.title).foregroundStyle(.primary)
+                                    Text((book.owner_id == shelf.api.owner ? "Mine" : "Shared with me") + " · " + shelf.storage(book.slug))
+                                        .font(.caption).foregroundStyle(.secondary)
                                 }
                             }
-                            if shelf.books.isEmpty { Text("No books on this device. Pull to refresh.") }
                         }
+                        if shelf.books.isEmpty { Text("No books on this device. Pull to refresh.") }
                     }
                 }
             }
@@ -54,11 +53,11 @@ struct ListeningView: View {
                 try? await Task.sleep(for: .seconds(1))
             }
         }
-        .onChange(of: player.slug, initial: true) { recount(); scrub = nil }
+        .onChange(of: player.slug, initial: true) { recount(); scrub = nil; downloadNote = "" }
         .onChange(of: player.preparing) { recount() }
     }
 
-    @ViewBuilder private func controls(_ book: Book, _ proxy: ScrollViewProxy) -> some View {
+    @ViewBuilder private func controls(_ book: Book) -> some View {
         let chapters = player.chapters
         let current = chapters.lastIndex { $0.start <= player.position } ?? 0
         Section {
@@ -71,7 +70,7 @@ struct ListeningView: View {
                 if !chapter.part.isEmpty && chapter.part != chapter.title {
                     Text(chapter.part).font(.caption).foregroundStyle(.secondary)
                 }
-                Text(chapter.heading).bold().id("playing")
+                Text(chapter.heading).bold()
                 Slider(value: Binding(get: { min(max(scrub ?? player.position, chapter.start), chapter.end) },
                                       set: { scrub = $0 }),
                        in: chapter.start...chapter.end, onEditingChanged: { editing in
@@ -85,13 +84,18 @@ struct ListeningView: View {
                     Spacer()
                     Text(clock(chapter.length))
                 }.monospacedDigit()
+                NavigationLink {
+                    ListeningContents(player: player)
+                } label: {
+                    Label("Contents", systemImage: "list.bullet")
+                    Spacer()
+                    Text("\(current + 1) of \(chapters.count)").foregroundStyle(.secondary)
+                }
                 if chapters.count > 1 {
                     HStack {
-                        Button("‹ Previous") { player.seek(chapters[current - 1].start) }.disabled(current == 0)
-                        Spacer()
-                        Button("\(current + 1) of \(chapters.count)") { proxy.scrollTo(current, anchor: .center) }.accessibilityLabel("Show current chapter")
-                        Spacer()
-                        Button("Next ›") { player.seek(chapters[current + 1].start) }.disabled(current + 1 == chapters.count)
+                        neighbor(chapters, current - 1, previous: true)
+                        Divider()
+                        neighbor(chapters, current + 1, previous: false)
                     }.buttonStyle(.borderless)
                 }
             }
@@ -113,34 +117,20 @@ struct ListeningView: View {
             if player.preparing { ProgressView("Preparing audio…") }
             if let message = player.error { Text(message).foregroundStyle(.secondary) }
         }
-        if !chapters.isEmpty {
-            Section("Chapters") {
-                ForEach(chapters.indices, id: \.self) { i in
-                    let c = chapters[i]
-                    let previous = i > 0 ? chapters[i-1] : nil
-                    if !c.part.isEmpty && c.part != c.title && previous?.part != c.part {
-                        Text(c.part).font(.headline)
-                    }
-                    if let parent = c.parent, previous?.parent != parent {
-                        Text(parent).font(.subheadline.bold())
-                    }
-                    Button {
-                        scrub = nil
-                        player.seek(c.start)
-                        proxy.scrollTo("playing", anchor: .top)
-                    } label: {
-                        HStack {
-                            if i == current { Image(systemName: "speaker.wave.2.fill") }
-                            Text(c.label).fontWeight(i == current ? .bold : .regular)
-                            Spacer()
-                            Text(clock(c.length)).font(.caption).monospacedDigit()
-                        }
-                    }.id(i).accessibilityAddTraits(i == current ? .isSelected : [])
-                }
-            }
-        }
         Section("Downloads") {
             if book.edition != nil {
+                if chapters.indices.contains(current) {
+                    let c = chapters[current]
+                    Menu {
+                        Button("Current section") { save(book, book.files(from: c.start, to: c.end)) }
+                        Button("Next 2 hours available") { save(book, book.files(from: player.position, to: player.position + 7200)) }
+                        Button(book.edition?.status == "complete" ? "Full book" : "All available audio") { save(book, 0..<book.count) }
+                    } label: {
+                        Label(saving ? "Downloading…" : "Download now", systemImage: "arrow.down.circle")
+                    }.disabled(saving)
+                    Text("Uses your current connection. Only saves existing audio.").font(.caption)
+                    if !downloadNote.isEmpty { Text(downloadNote).font(.caption) }
+                }
                 OfflineAudio(shelf: shelf)
                 Text("\(shelf.savedCounts[book.slug] ?? saved) of \(book.count) files saved for this book")
             } else {
@@ -178,6 +168,36 @@ struct ListeningView: View {
         }
     }
 
+    private func save(_ book: Book, _ files: Range<Int>) {
+        saving = true
+        downloadNote = ""
+        Task {
+            defer { saving = false; recount() }
+            do {
+                for i in files {
+                    _ = try await shelf.download(book, i)
+                }
+                if player.slug == book.slug { downloadNote = "Saved offline" }
+            } catch {
+                if player.slug == book.slug { downloadNote = "Interrupted. Check storage or connection and retry." }
+            }
+        }
+    }
+
+    private func neighbor(_ list: [ListeningChapter], _ index: Int, previous: Bool) -> some View {
+        let exists = list.indices.contains(index)
+        return Button {
+            if exists { player.seek(list[index].start) }
+        } label: {
+            VStack(alignment: previous ? .leading : .trailing, spacing: 3) {
+                Text(previous ? "‹ Previous" : "Next ›").font(.caption.bold())
+                Text(exists ? list[index].label : (previous ? "Start" : "End")).font(.subheadline).lineLimit(2)
+            }
+            .multilineTextAlignment(previous ? .leading : .trailing)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: previous ? .leading : .trailing)
+        }.disabled(!exists)
+    }
+
     private func recount() {
         guard let book = player.book else { return }
         saved = (0..<book.count).filter { shelf.cached(book, $0) }.count
@@ -195,6 +215,66 @@ struct OfflineAudio: View {
     var body: some View {
         Text(shelf.storage() + " on this iPhone").font(.headline)
         Toggle("Auto-save generated audio", isOn: Binding(get: { shelf.automatic }, set: { shelf.autoSave($0) }))
-        Text((shelf.offlineStatus.isEmpty ? "" : shelf.offlineStatus + " · ") + "While Muffly is active, including cellular").font(.caption).foregroundStyle(.secondary)
+        Toggle("Allow cellular downloads", isOn: Binding(get: { shelf.cellular }, set: { shelf.allowCellular($0) }))
+        if shelf.automatic && !shelf.canSave {
+            Text("Waiting for Wi-Fi · Play still works on cellular").font(.caption)
+        }
+        Text(shelf.offlineStatus).font(.caption).foregroundStyle(.secondary)
+    }
+}
+
+private struct ListeningContents: View {
+    let player: ListeningPlayer
+    @Environment(\.dismiss) private var dismiss
+    @State private var search = ""
+    @State private var jump = 0
+
+    var body: some View {
+        let chapters = player.chapters
+        let current = chapters.lastIndex { $0.start <= player.position } ?? 0
+        let visible = chapters.indices.filter { i in
+            search.isEmpty || (chapters[i].part + " " + chapters[i].heading).localizedStandardContains(search)
+        }
+        ScrollViewReader { proxy in
+            List {
+                ForEach(visible.indices, id: \.self) { offset in
+                    let i = visible[offset]
+                    let chapter = chapters[i]
+                    let previous = offset == 0 ? nil : chapters[visible[offset - 1]]
+                    VStack(alignment: .leading, spacing: 8) {
+                        if !chapter.part.isEmpty && chapter.part != chapter.title && previous?.part != chapter.part {
+                            Text(chapter.part).font(.headline)
+                        }
+                        if let parent = chapter.parent, previous?.parent != parent {
+                            Text(parent).font(.subheadline.bold())
+                        }
+                        Button {
+                            player.seek(chapter.start)
+                            dismiss()
+                        } label: {
+                            HStack {
+                                if i == current { Image(systemName: "speaker.wave.2.fill") }
+                                Text(chapter.label).fontWeight(i == current ? .bold : .regular)
+                                Spacer()
+                                Text(String(format: "%d:%02d", Int(chapter.length)/60, Int(chapter.length)%60))
+                                    .font(.caption).monospacedDigit()
+                            }.frame(minHeight: 44).contentShape(Rectangle())
+                        }.buttonStyle(.borderless).accessibilityAddTraits(i == current ? .isSelected : [])
+                    }.id(chapter.start)
+                }
+            }
+            .overlay { if visible.isEmpty { ContentUnavailableView.search(text: search) } }
+            .searchable(text: $search, prompt: "Part, chapter or section")
+            .navigationTitle("Contents")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Current") { search = ""; jump += 1 }
+                }
+            }
+            .task(id: jump) {
+                await Task.yield()
+                if chapters.indices.contains(current) { proxy.scrollTo(chapters[current].start, anchor: .center) }
+            }
+        }
     }
 }

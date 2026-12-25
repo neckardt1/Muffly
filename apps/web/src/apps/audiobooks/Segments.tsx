@@ -1,7 +1,7 @@
 import { chapters } from "./chapters";
 import { ChapterNav } from "./ChapterNav";
 import { useEffect, useRef, useState } from "react";
-import { downloaded, segmentAudio, type Book } from "./library";
+import { bulkAllowed, downloaded, segmentAudio, type Book } from "./library";
 import { clock } from "./Audiobooks";
 
 const status = { queued:"Preparing more", ready:"2h buffer ready", complete:"Complete",
@@ -21,6 +21,11 @@ export function Segments({ user, book, resume, speed, rate, save, jump }:Props) 
   const [cached,setCached] = useState(new Set<number>());
 
   const [playing,setPlaying] = useState(false);
+  const [saving,setSaving] = useState(false);
+  const [notice,setNotice] = useState("");
+  const mounted = useRef(false);
+  useEffect(()=>{mounted.current=true;return ()=>{mounted.current=false;};},[]);
+  const [waiting,setWaiting] = useState(false);
   const [available,setAvailable] = useState(false);
   const [error,setError] = useState("");
   const audio = useRef<HTMLAudioElement>(null);
@@ -74,13 +79,21 @@ export function Segments({ user, book, resume, speed, rate, save, jump }:Props) 
     let active = true, url = "";
     switching.current = false;
     setAvailable(false);
+    setWaiting(false);
     setError("");
     setPlaying(false);
     // Other chapters may still be available when the resume file is missing.
     if (!navigator.onLine) void downloaded(user,book).then(setCached).catch(()=>{});
     const hide = () => { if (!el.paused) checkpoint(el); };
     window.addEventListener("pagehide",hide);
-    void segmentAudio(user,book,index).then(async blob => {
+    void (async()=>{
+      if (!target.play && !bulkAllowed(user)) {
+        const local = await downloaded(user,book);
+        if (!active) return;
+        setCached(local);
+        if (!local.has(index)) { setWaiting(true); return; }
+      }
+      const blob = await segmentAudio(user,book,index,!target.play && bulkAllowed(user));
       if (!active) return;
       url = URL.createObjectURL(blob);
       el.src = url;
@@ -91,7 +104,7 @@ export function Segments({ user, book, resume, speed, rate, save, jump }:Props) 
         if (target.play) void el.play().catch(()=>setError("Tap Play to continue."));
       };
       setCached(await downloaded(user,book));
-    }).catch(()=>{ if (active) setError("Part unavailable. Check connection or storage."); });
+    })().catch(()=>{ if (active) {setWaiting(true);setError("Part unavailable. Check connection or storage.");} });
     return () => {
       active = false;
       window.removeEventListener("pagehide",hide);
@@ -108,10 +121,11 @@ export function Segments({ user, book, resume, speed, rate, save, jump }:Props) 
     window.addEventListener("online",retry);
     return () => window.removeEventListener("online",retry);
   },[available,part]);
+  const nearEnd = offset + (part?.seconds ?? 0) - position < 20;
   useEffect(() => {
-    if (!available || !playing || !parts[index+1] || !navigator.onLine) return;
-    void segmentAudio(user,book,index+1).then(()=>downloaded(user,book)).then(setCached).catch(()=>{});
-  },[available,playing,index,parts.length]);
+    if ((!nearEnd && !bulkAllowed(user)) || !available || !playing || !parts[index+1] || !navigator.onLine) return;
+    void segmentAudio(user,book,index+1,!nearEnd).then(()=>downloaded(user,book)).then(setCached).catch(()=>{});
+  },[available,playing,index,parts.length,nearEnd]);
 
   useEffect(()=>{
     const saved = (event:Event) => {
@@ -121,6 +135,22 @@ export function Segments({ user, book, resume, speed, rate, save, jump }:Props) 
     window.addEventListener("audio-saved",saved);
     return ()=>window.removeEventListener("audio-saved",saved);
   },[book.slug,user]);
+
+  const list = chapters(parts);
+  const current = list.findLast(c=>c.start<=position) ?? list[0];
+  async function downloadRange(from:number,to:number) {
+    setSaving(true);
+    setNotice("");
+    try {
+      for (let i=locate(from); i<parts.length && starts[i]<to; i++) {
+        if (!mounted.current) return;
+        await segmentAudio(user,book,i,true,false);
+      }
+      setCached(await downloaded(user,book));
+      setNotice("Saved offline");
+    } catch { setNotice("Interrupted. Check storage or connection and retry."); }
+    finally { setSaving(false); }
+  }
 
   return <>
     <small>{clock(total)} ready · {status[edition.status]}</small>
@@ -139,11 +169,11 @@ export function Segments({ user, book, resume, speed, rate, save, jump }:Props) 
           if (parts[index+1]) seek(starts[index+1],true,false);
           else setPlaying(false);
         }}/>
-      <ChapterNav time={position} seek={seek} list={chapters(parts)}
+      <ChapterNav time={position} seek={seek} list={list}
         saved={c=>starts.every((t,i)=>t>=c.end || t+parts[i].seconds<=c.start || cached.has(i))}>
       <div className="transport">
         <button aria-label="Back 15 seconds" onClick={()=>seek(position-15)}>−15</button>
-        <button className="primary" disabled={!available} onClick={()=>playing ? audio.current!.pause() :
+        <button className="primary" disabled={!available && !waiting} onClick={()=>waiting ? setTarget({...target,time:position,play:true}) : playing ? audio.current!.pause() :
           void audio.current!.play().catch(()=>setError("Unable to play."))}>{playing?"Pause":"Play"}</button>
         <button aria-label="Forward 30 seconds" onClick={()=>seek(position+30)}>+30</button>
       </div>
@@ -152,6 +182,16 @@ export function Segments({ user, book, resume, speed, rate, save, jump }:Props) 
         <strong>{(speed/100).toFixed(2)}×</strong>
         <button aria-label="Faster" disabled={speed>=300} onClick={()=>rate(speed+5)}>+</button>
       </div>
+      <details>
+        <summary>{saving?"Downloading…":"Download now"}</summary>
+        <small>Uses your current connection. Only saves existing audio.</small>
+        <div className="save-range">
+          <button disabled={saving} onClick={()=>downloadRange(current.start,current.end)}>Current section</button>
+          <button disabled={saving} onClick={()=>downloadRange(position,position+7200)}>Next 2 hours</button>
+          <button disabled={saving} onClick={()=>downloadRange(0,total)}>{edition.status==="complete"?"Full book":"All available"}</button>
+        </div>
+        <small role="status">{notice}</small>
+      </details>
       </ChapterNav>
       <small>{cached.size} of {parts.length} files offline</small>
     </>}

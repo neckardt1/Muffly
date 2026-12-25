@@ -5,7 +5,7 @@ import { useSearchParams } from "react-router";
 import { AccountSignIn } from "../../shell/AccountSignIn";
 import { useSiteSession } from "../../shell/session";
 import { SiteSharing } from "../sites/SiteSharing";
-import { localSizes, storageLabel, downloaded, segmentAudio, audio, download, historyFor, needsSync, offlineAccount, read, record, refresh, removeAudio, saveAudio, shelf, sync, upload,
+import { network, bulkAllowed, localSizes, storageLabel, downloaded, segmentAudio, audio, download, historyFor, needsSync, offlineAccount, read, record, refresh, removeAudio, saveAudio, shelf, sync, upload,
   type Book, type Listen } from "./library";
 import "./books.css";
 import { Segments } from "./Segments";
@@ -188,6 +188,13 @@ function Library({ user }: {user: string}) {
     return ()=>{active=false;window.removeEventListener("audio-saved",saved);};
   },[user,books]);
   const [automatic,setAutomatic] = useState(()=>read(key+":auto",true));
+  const [cellular,setCellular] = useState(()=>read(key+":cellular",false));
+  const [connection,setConnection] = useState(network?.type);
+  useEffect(()=>{
+    const change = () => setConnection(network?.type);
+    network?.addEventListener("change",change);
+    return ()=>network?.removeEventListener("change",change);
+  },[]);
   const [offline,setOffline] = useState("");
   const [verified,setVerified] = useState<Book[]>([]);
   useEffect(()=>{
@@ -206,14 +213,14 @@ function Library({ user }: {user: string}) {
       report();
       missing.sort((a,b)=>a[1]-b[1]);
       for (const [b,i] of missing) {
-        if (!active || !automatic || !isCurrent() || !navigator.onLine || document.hidden) return;
+        if (!active || !bulkAllowed(user) || !isCurrent() || !navigator.onLine || document.hidden) return;
         try { await segmentAudio(user,b,i,true); saved++; report(); }
         catch { if (active) setOffline(saved+" / "+total+" offline · Check storage or connection. Will retry."); return; }
       }
     }
     void fill().catch(()=>{if(active) setOffline("Offline storage unavailable.");});
     return ()=>{active=false;};
-  },[verified,automatic,user,isCurrent]);
+  },[verified,automatic,cellular,connection,user,isCurrent]);
   const selected = books.find(b => b.slug === params.get("book"));
   useEffect(() => {
     let active = true;
@@ -272,6 +279,12 @@ function Library({ user }: {user: string}) {
           setAutomatic(e.target.checked);
           localStorage.setItem(key+":auto",JSON.stringify(e.target.checked));
         }}/> Auto-save generated audio</label></div>
+        <div><label><input type="checkbox" checked={cellular} onChange={e=>{
+          setCellular(e.target.checked);
+          localStorage.setItem(key+":cellular",JSON.stringify(e.target.checked));
+        }}/> Allow cellular and unknown networks</label></div>
+        {automatic && !bulkAllowed(user) && <small>{!connection || connection==="unknown" ?
+          "This browser can’t detect Wi-Fi. Auto-save paused." : "Waiting for Wi-Fi."} Play still works.</small>}
         <small>{offline} · While Audiobooks is open</small>
       </>}
       {books.map(book => <button key={book.slug} className="book" onClick={() => setParams({book:book.slug})}>
