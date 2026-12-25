@@ -38,3 +38,12 @@ with TemporaryDirectory() as tmp:
         assert run() == 'paused'
         assert sum(c.args[0].full_url.endswith('/speech') for c in call.call_args_list)==1
 print('No duplicate spend after an ambiguous reply, exhausted credit or full buffer.')
+
+prepare = runpy.run_path(str(Path(feed['ROOT'])/'ops'/'prepare-audiobook.py'))['requests']
+outline = [dict(title='Preface', text='First. Second. Third.'), dict(title='Part One', text='Part One.'),
+           dict(title='Tides', text='Low tide. High tide.')]
+for limit in (10, 100):
+    parts = list(prepare(outline, limit))
+    for section in outline:
+        assert ' '.join(p['text'] for p in parts if p['title']==section['title']) == section['text']
+    assert all(len(p['text'])<=limit for p in parts)

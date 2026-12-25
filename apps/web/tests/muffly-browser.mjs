@@ -29,7 +29,9 @@ export async function checkMuffly(origin, remote) {
       recall_study_home: { overall: { fresh: 0, learning: 0, longer: 0 }, categories: [], rounds: [],
         recalls: 0, actions: 0, today_recalls: 0, today_actions: 0, guided_finished_at: null, next_review_at: null },
       audiobook_library: [{ slug: book, owner_id: owner, title: "Synthetic book", parts: 1, mime: "audio/mp4" }],
-      audiobook_editions: {},
+      audiobook_editions: { [book]: { status: "ready", segments:
+        ["Preface","Preface","Part One: Sea","Tides"].map((title,i) =>
+          ({ title, seconds: [90,90,4,200][i], paths: [String(i)] })) } },
       sites: [{ slug: "demo", title: "My site", owner_id: owner }],
     };
     await page.route("**/*", async route => {
@@ -73,8 +75,37 @@ export async function checkMuffly(origin, remote) {
     assert.equal(created.p_fields.title, "A new task");
     await open("/recall/");
     await page.getByRole("heading", { name: "Study library" }).waitFor();
+    // Reuse previously cached silent audio. No Storage requests should be necessary.
+    await page.evaluate(async ({ remote, owner, book }) => {
+      const cache = await caches.open("books:" + remote + ":" + owner);
+      for (const [i,seconds] of [90,90,4,200].entries()) {
+        const bytes = new Uint8Array(44 + seconds*8000).fill(128);
+        const view = new DataView(bytes.buffer);
+        for (const [offset,text] of [[0,"RIFF"],[8,"WAVEfmt "],[36,"data"]])
+          bytes.set(new TextEncoder().encode(text),offset);
+        for (const [offset,n] of [[4,bytes.length-8],[16,16],[24,8000],[28,8000],[40,bytes.length-44]])
+          view.setUint32(offset,n,true);
+        for (const [offset,n] of [[20,1],[22,1],[32,1],[34,8]]) view.setUint16(offset,n,true);
+        await cache.put("/offline-audio/"+book+"/"+i,new Response(bytes,{headers:{"Content-Type":"audio/wav"}}));
+      }
+    }, {remote,owner,book});
     await open("/audiobooks/?book=" + book);
     await page.getByRole("heading", { name: "Synthetic book" }).waitFor();
+    const slider = page.getByRole("slider",{name:"Chapter position"});
+    await page.getByRole("button",{name:"Play",exact:true}).and(page.locator(":enabled")).waitFor();
+    assert.equal(await slider.getAttribute("max"),"180");
+    await page.context().setOffline(true);
+    await slider.click({position:{x:240,y:22}});
+    await page.waitForFunction(()=>document.querySelector(".books audio[src]")?.currentTime > 10);
+    assert.ok(Number(await slider.inputValue()) > 90);
+    await page.getByRole("button",{name:"Next ›"}).click();
+    await page.getByRole("heading",{name:"Tides"}).waitFor();
+    assert.equal(await slider.getAttribute("max"),"204");
+    await page.getByText("Chapters",{exact:true}).click();
+    assert.equal(await page.locator(".chapter-list button").count(),2);
+    await page.locator(".chapter-list button").first().click();
+    await page.getByRole("heading",{name:"Preface"}).waitFor();
+    await page.context().setOffline(false);
     await open("/sites/");
     await page.getByRole("link", { name: "My site" }).click();
     const frame = page.frameLocator("iframe");

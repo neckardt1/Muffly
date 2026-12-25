@@ -77,3 +77,65 @@ struct ListeningLog: Codable {
         saved = history
     }
 }
+
+// A seek window is independent of both the cached file and the listener's
+// absolute position. Mirror the web reader's chapter boundaries.
+struct ListeningChapter: Identifiable {
+    let part: String
+    var title: String
+    var start: Double
+    var end: Double
+    var section = 0
+    var id: Double { start }
+    var length: Double { end - start }
+    var label: String { section == 0 ? title : "Section \(section)" }
+    var heading: String { section == 0 ? title : title + " · " + label }
+
+    static func timeline(_ files: [Book.Segment]) -> [Self] {
+        var headings = [Self]()
+        var joins = [Double]()
+        var part = ""
+        var end = 0.0
+        for file in files {
+            let title = file.title.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+            let start = end
+            joins.append(start)
+            end += file.seconds
+            if headings.last?.title == title {
+                headings[headings.count - 1].end = end
+                continue
+            }
+            if title.lowercased().hasPrefix("part ") { part = title }
+            if title.range(of: #"^(appendix|epilogue|final note|afterword)\b"#,
+                           options: [.regularExpression, .caseInsensitive]) != nil { part = "" }
+            if let last = headings.last, last.title == part, last.length < 120 {
+                headings[headings.count - 1].title = title
+                headings[headings.count - 1].end = end
+            } else {
+                headings.append(Self(part: part, title: title, start: start, end: end))
+            }
+        }
+        var result = [Self]()
+        for var chapter in headings {
+            if let previous = result.last, chapter.length < 120,
+               previous.part == chapter.part, chapter.end - previous.start <= 2700 {
+                result[result.count - 1].title += " · " + chapter.title
+                result[result.count - 1].end = chapter.end
+                continue
+            }
+            while chapter.length > 2700 {
+                let limit = min(chapter.start + 2700, chapter.end - 120)
+                let split = joins.last { $0 <= limit && $0 >= chapter.start + 120 }
+                    ?? chapter.start + chapter.length / ceil(chapter.length / 2700)
+                chapter.section += 1
+                var window = chapter
+                window.end = split
+                result.append(window)
+                chapter.start = split
+            }
+            if chapter.section > 0 { chapter.section += 1 }
+            result.append(chapter)
+        }
+        return result
+    }
+}

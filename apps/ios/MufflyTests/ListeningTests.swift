@@ -36,3 +36,18 @@ struct ListeningTests {
         #expect(log.moments.map(\.seconds) == [60, 100])
     }
 }
+
+extension ListeningTests {
+    @Test func logicalChaptersKeepAbsoluteOffsets() {
+        let titles = ["Preface", "Preface", "Part One: Sea", "Tides", "Tides", "Tides", "Appendix A"]
+        let seconds: [Double] = [117, 133, 4, 900, 900, 900, 230]
+        let files = titles.indices.map { Book.Segment(title: titles[$0], seconds: seconds[$0], paths: []) }
+        let list = ListeningChapter.timeline(files)
+        #expect(list.map(\.start) == [0, 250, 2054, 2954])
+        #expect(list.map(\.end) == [250, 2054, 2954, 3184])
+        #expect(list.map(\.part) == ["", "Part One: Sea", "Part One: Sea", ""])
+        #expect(list.map(\.section) == [0, 1, 2, 0])
+        let single = ListeningChapter.timeline([.init(title: "Demo", seconds: 7200, paths: [])])
+        #expect(single.map(\.length) == [2400, 2400, 2400])
+    }
+}

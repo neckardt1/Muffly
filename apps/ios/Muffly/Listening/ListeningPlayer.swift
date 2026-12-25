@@ -20,6 +20,11 @@ final class ListeningPlayer {
     var error: String?
     var book: Book? { shelf.books.first { $0.slug == slug } }
     var duration: Double { book?.edition == nil ? singleDuration : book?.duration ?? 0 }
+    var chapters: [ListeningChapter] {
+        guard let book, duration > 0 else { return [] }
+        return ListeningChapter.timeline(book.edition?.segments ?? [.init(title: book.title, seconds: duration, paths: [])])
+    }
+    var currentChapter: ListeningChapter? { chapters.last { $0.start <= position } }
     var moments: [ListeningLog.Moment] { shelf.logs[slug ?? ""]?.moments ?? [] }
 
     init(api: AccountAPI) {
@@ -165,7 +170,11 @@ final class ListeningPlayer {
         guard index < book.count || book.count == 0 else { close(); return }
         guard book.count > 0, playing, !preparing, let item = player.currentItem else { return }
         let time = player.currentTime().seconds
-        if time.isFinite { position = min(duration, book.start(index) + time) }
+        if time.isFinite {
+            let old = position
+            position = min(duration, book.start(index) + time)
+            if chapters.contains(where: { old < $0.start && $0.start <= position }) { publish() }
+        }
         if item.status == .failed {
             pause()
             player.replaceCurrentItem(with: nil)
@@ -190,10 +199,12 @@ final class ListeningPlayer {
 
     private func publish() {
         guard let book, !targets.isEmpty else { return }
+        let chapter = currentChapter
         MPNowPlayingInfoCenter.default().nowPlayingInfo = [
-            MPMediaItemPropertyTitle: book.title,
-            MPMediaItemPropertyPlaybackDuration: duration,
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: position,
+            MPMediaItemPropertyTitle: chapter?.heading ?? book.title,
+            MPMediaItemPropertyAlbumTitle: book.title,
+            MPMediaItemPropertyPlaybackDuration: chapter?.length ?? duration,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: position - (chapter?.start ?? 0),
             MPNowPlayingInfoPropertyPlaybackRate: playing ? Double(speed) / 100 : 0
         ]
     }
@@ -217,6 +228,6 @@ final class ListeningPlayer {
         bind(commands.togglePlayPauseCommand) { p, _ in p.playing ? p.pause() : p.play() }
         bind(commands.skipBackwardCommand) { p, _ in p.seek(p.position - 15) }
         bind(commands.skipForwardCommand) { p, _ in p.seek(p.position + 30) }
-        bind(commands.changePlaybackPositionCommand) { p, seconds in if let seconds { p.seek(seconds) } }
+        bind(commands.changePlaybackPositionCommand) { p, seconds in if let seconds, let c = p.currentChapter { p.seek(min(c.end, c.start + seconds)) } }
     }
 }
