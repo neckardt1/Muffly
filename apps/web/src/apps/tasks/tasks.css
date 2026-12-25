@@ -74,7 +74,8 @@
 .tasks-list-dot::before { content: ""; width: 7px; height: 7px; background: #75849b; border-radius: 50%; }
 .tasks-list-dot.household::before { background: #9e8156; }
 .tasks-row-actions { opacity: 0; pointer-events: none; display: flex; align-items: center; gap: 2px; }
-.tasks-swipe:hover .tasks-row-actions, .tasks-swipe:focus-within .tasks-row-actions { opacity: 1; pointer-events: auto; }
+.tasks-swipe:hover .tasks-row-actions, .tasks-swipe:focus-within .tasks-row-actions,
+.tasks-row-actions:has(:popover-open) { opacity: 1; pointer-events: auto; }
 .tasks-row-actions .tasks-icon-button { min-width: 34px; min-height: 34px; color: var(--tasks-muted); }
 .tasks-more { position: fixed; inset: auto; margin: 0; padding: 4px; border: 1px solid var(--tasks-line); border-radius: 7px; background: var(--tasks-surface); color: var(--tasks-ink); box-shadow: 0 5px 20px #2525211f; }
 .tasks-more button { display: flex; align-items: center; gap: .6rem; width: 100%; padding: .55rem .75rem; border-radius: 4px; text-align: left; font-size: .88rem; }

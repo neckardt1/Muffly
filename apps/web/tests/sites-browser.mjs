@@ -79,10 +79,96 @@ export async function checkSiteAndTaskRoutes(origin, remote) {
     await page.getByRole("dialog", { name: "Apps" }).getByRole("link", { name: "Tasks" }).tap();
     await page.getByRole("button", { name: "Add task" }).waitFor();
     await checkTaskActions(page);
-    await page.getByRole("link", { name: "Home", exact: true }).tap();
+    await checkTaskRefresh(page, remote);
     for (const size of phones) {
       await page.setViewportSize(size);
       await checkSuiteNavigation(page);
     }
   } finally { await browser.close(); }
+}
+
+async function checkTaskRefresh(page, remote) {
+  const tasks = ["One", "Two", "Three"].map(title => ({ title, id: title, listId: "private-list", version: 1,
+    plannedDate: "2020-01-01", plannedTime: null, deadlineDate: null, deadlineTime: null,
+    showAfterDate: null, showAfterTime: null, showAfterAt: null }));
+  const slow = Promise.withResolvers(), first = Promise.withResolvers(), second = Promise.withResolvers();
+  let reads = 0, denied = false;
+  const changes = [];
+  await page.route("**/rest/v1/rpc/tasks_*", async route => {
+    const request = route.request(), name = new URL(request.url()).pathname.split("/").at(-1);
+    if (request.method() !== "POST") return route.fallback();
+    const fail = code => route.fulfill({ status: 400, json: { code, message: "Fixture" } });
+    if (name === "tasks_change") {
+      const { p_task, p_action, p_version } = request.postDataJSON();
+      changes.push([p_task, p_action, p_version]);
+      if (p_task === "One") {
+        await first.promise;
+        return route.fulfill({ json: "first-event" });
+      }
+      await second.promise;
+      return fail("PT409");
+    }
+    if (name === "tasks_undo") {
+      assert.equal(request.postDataJSON().p_event, "first-event");
+      return route.fulfill({ status: 204 });
+    }
+    if (name !== "tasks_read") return route.fallback();
+    const read = ++reads;
+    if (read === 2) await slow.promise;
+    if (read === 3) return fail("offline");
+    if (denied) return fail("42501");
+    return route.fulfill({ json: { lists: [{ id: "private-list", kind: "private" }], tasks, focus: [], focusDay: "2026-01-01" } });
+  });
+  const refresh = page.getByRole("button", { name: "Refresh", exact: true });
+  const box = title => page.getByRole("checkbox", { name: "Complete " + title });
+  const read = request => request.url().endsWith("/tasks_read") && request.method() === "POST";
+  await refresh.click();
+  await box("One").waitFor();
+  const started = page.waitForRequest(read);
+  await refresh.click();
+  await started;
+  await box("One").click();
+  await box("One").waitFor({ state: "hidden" });
+  // The desktop menu extends beyond its row. Moving to an option must keep it clickable.
+  const mobile = page.viewportSize();
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const row = page.getByRole("listitem", { name: "Two" });
+  await row.hover();
+  await row.getByRole("button", { name: "More actions" }).click();
+  await page.getByRole("menuitem", { name: "Complete task" }).click();
+  await box("Two").waitFor({ state: "hidden" });
+  await page.setViewportSize(mobile);
+  assert.ok(await box("Three").isEnabled());
+  first.resolve();
+  const undo = page.getByRole("button", { name: "Undo" });
+  await undo.waitFor();
+  assert.equal(reads, 2, "An overlapping write is still pending");
+  second.resolve();
+  await page.getByText(/Couldn’t refresh Tasks/).waitFor();
+  const stale = page.waitForResponse(response => read(response.request()));
+  slow.resolve();
+  await (await stale).finished();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.deepEqual(changes, [["One", "completed", 1], ["Two", "completed", 1]]);
+  assert.equal(reads, 3, "Both writes share one refresh");
+  assert.equal(await box("One").count(), 0, "An older refresh cannot restore a successful completion");
+  assert.ok(await box("Two").isEnabled(), "Only the failed change rolled back");
+  await undo.click();
+  await box("One").waitFor();
+  assert.equal(await page.getByText(/Couldn’t refresh Tasks/).count(), 0);
+
+  await page.evaluate(url => localStorage.setItem("home.daily." + url + ".fixture-owner.planned",
+    new Intl.DateTimeFormat("sv-SE", { timeZone: "America/Los_Angeles" }).format(new Date())), remote);
+  await page.getByRole("link", { name: "Home", exact: true }).tap();
+  await page.getByRole("heading", { name: "Today’s picks" }).waitFor();
+  await box("One").waitFor();
+  const before = reads;
+  denied = true;
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event("focus"));
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await page.getByText(/Couldn’t load Tasks/).waitFor();
+  assert.equal(reads, before + 1);
+  assert.equal(await box("One").count(), 0, "Access denial clears private rows");
 }
