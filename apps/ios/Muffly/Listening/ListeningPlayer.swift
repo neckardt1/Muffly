@@ -102,7 +102,7 @@ final class ListeningPlayer {
                 let next = index + 1
                 Task { _ = try? await shelf.download(book, next) }
             }
-        } catch { error = "Audio output unavailable. Try Play again." }
+        } catch { self.error = "Audio output unavailable. Try Play again." }
     }
 
     func pause() {
