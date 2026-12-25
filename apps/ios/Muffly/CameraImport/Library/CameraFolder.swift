@@ -30,7 +30,7 @@ final class CameraFolder {
         let data: Data
     }
 
-    private static let key = "cameraImport.folderBookmark"
+    private let key: String
     private let defaults: UserDefaults
     private var saved: Bookmark?
     private var consumed = false
@@ -42,9 +42,10 @@ final class CameraFolder {
     private(set) var checkCount = 0
     var name: String? { saved?.name }
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, owner: UUID? = nil) {
+        key = "cameraImport.folderBookmark." + (owner?.uuidString.lowercased() ?? "local")
         self.defaults = defaults
-        if let data = defaults.data(forKey: Self.key) {
+        if let data = defaults.data(forKey: key) {
             saved = try? PropertyListDecoder().decode(Bookmark.self, from: data)
         }
     }
@@ -111,11 +112,11 @@ final class CameraFolder {
 
     private func store(_ bookmark: Bookmark?) {
         guard let bookmark, let data = try? PropertyListEncoder().encode(bookmark) else {
-            defaults.removeObject(forKey: Self.key)
+            defaults.removeObject(forKey: key)
             saved = nil
             return
         }
-        defaults.set(data, forKey: Self.key)
+        defaults.set(data, forKey: key)
         saved = bookmark
     }
 

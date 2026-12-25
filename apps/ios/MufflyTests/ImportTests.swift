@@ -4,212 +4,304 @@ import Testing
 
 @MainActor
 struct ImportTests {
-    private func file(_ name: String, _ time: TimeInterval?, folder: String = "100MSDCF") -> CameraFile {
-        CameraFile(id: "\(folder)/\(name)", name: name, folder: folder, byteCount: 123,
-                   capturedAt: time.map(Date.init(timeIntervalSince1970:)))
+    private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    private let service = Server()
+    private let library = Library()
+
+    private func history() throws -> ImportHistory {
+        try ImportHistory(root: root, owner: service.userID)
     }
 
-    @Test func pairsWithinFoldersAndBoundsBurstsFromTheirFirstShot() {
+    private func importer(retry: Duration? = nil) throws -> CameraImport {
+        try CameraImport(service: service, destination: library, history: history(),
+                         pollInterval: .zero, retryDelay: retry)
+    }
+
+    private func clean() { try? FileManager.default.removeItem(at: root) }
+
+    @Test func pairsOnlyRAWsAndBoundsTimeAndFrameCount() {
         let raw = file("DSC1.ARW", 10)
         let jpeg = file("dsc1.jpg", 10)
-        let other = file("DSC1.JPG", 7, folder: "101MSDCF")
-        let files = [raw, jpeg, other, file("DSC2.JPG", 6), file("video.mov", 4),
-                     file("DSC3.JPG", nil), file("DSC4.JPG", nil)]
+        let other = file("DSC1.ARW", 7, folder: "101MSDCF")
+        let files = [raw, jpeg, other, file("DSC2.DNG", 6), file("video.mov", 4),
+                     file("DSC3.ARW", nil), file("DSC4.DNG", nil), file("lone.jpg", 12)]
         let shots = Shot.unprocessed(files, excluding: [])
         #expect(shots.first?.ids == [raw.id, jpeg.id])
         #expect(Shot.bursts(shots).map(\.count) == [2, 1, 1, 1])
         #expect(Shot.unprocessed(files, excluding: [jpeg.id]).first?.original.id == other.id)
+        let many = (0..<43).map { file("\($0).ARW", 10) }
+        #expect(Shot.bursts(Shot.unprocessed(many, excluding: [])).map(\.count) == [20, 20, 3])
     }
 
-    @Test func scoresPreviewsDownloadsOnlyWinnersAndRemembersTheWholeBurst() async throws {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: url) }
-        let raw = file("best.ARW", 9)
-        let camera = Camera([file("weak.jpg", 10), raw, file("best.jpg", 9),
-                             file("utility.jpg", 8), file("single.jpg", 2)])
-        let processor = Processor(scores: ["weak.jpg": 0.2, "best.jpg": 0.8, "utility.jpg": 0.9, "single.jpg": 0.3])
-        let library = Library()
-        do {
-            let importer = CameraImport(processor: processor, destination: library, history: try ImportHistory(url: url))
-            let result = try await importer.run(source: camera) { _ in }
-            #expect(result.reviewed == 4)
-            #expect(result.picked == 2)
-            #expect(result.rawCount == 1)
-            #expect(camera.previews == ["weak.jpg", "best.jpg", "utility.jpg", "single.jpg"])
-            #expect(camera.downloads == ["best.ARW", "single.jpg"])
-            #expect(library.saved == ["best.ARW", "single.jpg"])
-            #expect(library.dates.first == raw.capturedAt)
-            let reconnect = try await importer.run(source: camera) { _ in }
-            #expect(reconnect.total == 0)
+    @Test func previewsBeforeFinalistAndHistoryBeforeConfirmation() async throws {
+        defer { clean() }
+        let card = Card()
+        let db = try history()
+        service.onReceipt = { () async throws in
+            #expect(self.library.dates == [card.files[2].capturedAt])
+            #expect(try await db.processed() == Set(card.files.map(\.id)))
         }
-
-        let reopened = try ImportHistory(url: url)
-        let seen = try await reopened.processed()
-        #expect(seen == Set(camera.files.map(\.id)))
-        let restart = CameraImport(processor: processor, destination: library, history: reopened)
-        let result = try await restart.run(source: camera) { _ in }
-        #expect(result.total == 0)
-        #expect(camera.previews.count == 4)
-        #expect(library.saved.count == 2)
-        #expect(camera.disconnects == 3)
-    }
-
-    @Test func progressTracksPairedShotsAndTheFileInUse() async throws {
-        let known = file("old.ARW", 2)
-        let camera = Camera([known, file("old.jpg", 2), file("new.ARW", 8), file("new.jpg", 8), file("clip.mov", 3)])
-        let history = try ImportHistory()
-        try await history.record([known.id])
-        let importer = CameraImport(processor: Processor(), destination: Library(), history: history)
         var events = [ImportProgress]()
-        let result = try await importer.run(source: camera) { state in
-            if events.last?.stage != state.stage { events.append(state) }
-        }
-        #expect(result.supportedFiles == 4)
-        #expect(result.knownShots == 1)
-        #expect(result.total == 1)
-        #expect(events.map(\.stage) == [.preparing, .authorizingPhotos, .reading, .scoring,
-                                       .transferring, .developing, .saving, .recording, .finished])
-        #expect(events.compactMap(\.filename) == ["new.jpg", "new.jpg", "new.ARW", "new.ARW", "new.ARW", "new.ARW"])
-        #expect(events.filter { $0.fileBytes > 0 }.map(\.stage) == [.transferring])
-        #expect(events.first { $0.stage == .transferring }?.fileBytes == 123)
+        let result = try await importer().run(source: card) { events.append($0) }
+        #expect(service.formats == ["arw", "dng"])
+        #expect(service.events == ["begin", "preview0", "preview1", "status", "status", "raw",
+                                   "status", "status", "status", "download", "saved"])
+        #expect(card.downloads == ["winner.DNG"])
+        #expect(service.rawPaths.first?.hasSuffix("/raw/1.dng") == true)
+        #expect(result.reviewed == 2 && result.picked == 1 && result.pending == 0)
+        #expect(result.previews.count == 1)
+        #expect(events.contains { $0.stage == .developing && $0.detail == "Reviewing proof" })
         #expect(events.first { $0.stage == .saving }?.picked == 0)
-        #expect(events.first { $0.stage == .recording }?.picked == 1)
-        #expect(result.filename == nil)
-        #expect(result.issues.isEmpty)
+        #expect(try await db.pending().isEmpty)
+        let rescan = try await importer().run(source: card) { _ in }
+        #expect(rescan.total == 0 && rescan.knownShots == 2)
+        #expect(library.dates.count == 1 && card.disconnects == 2)
     }
 
-    @Test func fallbackTransfersAreVisibleWithoutDoubleCountingTheShot() async throws {
-        let camera = Camera([file("test.jpg", 1), file("test.ARW", 1)])
-        let importer = CameraImport(processor: Processor(unreadable: "test.jpg"),
-                                    destination: nil, history: try ImportHistory())
-        var transfers = [String]()
-        let result = try await importer.run(source: camera) { state in
-            if state.stage == .transferring, let file = state.filename { transfers.append(file) }
+    @Test func offlineQueueRestoresPreviewsAndRequiresOriginalCardOnlyForThePick() async throws {
+        defer { clean() }
+        service.offline = true
+        let card = Card()
+        await #expect(throws: URLError.self) { try await importer().run(source: card) { _ in } }
+        let queued = try await history().pending()
+        #expect(queued.count == 1)
+        #expect(queued.first?.shots.map(\.original.name) == ["first.ARW", "winner.DNG"])
+        let other = try ImportHistory(root: root, owner: UUID())
+        #expect(try await other.pending().isEmpty)
+        let wrong = CameraImport(service: service, destination: library, history: other)
+        await #expect(throws: PhotoServiceError.self) { try await wrong.run(source: card) { _ in } }
+        service.offline = false
+        await #expect(throws: ImportFailure.self) { try await importer().run(source: nil) { _ in } }
+        #expect(service.jobs == [queued[0].id, queued[0].id])
+        #expect(service.previews == [0, 1])
+        #expect(card.downloads.isEmpty)
+        service.steps = [.needRaw, .ready]
+        card.files.reverse()
+        _ = try await importer().run(source: card) { _ in }
+        #expect(card.downloads == ["winner.DNG"])
+        #expect(service.previews == [0, 1])
+        #expect(library.dates == [Date(timeIntervalSince1970: 9)])
+    }
+
+    @Test func lostResponsesRecheckStatusAndNeverReplayAcceptedUploads() async throws {
+        defer { clean() }
+        service.dropPreview = true
+        service.dropRaw = true
+        service.steps = [.previews, .needRaw, .received, .ready]
+        var stalled = 0
+        let result = try await importer(retry: .milliseconds(1)).run(source: Card()) {
+            if $0.stage == .offline { stalled += 1 }
         }
-        #expect(transfers == ["test.jpg", "test.ARW"])
-        #expect(result.reviewed == 1)
+        #expect(stalled == 2)
+        #expect(service.events == ["begin", "preview0", "status", "preview1", "status", "raw",
+                                   "status", "status", "download", "saved"])
         #expect(result.picked == 1)
-        #expect(result.failed == 0)
     }
 
-    @Test func cancellationDuringSaveCommitsOnlyTheSavedBurst() async throws {
-        let camera = Camera([file("a.jpg", 10), file("b.jpg", 1)])
-        let library = Library()
+    @Test func failedPhotoKitWriteNeverAcknowledgesAndReadyResultResumesWithoutCard() async throws {
+        defer { clean() }
+        library.fail = true
+        await #expect(throws: SaveError.self) { try await importer().run(source: Card()) { _ in } }
+        #expect(try await history().processed().isEmpty)
+        #expect(!service.events.contains("saved"))
+        library.fail = false
+        service.steps = [.ready]
+        let result = try await importer().run(source: nil) { _ in }
+        #expect(result.picked == 1 && library.dates.count == 1)
+        #expect(service.events.suffix(3) == ["status", "download", "saved"])
+    }
+
+    @Test func lostReceiptDoesNotWriteAnotherPhotoOnRelaunch() async throws {
+        defer { clean() }
+        service.dropReceipt = true
+        await #expect(throws: URLError.self) { try await importer().run(source: Card()) { _ in } }
+        #expect(try await history().pending().first?.saved == true)
+        service.steps = [.saved]
+        let result = try await importer().run(source: nil) { _ in }
+        #expect(service.events.last == "status")
+        #expect(result.picked == 1 && library.dates.count == 1)
+        #expect(try await history().pending().isEmpty)
+    }
+
+    @Test func stoppingDuringPhotoKitWriteCheckpointsBeforeRetry() async throws {
+        defer { clean() }
         library.cancelAfterSave = true
-        let importer = CameraImport(processor: Processor(), destination: library, history: try ImportHistory())
-        var latest: ImportProgress?
-        let run = Task { try await importer.run(source: camera) { latest = $0 } }
-        await #expect(throws: CancellationError.self) { try await run.value }
-        #expect(latest?.stage == .recording)
-        #expect(latest?.picked == 1)
-        #expect(camera.disconnects == 1)
-        library.cancelAfterSave = false
-        let retry = try await importer.run(source: camera) { _ in }
-        #expect(retry.total == 1)
-        #expect(library.saved == ["a.jpg", "b.jpg"])
+        let task = Task { try await importer().run(source: Card()) { _ in } }
+        await #expect(throws: CancellationError.self) { try await task.value }
+        #expect(try await history().processed().count == 4)
+        #expect(!service.events.contains("saved"))
+        service.steps = [.ready]
+        _ = try await importer().run(source: nil) { _ in }
+        #expect(library.dates.count == 1)
+        #expect(service.events.suffix(2) == ["status", "saved"])
     }
 
-    @Test func failedSaveLeavesTheEntireBurstPending() async throws {
-        let camera = Camera([file("a.jpg", 4), file("b.jpg", 3)])
-        let library = Library()
-        library.failSave = true
-        let importer = CameraImport(processor: Processor(), destination: library, history: try ImportHistory())
-        await #expect(throws: Failure.self) { try await importer.run(source: camera) { _ in } }
-        #expect(camera.disconnects == 1)
-        library.failSave = false
-        let retry = try await importer.run(source: camera) { _ in }
-        #expect(retry.total == 2)
-        #expect(library.saved == ["a.jpg"])
+    @Test func retryAndRejectionRememberWholeBurstWithoutRAW() async throws {
+        defer { clean() }
+        service.steps = [.failed, .failed]
+        do {
+            _ = try await importer().run(source: Card()) { _ in }
+            Issue.record("A failed worker must pause")
+        } catch ImportFailure.worker(let detail) {
+            #expect(detail == "Server failed")
+        }
+        #expect(try await history().processed().isEmpty)
+        let result = try await importer().run(source: nil, recovery: .retry) { _ in }
+        #expect(service.events.suffix(2) == ["status", "retry"])
+        #expect(result.reviewed == 2 && result.picked == 0)
+        #expect(try await history().processed().count == 4)
+        #expect(service.rawPaths.isEmpty)
     }
 
-    @Test func rejectsBadScoresButRetriesUnreadableFiles() async throws {
-        let camera = Camera([file("bad.jpg", 8), file("nan.jpg", 7), file("low.jpg", 6)])
-        let history = try ImportHistory()
-        let library = Library()
-        let processor = Processor(scores: ["nan.jpg": .nan, "low.jpg": -0.9], unreadable: "bad.jpg")
-        let importer = CameraImport(processor: processor, destination: library, history: history)
-        let result = try await importer.run(source: camera) { _ in }
-        #expect(result.failed == 1)
-        #expect(result.firstError?.contains("bad.jpg") == true)
-        #expect(result.firstError?.contains("Scoring") == true)
-        #expect(result.picked == 0)
-        #expect(camera.downloads == ["bad.jpg"])
-        let retry = CameraImport(processor: Processor(), destination: library, history: history)
-        _ = try await retry.run(source: camera) { _ in }
-        #expect(library.saved == ["bad.jpg"])
+    @Test func cancellationAppliesToOneBurstOnlyAcrossReconnect() async throws {
+        defer { clean() }
+        let db = try history()
+        let shots = Shot.unprocessed(Card().files, excluding: [])
+        let first = PhotoJob(shots: [shots[0]], started: true)
+        let next = PhotoJob(shots: shots, started: true)
+        try await db.enqueue([first, next])
+        service.steps = [.failed, .needRaw, .needRaw, .ready]
+        await #expect(throws: ImportFailure.self) {
+            try await importer().run(source: nil, recovery: .cancel) { _ in }
+        }
+        #expect(try await db.pending().map(\.id) == [next.id])
+        #expect(try await db.processed().isEmpty)
+        _ = try await importer().run(source: Card()) { _ in }
+        #expect(service.events.filter { $0 == "cancelled" }.count == 1)
+        #expect(library.dates.count == 1)
     }
 
-    @Test func editFailuresIdentifyThePhotoAndLimitTheIssueList() async throws {
-        let camera = Camera((1...12).map { file("shot\($0).ARW", nil) })
-        let history = try ImportHistory()
-        let importer = CameraImport(processor: Processor(failDevelop: true), destination: Library(), history: history)
-        let result = try await importer.run(source: camera) { _ in }
-        #expect(result.failed == 12)
-        #expect(result.issues.count == 10)
-        #expect(result.issues.allSatisfy { $0.contains("Editing") && $0.contains(".ARW") })
-        #expect(result.firstError?.contains(Failure.unreadable.localizedDescription) == true)
-        #expect(try await history.processed().isEmpty)
+    @Test func refusesUnrelatedStoragePathsAndBrokenResults() async throws {
+        defer { clean() }
+        service.steps = [.wrongPath, .ready]
+        let card = Card()
+        await #expect(throws: PhotoServiceError.self) { try await importer().run(source: card) { _ in } }
+        #expect(card.downloads.isEmpty)
+        service.brokenJPEG = true
+        await #expect(throws: (any Error).self) { try await importer().run(source: nil) { _ in } }
+        #expect(library.dates.isEmpty && !service.events.contains("saved"))
+        #expect(try await history().processed().isEmpty)
     }
 }
 
-private enum Failure: Error { case unreadable, save }
+private func file(_ name: String, _ time: TimeInterval?, folder: String = "100MSDCF") -> CameraFile {
+    CameraFile(id: "\(folder)/\(name)", name: name, folder: folder, byteCount: 123,
+               capturedAt: time.map(Date.init(timeIntervalSince1970:)))
+}
 
 @MainActor
-private final class Camera: CameraSource {
-    let files: [CameraFile]
-    var previews: [String] = []
-    var downloads: [String] = []
+private final class Card: CameraSource {
+    var files = [file("first.ARW", 10), file("first.JPG", 10), file("winner.DNG", 9), file("winner.JPG", 9)]
+    var downloads = [String]()
     var disconnects = 0
 
-    init(_ files: [CameraFile]) { self.files = files }
-
     func connect(skippingMetadataFor _: Set<String>) async throws -> CameraCatalog {
-        CameraCatalog(name: "Test camera", files: files)
+        CameraCatalog(name: "Test card", files: files)
     }
+
     func disconnect() { disconnects += 1 }
 
     func preview(_ file: CameraFile, to directory: URL) async throws -> URL? {
-        previews.append(file.name)
-        return directory.appendingPathComponent(file.name)
+        #expect(file.fileExtension == "jpg")
+        return Bundle.main.url(forResource: "Sailboat", withExtension: "jpg")
     }
 
     func download(_ file: CameraFile, to directory: URL) async throws -> URL {
         downloads.append(file.name)
-        return directory.appendingPathComponent(file.name)
+        let url = directory.appendingPathComponent(file.name)
+        try Data(repeating: 42, count: 123).write(to: url)
+        return url
     }
 }
 
-private struct Processor: ImageProcessing {
-    var scores: [String: Double] = [:]
-    var unreadable: String?
-    var failDevelop = false
+private enum SaveError: Error { case denied }
 
-    func analyze(_ url: URL) async throws -> PhotoAnalysis {
-        let name = url.lastPathComponent
-        if name == unreadable { throw Failure.unreadable }
-        return PhotoAnalysis(score: scores[name] ?? 0.5, isUtility: name == "utility.jpg",
-                             thumbnail: Data(), usedFallback: false)
-    }
+@MainActor
+private final class Library: PhotoDestination {
+    var dates = [Date?]()
+    var fail = false
+    var cancelAfterSave = false
 
-    func develop(_ url: URL, to destination: URL) async throws {
-        if failDevelop { throw Failure.unreadable }
-        // Pass the identity of the developed file through to the fake library.
-        try Data(url.lastPathComponent.utf8).write(to: destination)
+    func prepare() async throws {}
+    func save(_ jpeg: URL, capturedAt: Date?) async throws {
+        if fail { throw SaveError.denied }
+        dates.append(capturedAt)
+        if cancelAfterSave { withUnsafeCurrentTask { $0?.cancel() } }
     }
 }
 
 @MainActor
-private final class Library: PhotoDestination {
-    var saved: [String] = []
-    var dates: [Date?] = []
-    var cancelAfterSave = false
-    var failSave = false
+private final class Server: PhotoService {
+    enum Step { case previews, selecting, needRaw, received, developing, ready, failed, saved, wrongPath }
+    let userID = UUID()
+    var steps: [Step] = [.selecting, .needRaw, .received, .developing, .ready]
+    var jobs = [UUID]()
+    var events = [String]()
+    var formats = [String]()
+    var previews = [Int]()
+    var rawPaths = [String]()
+    var offline = false
+    var dropPreview = false
+    var dropRaw = false
+    var dropReceipt = false
+    var brokenJPEG = false
+    var onReceipt: (() async throws -> Void)?
 
-    func prepare() async throws {}
-    func save(_ jpeg: URL, capturedAt: Date?) async throws {
-        if failSave { throw Failure.save }
-        saved.append(try String(contentsOf: jpeg, encoding: .utf8))
-        dates.append(capturedAt)
-        if cancelAfterSave { withUnsafeCurrentTask { $0?.cancel() } }
+    func begin(job: UUID, formats: [String]) async throws -> PhotoStatus {
+        jobs.append(job)
+        events.append("begin")
+        if offline { throw URLError(.notConnectedToInternet) }
+        self.formats = formats
+        return PhotoStatus(stage: .previews, missing: Array(formats.indices))
+    }
+
+    func status(job: UUID) async throws -> PhotoStatus {
+        events.append("status")
+        let prefix = "\(userID)/\(job)/".lowercased()
+        guard !steps.isEmpty else { throw PhotoServiceError.invalidResponse }
+        switch steps.removeFirst() {
+        case .previews: return PhotoStatus(stage: .previews, missing: [1])
+        case .selecting: return PhotoStatus(stage: .selecting)
+        case .needRaw: return PhotoStatus(stage: .needRaw, pick: 1, raw: prefix + "raw/1.dng")
+        case .wrongPath: return PhotoStatus(stage: .needRaw, pick: 1, raw: prefix + "raw/0.arw")
+        case .received: return PhotoStatus(stage: .needRaw, pick: 1)
+        case .developing: return PhotoStatus(stage: .developing, pick: 1, detail: "Reviewing proof")
+        case .ready: return PhotoStatus(stage: .ready, pick: 1, result: prefix + "result.jpg")
+        case .failed: return PhotoStatus(stage: .failed, detail: "Server failed")
+        case .saved: return PhotoStatus(stage: .saved, pick: 1)
+        }
+    }
+
+    func uploadPreview(_ data: Data, job: UUID, index: Int) async throws {
+        events.append("preview\(index)")
+        previews.append(index)
+        #expect(data.starts(with: [0xff, 0xd8]) && data.count <= 2_097_152)
+        if index == 0, dropPreview { throw URLError(.networkConnectionLost) }
+    }
+
+    func uploadRAW(_ url: URL, path: String) async throws {
+        events.append("raw")
+        rawPaths.append(path)
+        #expect(url.lastPathComponent == "winner.DNG")
+        if dropRaw { throw URLError(.timedOut) }
+    }
+
+    func download(path: String, to: URL) async throws {
+        events.append("download")
+        if brokenJPEG { try Data("bad".utf8).write(to: to); return }
+        let sample = try #require(Bundle.main.url(forResource: "Sailboat", withExtension: "jpg"))
+        try FileManager.default.copyItem(at: sample, to: to)
+    }
+
+    func action(job: UUID, action: PhotoAction) async throws -> PhotoStatus {
+        events.append(action.rawValue)
+        switch action {
+        case .saved:
+            try await onReceipt?()
+            if dropReceipt { throw URLError(.networkConnectionLost) }
+            return PhotoStatus(stage: .saved)
+        case .retry: return PhotoStatus(stage: .rejected)
+        case .cancelled: return PhotoStatus(stage: .cancelled)
+        }
     }
 }

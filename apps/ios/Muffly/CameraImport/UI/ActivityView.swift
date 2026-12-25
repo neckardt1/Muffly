@@ -35,7 +35,6 @@ struct ActivityView: View {
             let time = last.formatted(date: .omitted, time: .standard)
             lines.append("\(name) · \(model.cameraFolder.availability.label) · Last check \(time)")
         }
-        lines.append(contentsOf: model.progress.issues)
         lines.append(model.activity.report)
         return lines.joined(separator: "\n")
     }
@@ -52,16 +51,6 @@ struct ActivityView: View {
                     }
                 } footer: {
                     Text("Includes file names and errors from this session. No images are copied.")
-                }
-                if !model.progress.issues.isEmpty {
-                    Section("Failed files · \(model.progress.failed)") {
-                        ForEach(model.progress.issues.indices, id: \.self) { index in
-                            Text(model.progress.issues[index]).font(.subheadline).textSelection(.enabled)
-                        }
-                        if model.progress.failed > model.progress.issues.count {
-                            Text("Showing the first \(model.progress.issues.count) failures.").foregroundStyle(.secondary)
-                        }
-                    }
                 }
                 Section("Latest events") {
                     ForEach(model.activity.events.reversed()) { event in

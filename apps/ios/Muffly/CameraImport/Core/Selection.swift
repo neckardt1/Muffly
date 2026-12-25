@@ -1,12 +1,12 @@
 import Foundation
 
 /// The camera may expose both DSC01234.ARW and DSC01234.JPG for a single shutter press.
-struct Shot {
+struct Shot: Codable, Sendable {
     let original: CameraFile
     let companion: CameraFile?
 
     var ids: [String] { [original.id] + [companion?.id].compactMap { $0 } }
-    private var date: Date? { original.capturedAt ?? companion?.capturedAt }
+    var date: Date? { original.capturedAt ?? companion?.capturedAt }
 
     private struct Stem: Hashable {
         let folder: String
@@ -29,7 +29,7 @@ struct Shot {
             if raws.count == 1, pictures.count == 1 {
                 return [Shot(original: raws[0], companion: pictures[0])]
             }
-            return group.map { Shot(original: $0, companion: nil) }
+            return raws.map { Shot(original: $0, companion: nil) }
         }
 
         // A RAW and its JPEG count as one reviewed shot, even if only one ID is known.
@@ -47,7 +47,8 @@ struct Shot {
         var groups = [[Shot]]()
         var start: Date?
         for shot in shots {
-            if let start, let date = shot.date, start.timeIntervalSince(date) <= 3 {
+            if let start, let date = shot.date, start.timeIntervalSince(date) <= 3,
+               groups[groups.count - 1].count < 20 {
                 groups[groups.count - 1].append(shot)
             } else {
                 groups.append([shot])

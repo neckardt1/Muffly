@@ -27,9 +27,10 @@ struct CameraSetupView: View {
                     }
                 }
                 Section("How Muffly picks photos") {
-                    Text("Muffly scores shots on your iPhone and picks one from each three-second burst. It skips very low scores and favors non-utility images.")
-                    Text("ARW and DNG files take priority over matching JPEGs. JPEG and HEIF photos work on their own. The camera originals stay untouched.")
-                    Text("The first import checks the whole card. Muffly remembers reviewed files, including shots it skipped.")
+                    Text("Shoot ARW or DNG. A matching JPEG helps Muffly make a preview. Standalone JPEGs are skipped.")
+                    Text("Each burst covers up to three seconds and 20 shots. Codex sees small previews without camera metadata. Only the chosen RAW, with its metadata, goes to the server for editing in darktable.")
+                    Text("Muffly saves the returned JPEG with its capture date. After a save or rejection the server clears the files. Your camera originals stay untouched.")
+                    Text("Offline work stays queued under your account. Reopen Muffly to resume. Keep the card connected until the selected RAW has been sent.")
                 }
             }
             .navigationTitle("Camera setup")

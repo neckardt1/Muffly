@@ -1,0 +1,152 @@
+import Foundation
+import Testing
+@testable import Muffly
+
+private let owner = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+private let burst = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+private let object = "\(owner)/\(burst)"
+private let jpeg = Data([0xff, 0xd8, 0xff, 0xd9])
+
+@MainActor
+struct PhotoServiceTests {
+    let job = UUID(uuidString: burst)!
+
+    private func service(token: @escaping @MainActor (Bool) -> String = { _ in "test" }) -> SupabasePhotoService {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [PhotoProtocol.self]
+        return SupabasePhotoService(userID: UUID(uuidString: owner)!, session: URLSession(configuration: config),
+                                    token: token)
+    }
+
+    @Test func sendsOnlyJobAndFormatsThenRefreshesExpiredSessionOnce() async throws {
+        var calls = [Bool]()
+        let client = service { force in
+            calls.append(force)
+            return force ? "test" : "expired"
+        }
+        let status = try await client.begin(job: job, formats: ["arw", "dng"])
+        #expect(calls == [false, true])
+        #expect(status.stage == .previews)
+        #expect(status.missing == [1])
+    }
+
+    @Test func usesPrivateBucketAndAuthenticatedResult() async throws {
+        let client = service()
+        try await client.uploadPreview(jpeg, job: job, index: 1)
+        let status = try await client.status(job: job)
+        #expect(status.stage == .needRaw)
+        #expect(status.pick == 1)
+        let file = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        try Data("raw bytes".utf8).write(to: file)
+        try await client.uploadRAW(file, path: #require(status.raw))
+        try await client.download(path: "\(object)/result.jpg", to: file)
+        #expect(try Data(contentsOf: file) == jpeg)
+        let saved = try await client.action(job: job, action: .saved)
+        #expect(saved.stage == .saved)
+    }
+
+    @Test func rejectsUnexpectedPathsAndSizesBeforeRequestingToken() async throws {
+        let client = service { _ in Issue.record("Unexpected request"); return "test" }
+        let file = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        try Data([0]).write(to: file)
+        for path in ["\(burst)/\(owner)/raw/0.arw", "\(object)/raw/../0.arw", "\(object)/raw/20.dng"] {
+            await #expect(throws: PhotoServiceError.self) { try await client.uploadRAW(file, path: path) }
+        }
+        await #expect(throws: PhotoServiceError.self) {
+            try await client.download(path: "\(burst)/\(owner)/result.jpg", to: file)
+        }
+        await #expect(throws: PhotoServiceError.self) {
+            try await client.uploadPreview(Data(count: 2_097_153), job: job, index: 0)
+        }
+        await #expect(throws: PhotoServiceError.self) { try await client.begin(job: job, formats: ["jpeg"]) }
+    }
+
+    @Test func refusesRedirectsForPrivateUploads() async throws {
+        let client = service { _ in "redirect" }
+        do {
+            try await client.uploadPreview(jpeg, job: job, index: 1)
+            Issue.record("A photo upload followed a redirect")
+        } catch PhotoServiceError.http(307) {}
+    }
+
+    @Test func conflictsReturnToQueueWithoutReplayingBytesOrExposingServerText() async throws {
+        var requests = 0
+        let client = service { _ in requests += 1; return "duplicate" }
+        do {
+            try await client.uploadPreview(jpeg, job: job, index: 1)
+            Issue.record("Expected a conflict")
+        } catch let error as PhotoServiceError {
+            #expect(error.retryable)
+            #expect(!error.localizedDescription.contains("private"))
+        }
+        #expect(requests == 1)
+    }
+}
+
+private final class PhotoProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        func respond(_ code: Int, _ json: String = "{}", image: Data? = nil) {
+            let type = image == nil ? "application/json" : "image/jpeg"
+            let response = HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: nil,
+                                           headerFields: ["Content-Type": type])!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: image ?? Data(json.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+        }
+
+        guard request.value(forHTTPHeaderField: "apikey") == PhotoProject.key,
+              request.value(forHTTPHeaderField: "x-upsert") == nil else { return respond(403) }
+        switch request.value(forHTTPHeaderField: "Authorization") {
+        case "Bearer expired": return respond(401)
+        case "Bearer duplicate": return respond(400, #"{"statusCode":"409","message":"private"}"#)
+        case "Bearer redirect":
+            let url = URL(string: "https://other.invalid/upload")!
+            if request.url == url { return respond(200) }
+            let response = HTTPURLResponse(url: request.url!, statusCode: 307, httpVersion: nil,
+                                           headerFields: ["Location": url.absoluteString])!
+            client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: url), redirectResponse: response)
+            return respond(307)
+        case "Bearer test": break
+        default: return respond(403)
+        }
+        switch (request.httpMethod, request.url?.path) {
+        case ("POST", "/rest/v1/rpc/photo_begin") where matches(["p_job": burst, "p_formats": ["arw", "dng"]]):
+            respond(200, #"{"stage":"previews","missing":[1]}"#)
+        case ("POST", "/rest/v1/rpc/photo_status") where matches(["p_job": burst]):
+            respond(200, #"{"stage":"need_raw","missing":[],"pick":1,"raw":"\#(object)/raw/1.dng"}"#)
+        case ("POST", "/rest/v1/rpc/photo_action") where matches(["p_job": burst, "p_action": "saved"]):
+            respond(200, #"{"stage":"saved","missing":[]}"#)
+        case ("POST", "/storage/v1/object/photos/\(object)/preview/1.jpg")
+            where request.value(forHTTPHeaderField: "Content-Type") == "image/jpeg" && body() == jpeg:
+            respond(200)
+        case ("POST", "/storage/v1/object/photos/\(object)/raw/1.dng")
+            where request.value(forHTTPHeaderField: "Content-Type") == "application/octet-stream":
+            respond(200)
+        case ("GET", "/storage/v1/object/authenticated/photos/\(object)/result.jpg"):
+            respond(200, image: jpeg)
+        default:
+            respond(422)
+        }
+    }
+
+    private func matches(_ expected: NSDictionary) -> Bool {
+        guard request.value(forHTTPHeaderField: "Content-Type") == "application/json",
+              let fields = try? JSONSerialization.jsonObject(with: body()) as? NSDictionary else { return false }
+        return fields == expected
+    }
+
+    private func body() -> Data {
+        guard let stream = request.httpBodyStream else { return request.httpBody ?? Data() }
+        stream.open()
+        defer { stream.close() }
+        var buffer = [UInt8](repeating: 0, count: 1024)
+        let count = stream.read(&buffer, maxLength: buffer.count)
+        return Data(buffer.prefix(max(0, count)))
+    }
+}

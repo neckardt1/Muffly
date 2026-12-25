@@ -1,7 +1,3 @@
 # Photography worker
 
-Planned Linux worker for [Muffly on iOS](../../apps/ios/). Codex will select
-finalists from small JPEG previews, then direct darktable edits on just the
-selected RAWs. The phone will queue uploads while offline and save the returned JPEGs.
-
-No worker is deployed yet. The current iOS app processes photos on-device.
+The Linux worker and its [private photo API](../../apps/backend/photos/README.md) live together under `apps/backend/photos`. [Muffly for iPhone](../../apps/ios/) sends previews for selection, uploads the chosen RAW and saves the returned JPEG to Photos.
