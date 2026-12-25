@@ -10,6 +10,7 @@ struct MufflyIntro: View {
     @State private var muted = false
     @State private var player: AVAudioPlayer?
     @State private var previousAudio: (AVAudioSession.Category, AVAudioSession.Mode, AVAudioSession.CategoryOptions)?
+    var audioInUse: () -> Bool = { false }
     let finish: () -> Void
 
     static func shouldPlay() -> Bool {
@@ -59,12 +60,14 @@ struct MufflyIntro: View {
     private func playCue() {
         let session = AVAudioSession.sharedInstance()
         guard let url = Bundle.main.url(forResource: "MufflyIntro", withExtension: "m4a") else { return }
-        let previous = (session.category, session.mode, session.categoryOptions)
         do {
-            // Use media volume even in Silent Mode, without pausing other apps.
-            try session.setCategory(.playback, mode: .default, options: .mixWithOthers)
-            previousAudio = previous
-            try session.setActive(true)
+            // A playing audiobook already owns a playback session. Leave it running.
+            if !audioInUse() {
+                let previous = (session.category, session.mode, session.categoryOptions)
+                try session.setCategory(.playback, mode: .default, options: .mixWithOthers)
+                previousAudio = previous
+                try session.setActive(true)
+            }
             let cue = try AVAudioPlayer(contentsOf: url)
             cue.volume = muted ? 0 : 1
             player = cue
@@ -79,6 +82,7 @@ struct MufflyIntro: View {
         player = nil
         guard let (category, mode, options) = previousAudio else { return }
         previousAudio = nil
+        guard !audioInUse() else { return }
         let session = AVAudioSession.sharedInstance()
         try? session.setActive(false, options: .notifyOthersOnDeactivation)
         try? session.setCategory(category, mode: mode, options: options)
