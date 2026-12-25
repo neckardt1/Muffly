@@ -11,7 +11,7 @@ import { checkNewCardIntervals } from "./hosted-scenarios/review-intervals.mjs";
 
 const migrations = new URL("../../backend/supabase/migrations/", import.meta.url);
 const studyRpcs = new Set(["recall_feedback","recall_learning_round","recall_set_new_limit","recall_study_home","recall_start_study_set","recall_study_manifest","recall_card_categories","recall_release_study_set"]);
-const userRpcs = new Set([...studyRpcs,"recall_action_queue","recall_latest_round", "recall_open_round", "recall_finish_round",
+const userRpcs = new Set([...studyRpcs,"tasks_read","tasks_change","recall_action_queue","recall_latest_round", "recall_open_round", "recall_finish_round",
   "recall_browse_cards", "recall_round_preview", "recall_set_cards_active", "recall_record_action", "recall_check_in", "recall_due", "recall_opportunities"]);
 
 export async function bootstrap(db, stopBefore) {
@@ -173,8 +173,8 @@ async function checkLateAnswer(db, finishFirst) {
   }
 }
 
-export async function openBrowser(browser, origin, remote, db, owner, fault = {}) {
-  const context = await browser.newContext();
+export async function openBrowser(browser, origin, remote, db, owner, fault = {}, start = "/recall/") {
+  const context = await browser.newContext({serviceWorkers:"block"});
   const token = randomUUID();
   await context.addInitScript(({ key, owner, token }) => {
     localStorage.setItem(key, JSON.stringify({ access_token: token, refresh_token: "synthetic",
@@ -224,7 +224,7 @@ export async function openBrowser(browser, origin, remote, db, owner, fault = {}
         fault.finished = args.p_round_id ?? args.p_id;
       }
       let result = rows;
-      if (["recall_learning_round","recall_set_new_limit","recall_record_action","recall_set_cards_active","recall_study_home","recall_start_study_set","recall_release_study_set","recall_card_categories"].includes(name)) result = rows[0][name];
+      if (["tasks_read","tasks_change","recall_learning_round","recall_set_new_limit","recall_record_action","recall_set_cards_active","recall_study_home","recall_start_study_set","recall_release_study_set","recall_card_categories"].includes(name)) result = rows[0][name];
       if (req.headers().accept?.includes("vnd.pgrst.object")) {
         assert.equal(rows.length, 1);
         result = rows[0];
@@ -237,7 +237,7 @@ export async function openBrowser(browser, origin, remote, db, owner, fault = {}
   });
   const page = await context.newPage();
   page.setDefaultTimeout(12000);
-  await page.goto(origin + "/recall/");
+  await page.goto(origin + start);
   return { context, page };
 }
 
