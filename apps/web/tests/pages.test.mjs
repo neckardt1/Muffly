@@ -95,7 +95,7 @@ async function assertOwnerValuesAbsent(out, values) {
   }
 }
 
-test("Pages serves one routed app and a separate OAuth consent document at both bases", async t => {
+test("Pages serves the app and separate OAuth consent on the custom domain and both project paths", async t => {
   const tmp = await mkdtemp(join(tmpdir(), "neckardtapps-practice-"));
   let files;
   try {
@@ -127,7 +127,7 @@ test("Pages serves one routed app and a separate OAuth consent document at both 
     await t.test("Automatic subscriptions deliver the selected scope across mobile reviews and stop on revocation", {
       skip: !process.env.CHROME_BIN && !process.env.GITHUB_ACTIONS
     }, () => checkAutomaticRounds(origin, fixture.NECKARDT_APPS_SUPABASE_URL));
-    for (const base of ["/", "/NeckardtApps/"]) {
+    for (const base of ["/", "/Muffly/", "/NeckardtApps/"]) {
       for (const path of ["", "index.html", "recall/", "recall/index.html", "oauth/consent/", "oauth/consent/index.html"]) {
         const kind = path.startsWith("oauth/") ? "consent" : "apps";
         const query = kind === "consent" ? "?authorization_id=t6iubjdnqfkp4d4odxwleypuhprekmuh" : "";

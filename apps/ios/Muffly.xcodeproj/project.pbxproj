@@ -1,0 +1,249 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXContainerItemProxy section */
+		38CA3C485B8D839D00000001 = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 38CA3C485B8D839D00000002;
+			proxyType = 1;
+			remoteGlobalIDString = 38CA3C485B8D839D00000003;
+			remoteInfo = Muffly;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		38CA3C485B8D839D00000004 /* Muffly.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Muffly.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		38CA3C485B8D839D00000005 /* MufflyTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MufflyTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		38CA3C485B8D839D00000006 /* Muffly */ = {isa = PBXFileSystemSynchronizedRootGroup; path = Muffly; sourceTree = "<group>"; };
+		38CA3C485B8D839D00000007 /* MufflyTests */ = {isa = PBXFileSystemSynchronizedRootGroup; path = MufflyTests; sourceTree = "<group>"; };
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		38CA3C485B8D839D00000008 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		38CA3C485B8D839D00000009 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		38CA3C485B8D839D00000010 = {
+			isa = PBXGroup;
+			children = (
+				38CA3C485B8D839D00000006 /* Muffly */,
+				38CA3C485B8D839D00000007 /* MufflyTests */,
+				38CA3C485B8D839D00000011 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		38CA3C485B8D839D00000011 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				38CA3C485B8D839D00000004 /* Muffly.app */,
+				38CA3C485B8D839D00000005 /* MufflyTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		38CA3C485B8D839D00000003 /* Muffly */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 38CA3C485B8D839D00000012;
+			buildPhases = (
+				38CA3C485B8D839D00000013 /* Sources */,
+				38CA3C485B8D839D00000008 /* Frameworks */,
+				38CA3C485B8D839D00000014 /* Resources */,
+			);
+			buildRules = ();
+			dependencies = ();
+			fileSystemSynchronizedGroups = (38CA3C485B8D839D00000006 /* Muffly */,);
+			name = Muffly;
+			productName = Muffly;
+			productReference = 38CA3C485B8D839D00000004 /* Muffly.app */;
+			productType = "com.apple.product-type.application";
+		};
+		38CA3C485B8D839D00000015 /* MufflyTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 38CA3C485B8D839D00000016;
+			buildPhases = (
+				38CA3C485B8D839D00000017 /* Sources */,
+				38CA3C485B8D839D00000009 /* Frameworks */,
+				38CA3C485B8D839D00000018 /* Resources */,
+			);
+			buildRules = ();
+			dependencies = (38CA3C485B8D839D00000019,);
+			fileSystemSynchronizedGroups = (38CA3C485B8D839D00000007 /* MufflyTests */,);
+			name = MufflyTests;
+			productName = MufflyTests;
+			productReference = 38CA3C485B8D839D00000005 /* MufflyTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		38CA3C485B8D839D00000002 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1630;
+				LastUpgradeCheck = 1630;
+				TargetAttributes = {
+					38CA3C485B8D839D00000003 = {CreatedOnToolsVersion = 16.3; };
+					38CA3C485B8D839D00000015 = {CreatedOnToolsVersion = 16.3; TestTargetID = 38CA3C485B8D839D00000003; };
+				};
+			};
+			buildConfigurationList = 38CA3C485B8D839D00000020;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (en, Base,);
+			mainGroup = 38CA3C485B8D839D00000010;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 38CA3C485B8D839D00000011;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				38CA3C485B8D839D00000003 /* Muffly */,
+				38CA3C485B8D839D00000015 /* MufflyTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		38CA3C485B8D839D00000014 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		38CA3C485B8D839D00000018 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		38CA3C485B8D839D00000013 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		38CA3C485B8D839D00000017 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		38CA3C485B8D839D00000019 = {isa = PBXTargetDependency; target = 38CA3C485B8D839D00000003; targetProxy = 38CA3C485B8D839D00000001; };
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		38CA3C485B8D839D00000021 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_STYLE = Automatic;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_TESTABILITY = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		38CA3C485B8D839D00000022 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_STYLE = Automatic;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		38CA3C485B8D839D00000023 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_NSCameraUsageDescription = "Muffly imports pictures from your connected USB camera.";
+				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "Muffly saves the best shots as edited JPEGs in Photos.";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.neckardt.Muffly;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTS_MACCATALYST = NO;
+			};
+			name = Debug;
+		};
+		38CA3C485B8D839D00000025 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = com.neckardt.MufflyTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Muffly.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Muffly";
+			};
+			name = Debug;
+		};
+		38CA3C485B8D839D00000024 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_NSCameraUsageDescription = "Muffly imports pictures from your connected USB camera.";
+				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "Muffly saves the best shots as edited JPEGs in Photos.";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.neckardt.Muffly;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTS_MACCATALYST = NO;
+			};
+			name = Release;
+		};
+		38CA3C485B8D839D00000026 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = com.neckardt.MufflyTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Muffly.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Muffly";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		38CA3C485B8D839D00000020 /* Project */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (38CA3C485B8D839D00000021, 38CA3C485B8D839D00000022,);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		38CA3C485B8D839D00000012 /* Muffly */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (38CA3C485B8D839D00000023, 38CA3C485B8D839D00000024,);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		38CA3C485B8D839D00000016 /* MufflyTests */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (38CA3C485B8D839D00000025, 38CA3C485B8D839D00000026,);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 38CA3C485B8D839D00000002 /* Project object */;
+}
