@@ -32,7 +32,6 @@ struct MufflyShell: View {
     }
 
     @Environment(\.scenePhase) private var phase
-    @Environment(\.scenePhase) private var phase
     @State private var account = PhotoAccount()
     @State private var practice: PracticeStore?
     @State private var listener: ListeningPlayer?
