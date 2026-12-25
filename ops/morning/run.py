@@ -20,10 +20,12 @@ def capture():
         raise ValueError("Missing member")
     env = dict(os.environ, PGHOST=cfg["host"], PGUSER=cfg["user"], PGPORT=str(cfg["port"]),
                PGDATABASE=cfg["database"], PGPASSFILE=cfg["passfile"], PGSSLMODE="verify-full",
-               PGSSLROOTCERT=str(STATE / "root.crt"),
-               PGOPTIONS=f"-c default_transaction_read_only=on -c morning.member={member}")
-    result = subprocess.run(["psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-f", HERE / "masked.sql"],
-                            env=env, check=True, capture_output=True, timeout=30)
+               PGSSLROOTCERT=str(STATE / "root.crt"))
+    # Session poolers can drop PGOPTIONS. Pin both settings in one transaction.
+    sql = "begin read only;\nset local morning.member = :'member';\n"
+    sql += (HERE / "masked.sql").read_text() + "\nrollback;\n"
+    result = subprocess.run(["psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-v", f"member={member}"],
+                            input=sql, text=True, env=env, check=True, capture_output=True, timeout=30)
     classes = json.loads(result.stdout)
     if not isinstance(classes, list) or any(c not in ("focus", "today", "quiet", "other") for c in classes):
         raise ValueError("No unique Household membership")
