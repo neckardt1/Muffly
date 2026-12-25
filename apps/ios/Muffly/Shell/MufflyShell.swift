@@ -1,7 +1,7 @@
 import SwiftUI
 
 private enum Module: String, CaseIterable {
-    case tasks = "Tasks", habits = "Habits", photos = "Photos", books = "Audiobooks", sites = "Sites", account = "Account"
+    case tasks = "Tasks", habits = "Habits", photos = "Photos", books = "Audiobooks", nounly = "Nounly", sites = "Sites", account = "Account"
 
     var icon: String {
         switch self {
@@ -9,6 +9,7 @@ private enum Module: String, CaseIterable {
         case .habits: "rectangle.on.rectangle"
         case .photos: "camera"
         case .books: "headphones"
+        case .nounly: "text.book.closed"
         case .sites: "globe"
         case .account: "person.crop.circle"
         }
@@ -20,6 +21,7 @@ private enum Module: String, CaseIterable {
         case .habits: .green
         case .photos: .orange
         case .books: .purple
+        case .nounly: .indigo
         case .sites: .teal
         case .account: .secondary
         }
@@ -198,6 +200,7 @@ struct MufflyShell: View {
         Section("Library") {
             row("Photos", Module.photos.icon, .orange, camera?.title) { center(.photos) }
             row("Audiobooks", Module.books.icon, .purple, data.books.map { "\($0.count)" }) { center(.books) }
+            row("Nounly", Module.nounly.icon, .indigo) { nounly() }
             row("Sites", Module.sites.icon, .teal, data.sites.map { "\($0.count)" }) { center(.sites) }
         }
     }
@@ -262,6 +265,8 @@ struct MufflyShell: View {
                     }
                 }
             }
+        case .nounly:
+            Section { row("Practice nouns", app.icon, app.color) { nounly() } }
         case .sites:
             Section {
                 row("All private sites", app.icon, app.color, data.sites.map { "\($0.count)" }) { web(app, "/sites/") }
@@ -315,6 +320,12 @@ struct MufflyShell: View {
         if app != .account { current = app }
         pages[app] = Page(path: path)
         screen = .work(app)
+    }
+
+    private func nounly() {
+        current = .nounly
+        if pages[.nounly] != nil { screen = .work(.nounly) }
+        else { web(.nounly, "/nounly/") }
     }
 
     private func study(_ id: UUID? = nil) {
@@ -372,6 +383,7 @@ struct MufflyShell: View {
                     Button {
                         showApps = false
                         current = app
+                        if app == .nounly && account.userID != nil { nounly(); return }
                         if app == .habits && practice != nil { screen = .practice; return }
                         screen = pages[app] != nil || (app == .books && listener != nil) || (app == .photos && camera != nil) ? .work(app) : .commands(app)
                     } label: {

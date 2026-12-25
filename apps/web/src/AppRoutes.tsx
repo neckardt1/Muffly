@@ -2,6 +2,7 @@ import { lazy, Suspense, type ReactNode } from "react";
 import { Link, Route, Routes } from "react-router";
 import { SharingSettings } from "./apps/sites/SharingSettings";
 import { Sites } from "./apps/sites/Sites.tsx";
+import { Nounly } from "./apps/nounly/Nounly";
 import { Launcher } from "./shell/Launcher.tsx";
 import { Home } from "./shell/Home.tsx";
 
@@ -14,6 +15,8 @@ export function AppRoutes({ practice, profile }: { practice: ReactNode; profile:
     <Route path="/apps/index.html?" element={<Launcher />} />
     <Route path="/recall/index.html?" element={practice} />
     <Route path="/audiobooks/index.html?" element={<Suspense fallback={<p role="status">Loading Audiobooks…</p>}><Audiobooks /></Suspense>} />
+    <Route path="/nounly/index.html?" element={<Nounly />} />
+    <Route path="/sites/nounly-practice-v3" element={<Nounly />} />
     <Route path="/tasks/index.html?" element={<Suspense fallback={<p role="status">Loading Tasks…</p>}><Tasks /></Suspense>} />
     <Route path="/profile" element={profile} />
     <Route path="/settings/sharing" element={<SharingSettings />} />

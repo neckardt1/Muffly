@@ -5,7 +5,7 @@ import Testing
 struct CommandTests {
     @Test func trustedOriginsAndFrames() {
         let project = PhotoProject.url.absoluteString
-        for path in ["/tasks/", "/recall/?view=browse", "/audiobooks/", "/sites/demo", "/settings/sharing", "/profile"] {
+        for path in ["/tasks/", "/recall/?view=browse", "/audiobooks/", "/nounly/", "/sites/demo", "/settings/sharing", "/profile"] {
             let entry = ModuleSite.entry(path)
             #expect(ModuleSite.trusted(entry))
             #expect(entry.fragment == "pages:" + path)

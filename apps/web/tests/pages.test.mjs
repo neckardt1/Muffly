@@ -1,3 +1,4 @@
+import { checkNounly } from "./nounly-browser.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createHash } from "node:crypto";
@@ -113,6 +114,9 @@ test("Pages serves the app and separate OAuth consent on the custom domain and b
     const entries = new Set(), pages = [];
     let origin;
     ({ files, origin } = await servePages(out));
+    await t.test("Nounly requires a signed-in viewer and the reviewed private quiz", {
+      skip: !process.env.CHROME_BIN && !process.env.GITHUB_ACTIONS
+    }, () => checkNounly(origin, fixture.NECKARDT_APPS_SUPABASE_URL));
     await t.test("Muffly commands and native token rotation work without browser sign-in", {
       skip: !process.env.CHROME_BIN && !process.env.GITHUB_ACTIONS
     }, () => checkMuffly(origin, fixture.NECKARDT_APPS_SUPABASE_URL));
