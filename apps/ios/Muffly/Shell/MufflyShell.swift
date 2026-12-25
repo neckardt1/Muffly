@@ -41,6 +41,7 @@ struct MufflyShell: View {
     @State private var replayingIntro = false
     @State private var account = PhotoAccount()
     @State private var practice: PracticeStore?
+    @State private var offlineShelf: BookShelf?
     @State private var listener: ListeningPlayer?
     @State private var camera: ImportModel?
     @State private var photoCommand: CameraImportView.Command?
@@ -149,6 +150,7 @@ struct MufflyShell: View {
             if screen == .practice { center(.habits) }
             listener?.close()
             listener = nil
+            if offlineShelf?.api.owner != account.userID { offlineShelf = nil }
             pages.removeAll()
             data = CommandData()
             unavailable = false
@@ -158,6 +160,15 @@ struct MufflyShell: View {
                 if case .work(let app) = screen { screen = .commands(app) }
             } else {
                 camera?.accountChanged()
+            }
+        }
+        .task(id: phase == .active ? account.userID : nil) {
+            guard phase == .active, let owner = account.userID else { return }
+            let shelf = library(owner)
+            while !Task.isCancelled && shelf.api.active {
+                await shelf.refresh()
+                await shelf.saveReadyAudio()
+                try? await Task.sleep(for: .seconds(30))
             }
         }
         .task(id: account.userID) {
@@ -307,13 +318,14 @@ struct MufflyShell: View {
                 if let title = listener?.book?.title {
                     row("Resume", "play.circle", app.color, title) { screen = .work(.books) }
                 }
+                if let shelf = offlineShelf { OfflineAudio(shelf: shelf) }
                 row("Book library", app.icon, app.color, data.books.map { "\($0.count)" }) { listen() }
                 row("Add or share a book", "person.badge.plus", app.color) { web(.account, "/audiobooks/") }
             }
             if let entries = data.books, !entries.isEmpty {
                 Section("Listen") {
                     ForEach(entries, id: \.slug) { entry in
-                        row(entry.title, "play", app.color) { listen(entry.slug) }
+                        row(entry.title, "play", app.color, offlineShelf?.storage(entry.slug)) { listen(entry.slug) }
                     }
                 }
             }
@@ -441,9 +453,16 @@ struct MufflyShell: View {
         Task { await session.open(id?.uuidString.lowercased()) }
     }
 
+    private func library(_ owner: UUID) -> BookShelf {
+        if let shelf = offlineShelf, shelf.api.owner == owner { return shelf }
+        let shelf = BookShelf(api: AccountAPI(account: account, owner: owner))
+        offlineShelf = shelf
+        return shelf
+    }
+
     private func listen(_ slug: String? = nil) {
         guard let owner = account.userID else { showAccount = true; return }
-        let player = listener ?? ListeningPlayer(api: AccountAPI(account: account, owner: owner))
+        let player = listener ?? ListeningPlayer(shelf: library(owner))
         listener = player
         screen = .work(.books)
         if let slug { player.select(slug) } else { player.close() }

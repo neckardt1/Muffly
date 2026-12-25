@@ -10,11 +10,40 @@ final class BookShelf {
     var message: String?
     private var syncing = Set<String>()
     private var refreshing = false
+    private var transfers: [URL: Task<URL, Error>] = [:]
+    private(set) var offlineStatus = ""
+    private(set) var automatic: Bool
+    private(set) var savedCounts: [String: Int] = [:]
+    private var bytes: [String: Int64] = [:]
+
+    func storage(_ slug: String? = nil) -> String {
+        let size = slug.map { bytes[$0, default: 0] } ?? bytes.values.reduce(0, +)
+        return size == 0 ? "0 B" : ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
+    }
+
+    private func measure() {
+        bytes.removeAll()
+        for book in books where book.valid {
+            var count = 0
+            for i in 0..<book.count {
+                if let size = try? file(book, i).resourceValues(forKeys: [.fileSizeKey]).fileSize {
+                    bytes[book.slug, default: 0] += Int64(size)
+                    count += 1
+                }
+            }
+            savedCounts[book.slug] = count
+        }
+    }
+
+    private var verified = false
+    private var saving = false
 
     init(api: AccountAPI) {
         self.api = api
+        automatic = UserDefaults.standard.object(forKey: "Listening.auto." + api.id) as? Bool ?? true
         root = URL.applicationSupportDirectory.appending(path: "Listening/" + api.id)
         books = (try? JSONDecoder().decode([Book].self, from: Data(contentsOf: root.appending(path: "library.json")))) ?? []
+        measure()
         for book in books where book.valid {
             logs[book.slug] = try? JSONDecoder().decode(ListeningLog.self, from: Data(contentsOf: logFile(book)))
         }
@@ -46,14 +75,75 @@ final class BookShelf {
             let metadata = try await api.rpc("audiobook_editions", ["p_user": api.id])
             let editions = try JSONDecoder().decode([String: Book.Edition].self, from: metadata)
             for i in next.indices { next[i].edition = editions[next[i].slug] }
+            guard api.active else { return }
             books = next
+            measure()
+            verified = true
             try JSONEncoder().encode(books).write(to: root.appending(path: "library.json"), options: .atomic)
             message = nil
             for book in next where logs[book.slug]?.pending.isEmpty == false { await sync(book) }
         } catch { message = "Couldn’t refresh. Saved audio is still available." }
     }
 
+    func autoSave(_ enabled: Bool) {
+        automatic = enabled
+        UserDefaults.standard.set(enabled, forKey: "Listening.auto." + api.id)
+        if enabled { Task { await saveReadyAudio() } }
+    }
+
+    func saveReadyAudio() async {
+        guard verified, !saving, api.active else { return }
+        saving = true
+        defer { saving = false }
+        let editions = books.filter { $0.edition != nil }
+        let total = editions.reduce(0) { $0 + $1.count }
+        var done = 0
+        var missing: [(Book, Int)] = []
+        for book in editions {
+            var local = 0
+            for i in 0..<book.count {
+                if cached(book, i) { local += 1 } else { missing.append((book, i)) }
+            }
+            savedCounts[book.slug] = local
+            done += local
+        }
+        offlineStatus = "\(done) / \(total) files offline"
+        var failed = Set<String>()
+        var batchStart = Date()
+        for (book, index) in missing.sorted(by: { $0.1 < $1.1 }) {
+            guard automatic, api.active, !Task.isCancelled else { return }
+            // Recheck access and prioritize fresh material even during a large initial fill.
+            if Date().timeIntervalSince(batchStart) > 60 {
+                await refresh()
+                batchStart = Date()
+                if books.contains(where: { current in
+                    !editions.contains(where: { $0.slug == current.slug && $0.count == current.count }) && current.edition != nil
+                }) { return }
+            }
+            guard !failed.contains(book.slug) else { continue }
+            do {
+                _ = try await download(book, index)
+                done += 1
+                offlineStatus = "\(done) / \(total) files offline"
+            } catch CocoaError.fileWriteOutOfSpace {
+                offlineStatus += " · Storage full"
+                return
+            } catch { failed.insert(book.slug) }
+        }
+        if !failed.isEmpty { offlineStatus += " · Interrupted, will retry" }
+    }
+
     func download(_ book: Book, _ index: Int) async throws -> URL {
+        let output = file(book, index)
+        if let pending = transfers[output] { return try await pending.value }
+        let pending = Task { try await fetch(book, index) }
+        transfers[output] = pending
+        defer { transfers[output] = nil }
+        return try await pending.value
+    }
+
+    private func fetch(_ book: Book, _ index: Int) async throws -> URL {
+        guard api.active, books.contains(where: { $0.slug == book.slug }) else { throw CancellationError() }
         let output = file(book, index)
         if cached(book, index) { return output }
         let paths = try book.paths(index)
@@ -71,14 +161,27 @@ final class BookShelf {
         defer { try? handle.close() }
         for path in paths {
             let bytes = try await api.request("storage/v1/object/authenticated/audiobooks/" + path)
+            guard api.active, !Task.isCancelled, books.contains(where: { $0.slug == book.slug }) else { throw CancellationError() }
             guard !bytes.isEmpty else { throw URLError(.zeroByteResource) }
             try handle.write(contentsOf: bytes)
         }
-        if !cached(book, index) { try fm.moveItem(at: temporary, to: output) }
+        if !cached(book, index) {
+            let size = try handle.offset()
+            try fm.moveItem(at: temporary, to: output)
+            bytes[book.slug, default: 0] += Int64(size)
+            savedCounts[book.slug, default: 0] += 1
+        }
         return output
     }
 
     func removeDownloads(_ book: Book) {
+        if book.edition != nil {
+            autoSave(false)
+            for (file, task) in transfers where file.deletingLastPathComponent().path == folder(book).path { task.cancel() }
+            savedCounts[book.slug] = 0
+            offlineStatus = "Auto-save paused"
+        }
+        defer { measure() }
         do { try FileManager.default.removeItem(at: folder(book)) }
         catch { message = "Couldn’t remove saved audio." }
     }

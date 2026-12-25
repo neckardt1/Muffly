@@ -76,7 +76,7 @@ The tests use temporary storage, synthetic credentials and mocked HTTP responses
 
 ## Audiobooks
 
-Open Audiobooks → Book library, or choose a title directly. The native player stores downloads by signed-in account and keeps the last position and pending listening events on disk. Play downloads a regular book before starting. Generated editions fetch one part at a time and prefetch the next. Save up to 2h offline downloads whole parts through the two-hour boundary. Shared positions can be selected in the listening log. A seek is recorded but never advances the generation buffer by itself. The speed setting applies to all titles on this account and device.
+Open Audiobooks → Book library, or choose a title directly. The native player stores downloads by signed-in account and keeps the last position and pending listening events on disk. Play downloads a regular book before starting. Chapters are listed below playback. Auto-save defaults on for every generated book this account can access, including new audio as it arrives. The two-hour limit applies to generation only. Muffly saves while active, including over cellular. The website saves while Audiobooks is open and visible. Each resumes on refresh and reports local audio bytes separately. Downloads may pause when backgrounded, offline, or out of space. Turn off auto-save to stop filling the library. Playing still fetches the current and next file. Shared positions can be selected in the listening log. A seek is recorded but never advances the generation buffer by itself. The speed setting applies to all titles on this account and device.
 
 Use Add or share a book for the existing web upload and sharing controls. Offline copies can outlive sharing until the next successful library refresh.
 

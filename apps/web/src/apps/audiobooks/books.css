@@ -5,7 +5,7 @@
   overflow-wrap: anywhere;
   font-variant-numeric: tabular-nums;
 }
-.books h1, .books h2 { font: 600 clamp(1.6rem,6vw,2rem)/1.15 Georgia,serif; margin: 1.2rem 0; }
+.books h1, .books h2 { font: 600 clamp(1.6rem,6vw,2rem)/1.15 Georgia,serif; margin: .65rem 0; }
 .books button, .books .primary, .books summary {
   display: inline-flex;
   align-items: center;
@@ -47,18 +47,18 @@
 .books input[type=range] { margin: 0; width: 100%; height: 2.8rem; accent-color: var(--green); }
 .books .times, .books .transport { display: flex; align-items: center; justify-content: space-between; }
 .books .times { color: var(--muted); font-size: .9rem; }
-.books .transport { gap: 1.25rem; justify-content: center; margin: 1.2rem 0; }
+.books .transport { gap: 1.25rem; justify-content: center; margin: .65rem 0; }
 .books .transport .primary { min-height: 4rem; border-radius: 2rem; font-size: 1.15rem; }
 .books summary::after { content: "+"; }
 .books details[open] summary::after { content: "−"; }
 .books details { margin-bottom: .7rem; }
 .books .chapter-nav { display: flex; align-items: center; justify-content: space-between; position: relative; }
-.books .chapter-nav details { margin: 0; }
-.books .chapter-nav summary { cursor: pointer; gap: .4rem; }
-.books .chapter-list { position: absolute; inset: 100% 0 auto; z-index: 2; background: Canvas; color: CanvasText; padding: 0 1rem 1rem; max-height: 45dvh; overflow: auto; box-shadow: 0 4px 16px #0003; }
-.books .chapter-list .moment { color: inherit; }
+.books .chapter-list { position: relative; max-height: 42dvh; overflow: auto; margin-bottom: 1rem; }
+.books .chapter-list h4 { margin: .8rem 0; }
+.books .chapter-list strong { display: block; padding: .75rem 0; }
+.books .chapter-list button.moment { color: inherit; border-radius: .6rem; text-align:left; gap:.6rem; }
 .books .chapter-list small { flex: none; }
-.books .chapter-list [aria-current] { color: var(--green); font-weight: 700; }
+.books .chapter-list button.moment[aria-current] { background:var(--sage); color: var(--green); font-weight: 700; }
 .books .chapter-nav > button { padding-inline: .55rem; }
 .books .chapter-nav > button:disabled { opacity: .45; }
 .books .chapter-list .moment { justify-content: space-between; }

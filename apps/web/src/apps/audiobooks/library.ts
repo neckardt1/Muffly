@@ -55,8 +55,33 @@ export async function download(user: string, book: Book, progress: (percent: num
   await saveAudio(user, book, new Blob(parts, { type: book.mime }));
 }
 
+function stored(user:string,slug:string,index:number,size:number) {
+  window.dispatchEvent(new CustomEvent("audio-saved",{detail:{user,slug,index,size}}));
+}
+
+export async function localSizes(user:string,books:Book[],known:Map<string,number>) {
+  const cache = await audioCache(user);
+  const valid = new Set(books.map(b=>b.slug));
+  const result = new Map<string,number>();
+  for (const request of await cache.keys()) {
+    const path = new URL(request.url).pathname;
+    const [,folder,slug] = path.split("/");
+    if (folder!=="offline-audio" || !valid.has(slug)) continue;
+    // Cached files are immutable by account, slug and segment index.
+    const size = known.get(path) ?? (await (await cache.match(request))?.blob())?.size;
+    if (size !== undefined) result.set(path,size);
+  }
+  return result;
+}
+
+export function storageLabel(bytes:number) {
+  const unit = Math.min(3, Math.floor(Math.log10(Math.max(1,bytes))/3));
+  return Number((bytes / 1000**unit).toFixed(1))+" "+["B","KB","MB","GB"][unit];
+}
+
 export async function saveAudio(user: string, book: Book, blob: Blob) {
   await (await audioCache(user)).put(localPath(book), new Response(blob, {headers: {"Content-Type": book.mime}}));
+  stored(user,book.slug,-1,blob.size);
 }
 export async function audio(user: string, book: Book) {
   return (await (await audioCache(user)).match(localPath(book)))?.blob();
@@ -64,10 +89,24 @@ export async function audio(user: string, book: Book) {
 export async function removeAudio(user: string, book: Book) {
   const cache = await audioCache(user);
   await cache.delete(localPath(book));
+  stored(user,book.slug,-1,0);
   if (book.edition) await Promise.all(book.edition.segments.map((_,i) => cache.delete(localPath(book)+"/"+i)));
 }
 
-export async function segmentAudio(user: string, book: Book, index: number) {
+const transfers = new Map<string,Promise<Blob>>();
+export async function segmentAudio(user:string,book:Book,index:number,requireSave=false) {
+  const id = shelf(user)+":"+book.slug+":"+index;
+  let task = transfers.get(id);
+  if (!task) {
+    task = fetchSegment(user,book,index).finally(()=>transfers.delete(id));
+    transfers.set(id,task);
+  }
+  const blob = await task;
+  if (requireSave && !await (await audioCache(user)).match(localPath(book)+"/"+index)) throw Error("Storage full");
+  return blob;
+}
+
+async function fetchSegment(user: string, book: Book, index: number) {
   const cache = await audioCache(user);
   const key = localPath(book)+"/"+index;
   const saved = await cache.match(key);
@@ -79,7 +118,11 @@ export async function segmentAudio(user: string, book: Book, index: number) {
     blobs.push(data);
   }
   const blob = new Blob(blobs,{type:"audio/mpeg"});
-  await cache.put(key,new Response(blob));
+  if (!read<Book[]>(shelf(user),[]).some(b=>b.slug===book.slug)) throw Error("Library changed");
+  try {
+    await cache.put(key,new Response(blob));
+    stored(user,book.slug,index,blob.size);
+  } catch { /* On-demand playback can continue even when storage is full. */ }
   return blob;
 }
 
