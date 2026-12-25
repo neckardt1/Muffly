@@ -86,4 +86,25 @@ test("book audio, membership, listener attribution and offline replays", async t
   assert.equal((await sync(a)).length,2);
   assert.deepEqual(await manifest(b),{});
   await assert.rejects(heard(b,[3000]),/unavailable/);
+
+  await db.query("insert into audiobooks.partners values ($1,$2,'First'),($2,$1,'Second')",[a,b]);
+  const library = who => run(who,"select * from public.audiobook_library($1)",[who]);
+  for (const who of [a,b,c])
+    await run(who,"select public.audiobook_add($1,'New',1,'audio/mpeg',$2)",[randomUUID(),who]);
+  assert.equal((await library(c)).length,1);
+  assert.equal((await library(c))[0].household,false);
+  await db.query("insert into public.site_viewers values ($1,$2)",[slug,b]);
+  for (const who of [a,b]) {
+    const books = await library(who);
+    assert.equal(books.length,3);
+    assert.ok(books.every(row=>row.household && row.owner_id!==c));
+  }
+  assert.equal((await sync(a))[0].label,"Second");
+  await sync(a,[{at_ms:4000,seconds:45}]);
+  await sync(a,[{at_ms:3500,seconds:15}]);
+  const log = await sync(b);
+  assert.equal(log.find(row=>row.listener===a).seconds,45);
+  assert.equal(log.filter(row=>row.listener===b).length,1);
+  assert.equal(await high(),45);
+  await assert.rejects(sync(c),/unavailable/);
 });

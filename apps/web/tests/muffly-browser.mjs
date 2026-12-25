@@ -30,7 +30,7 @@ export async function checkMuffly(origin, remote) {
       tasks_read: { lists: [{ id: "private-list", kind: "private" }], tasks: [], focus: [], focusDay: "2026-01-01" },
       recall_study_home: { overall: { fresh: 0, learning: 0, longer: 0 }, categories: [], rounds: [],
         recalls: 0, actions: 0, today_recalls: 0, today_actions: 0, guided_finished_at: null, next_review_at: null },
-      audiobook_library: [{ slug: book, owner_id: owner, title: "Synthetic book", parts: 1, mime: "audio/mp4" }],
+      audiobook_library: [{ slug: book, household:true, owner_id: owner, title: "Synthetic book", parts: 1, mime: "audio/mp4" }],
       audiobook_editions: { [book]: { status: "ready", segments:
         ["Preface","Preface","Part One: Sea","Tides"].map((title,i) =>
           ({ title, seconds: [90,90,4,200][i], paths: [String(i)] })) } },
@@ -57,6 +57,15 @@ export async function checkMuffly(origin, remote) {
         assert.deepEqual(Object.keys(saved).sort(), ["dot_url", "user_id"]);
         assert.equal(saved.user_id, owner);
         rows.account_profiles.dot_url = saved.dot_url;
+      }
+      if (name === "audiobook_sync") {
+        if (request.postDataJSON().p_slug !== book) return route.fulfill({json:[],headers});
+        const {p_entries,p_user} = request.postDataJSON();
+        assert.equal(p_user,owner);
+        rows.audiobook_sync ??= [{listener:"peer",label:"Alex",seconds:35,at_ms:2000},
+          {listener:"peer",label:"Alex",seconds:80,at_ms:1000}];
+        for (const entry of p_entries) rows.audiobook_sync.unshift({...entry,listener:owner,label:"You"});
+        return route.fulfill({json:rows.audiobook_sync,headers});
       }
       if (name === "tasks_create") {
         created = request.postDataJSON();
@@ -108,6 +117,13 @@ export async function checkMuffly(origin, remote) {
     const slider = page.getByRole("slider",{name:"Chapter position"});
     await page.getByRole("button",{name:"Play",exact:true}).and(page.locator(":enabled")).waitFor();
     assert.equal(await slider.getAttribute("max"),"180");
+    const catchUp = page.getByRole("button",{name:/Catch up to Alex/});
+    await catchUp.click();
+    await page.waitForFunction(()=>Number(document.querySelector('.books input[type="range"]').value)===35);
+    await catchUp.waitFor({state:"hidden"});
+    await page.getByText("Listen log").click();
+    await page.locator(".moment").filter({hasText:"You"}).first().waitFor();
+    await page.getByText("Listen log").click();
     await page.context().setOffline(true);
     await slider.click({position:{x:240,y:22}});
     await page.waitForFunction(()=>document.querySelector(".books audio[src]")?.currentTime > 10);

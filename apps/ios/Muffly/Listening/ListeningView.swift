@@ -24,7 +24,7 @@ struct ListeningView: View {
                             Button { player.open(book) } label: {
                                 VStack(alignment: .leading) {
                                     Text(book.title).foregroundStyle(.primary)
-                                    Text((book.owner_id == shelf.api.owner ? "Mine" : "Shared with me") + " · " + shelf.storage(book.slug))
+                                    Text((book.household == true ? "Shared library" : book.owner_id == shelf.api.owner ? "Mine" : "Shared with me") + " · " + shelf.storage(book.slug))
                                         .font(.caption).foregroundStyle(.secondary)
                                 }
                             }
@@ -112,6 +112,14 @@ struct ListeningView: View {
                 Spacer()
                 Button { player.seek(player.position + 30) } label: { Image(systemName: "goforward.30") }
             }.font(.title).buttonStyle(.borderless).disabled(book.count == 0)
+            if let log = shelf.logs[book.slug] {
+                ForEach(log.ahead(of: shelf.api.owner, at: player.position), id: \.listener) { other in
+                    Button("Catch up to \(other.label) · \(clock(other.seconds))") {
+                        player.seek(other.seconds)
+                    }
+                    .disabled(book.edition != nil && other.seconds > book.duration)
+                }
+            }
             Stepper(String(format: "%.2f×", Double(player.speed) / 100),
                     value: Binding(get: { player.speed }, set: { player.changeSpeed($0 - player.speed) }), in: 50...300, step: 5)
             if player.preparing { ProgressView("Preparing audio…") }

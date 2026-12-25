@@ -5,7 +5,7 @@ import { sharingClient } from "../sites/sharing";
 type Functions = Database["public"]["Functions"];
 export type Segment = { title: string; seconds: number; paths: string[] };
 export type Edition = { status: "queued" | "ready" | "complete" | "credits" | "paused"; segments: Segment[] };
-export type Book = Functions["audiobook_library"]["Returns"][number] & { edition?: Edition };
+export type Book = Omit<Functions["audiobook_library"]["Returns"][number],"household"> & { household?: boolean; edition?: Edition };
 export type Listen = Functions["audiobook_sync"]["Returns"][number] & { played?: boolean };
 
 export const shelf = (id: string) => "books:" + siteConfig?.url + ":" + id;

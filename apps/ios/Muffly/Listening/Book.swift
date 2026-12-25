@@ -17,6 +17,7 @@ struct Book: Codable, Identifiable {
     let parts: Int
     let mime: String
     var edition: Edition?
+    var household: Bool?
     var id: String { slug }
     var valid: Bool {
         slug.hasPrefix("audio-") && UUID(uuidString: String(slug.dropFirst(6))) != nil && (1...4096).contains(parts)
@@ -67,6 +68,11 @@ struct ListeningLog: Codable {
     var saved: [Moment] = []
     var pending: [Moment] = []
     var moments: [Moment] { (pending + saved).sorted { $0.at_ms > $1.at_ms } }
+
+    func ahead(of owner: UUID, at position: Double) -> [Moment] {
+        var seen: Set<UUID> = [owner]
+        return moments.filter { seen.insert($0.listener).inserted && $0.seconds > position }
+    }
 
     mutating func record(_ owner: UUID, seconds: Double, played: Bool, date: Date = .now) {
         let at = max(Int64(date.timeIntervalSince1970 * 1000), (pending.last?.at_ms ?? 0) + 1)
