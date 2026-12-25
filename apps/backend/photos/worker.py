@@ -1,0 +1,101 @@
+"""One VPS timer drains ready bursts. All input files stay in a temporary job folder."""
+import json
+import os
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+import urllib.request
+
+from develop import select, develop
+
+CONFIG = json.loads((Path(__file__).resolve().parents[1]/'supabase/functions/_shared/public-config.json').read_text())
+
+
+def db(sql):
+    result = subprocess.run(['psql','-XAtq','-v','ON_ERROR_STOP=1'],input=sql,text=True,
+                            capture_output=True,check=True,timeout=30)
+    return result.stdout.strip()
+
+
+# A lost process is reclaimable after the lease. Inputs and results are immutable.
+CLAIM = Path(__file__).with_name('claim.sql').read_text()
+
+
+def storage(job, path, method='GET', data=None):
+    headers = {'apikey':CONFIG['publishableKey'],'x-photo-ticket':job['ticket'],
+               'Content-Type':'application/json' if method=='DELETE' else 'image/jpeg'}
+    req = urllib.request.Request(CONFIG['url']+'/storage/v1/object/photos'+('/'+path if path else ''),
+                                 data,headers,method=method)
+    with urllib.request.urlopen(req,timeout=90) as res:
+        limit = 2*1024*1024 if '/preview/' in path else 50*1024*1024
+        payload = res.read(limit+1)
+        if len(payload)>limit:
+            raise ValueError('Photo too large')
+        return payload
+
+
+def process(job, folder):
+    ticket = job['ticket']
+    prefix = job['prefix']
+    def update(values, finish=False):
+        if finish:
+            values += ',ticket=null,until_at=null'
+        if not db(f"update photos.jobs set {values} where ticket='{ticket}' returning 1"):
+            raise InterruptedError('Job cancelled')
+
+    def progress(label):
+        update(f"detail='{label}'")
+
+    def paths():
+        result = db(f"""select coalesce(json_agg(name),'[]') from storage.objects
+                     where bucket_id='photos' and starts_with(name,'{prefix}')""")
+        return json.loads(result)
+
+    try:
+        if job['stage']=='selecting':
+            progress('Comparing previews')
+            for i in range(job['count']):
+                (folder/f'input-{i}.jpg').write_bytes(storage(job,prefix+f'preview/{i}.jpg'))
+            pick = select(folder,job['count'])
+            update("stage='rejected',detail=null" if pick==-1 else
+                   f"stage='need_raw',pick={pick},detail=null",True)
+        elif job['stage']=='developing':
+            dest = prefix+'result.jpg'
+            if dest not in paths():
+                progress('Reading RAW')
+                raw = Path(job['raw']).name
+                (folder/raw).write_bytes(storage(job,job['raw']))
+                jpeg = develop(folder,raw,progress)
+                progress('Uploading JPEG')
+                storage(job,dest,'POST',jpeg.read_bytes())
+            update("stage='ready',detail=null",True)
+        else:
+            objects = paths()
+            if objects:
+                storage(job,'','DELETE',json.dumps(dict(prefixes=objects)).encode())
+                if paths():
+                    raise RuntimeError('Cleanup incomplete')
+            update('cleaned=true',True)
+    except InterruptedError:
+        return
+    except Exception as error:
+        print(job['stage'],type(error).__name__,getattr(error,'code',''),flush=True)
+        if job['stage'] in ('selecting','developing'):
+            update("stage='failed',detail='Photo processing failed. Retry or cancel.'",True)
+        # Retry failed cleanup after lease expiry without losing the saved state.
+
+
+def main():
+    cfg_path = Path.home()/'db-release-state'
+    cfg = json.loads((cfg_path/'config.json').read_text())
+    os.environ.update(PGHOST=cfg['host'],PGPORT=str(cfg['port']),PGDATABASE=cfg['database'],
+        PGUSER=cfg['user'],PGPASSFILE=cfg['passfile'],PGSSLMODE='verify-full',
+        PGSSLROOTCERT=str(cfg_path/'root.crt'))
+    while row := db(CLAIM):
+        with TemporaryDirectory(prefix='photo-') as folder:
+            process(json.loads(row),Path(folder))
+
+
+if __name__ == '__main__':
+    os.umask(0o077)
+    main()
