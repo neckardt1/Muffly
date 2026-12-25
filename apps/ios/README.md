@@ -1,6 +1,8 @@
 # Muffly for iPhone
 
-Open [Muffly.xcodeproj](Muffly.xcodeproj), select **Muffly** and run on iOS 18 or later. For a physical device select your team under Signing & Capabilities. Keep signing settings local. The app opens directly into [CameraImport](Muffly/CameraImport).
+Open [Muffly.xcodeproj](Muffly.xcodeproj), select **Muffly** and run on iOS 18 or later. For a physical device select your team under Signing & Capabilities. Keep signing settings local. On first launch, a ten-second muffin rave plays before [CameraImport](Muffly/CameraImport).
+Tap **Skip** at any time. Reduce Motion bypasses it, and Silent Mode or other audio keeps it quiet.
+To replay it in the simulator, use the temporary Xcode launch argument pair `-hasSeenMuffinRave NO`.
 
 ## First import
 

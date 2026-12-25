@@ -1,0 +1,191 @@
+<!doctype html>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  body { margin:0; overflow:hidden; background:#10051f; color:white; text-align:center; font-family:system-ui,sans-serif }
+  canvas { display:block; width:100vw; height:100vh }
+  header, footer { position:absolute; width:100%; top:15%; transform:translateY(-50%); }
+  header { font:italic 1000 18vmin/1 Arial,sans-serif; letter-spacing:-.05em;
+    color:#361454; text-shadow:0 .03em #f64cbe, 0 .07em #9826ee, 0 .1em #481469, 0 .13em #160b28 }
+  header::before { content:"MUFFLY"; position:absolute; inset:0; text-shadow:none; color:transparent;
+    background:linear-gradient(white 18%,#74ffff 46%,#713aff 48%,#ffc8ff 60%,white 76%);
+    background-clip:text; -webkit-background-clip:text; -webkit-text-stroke:.38vmin white }
+  footer { top:86%; font:900 3.8vmin ui-monospace,monospace; letter-spacing:.13em; text-shadow:0 2px 3px #11001b }
+  span { background:#150822; border:1px solid #fff9; padding:.55em .85em; border-radius:2em }
+  .done footer { top:60% }
+  .done span { border:none; background:none; font:500 5vmin system-ui; letter-spacing:normal }
+  @media (max-aspect-ratio: 3/4) {
+    header { top:clamp(17%, 50% - 51vmin, 24%) }
+    footer { top:clamp(75%, 50% + 49vmin, 83%) }
+  }
+  @media (orientation:landscape) { header { top:14%; font-size:16vmin } footer { top:88% } .done footer { top:68% } }
+</style>
+<canvas></canvas>
+<header hidden>MUFFLY</header>
+<footer><span>PREHEATING</span></footer>
+<script>
+const canvas = document.querySelector('canvas')
+const title = document.querySelector('header')
+const caption = document.querySelector('span')
+const gl = canvas.getContext('webgl2', {alpha:false, antialias:true})
+const program = gl.createProgram()
+function shader(type, code) {
+  const s = gl.createShader(type)
+  gl.shaderSource(s, '#version 300 es\n' + code)
+  gl.compileShader(s)
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(s))
+  gl.attachShader(program, s)
+}
+
+shader(gl.VERTEX_SHADER, `
+  layout(location=0) in vec3 point;
+  layout(location=1) in vec3 color;
+  uniform vec2 aspect;
+  uniform float yaw, roll, size, bounce;
+  out vec3 position, paint;
+  mat2 rot(float a) { return mat2(cos(a),sin(a),-sin(a),cos(a)); }
+  void main() {
+    paint = color;
+    position = point;
+    if (point.z == -5.) {
+      gl_Position = vec4(point.xy, .99, 1.);
+      position.xy /= aspect;
+    } else {
+      position.xz = rot(yaw) * point.xz;
+      position.yz = rot(.25) * position.yz;
+      position.xy = rot(roll) * position.xy;
+      gl_Position = vec4((position.xy * size + vec2(0,bounce)) * aspect, -position.z * .3, 1.-position.z*.12);
+    }
+  }
+`)
+shader(gl.FRAGMENT_SHADER, `
+  precision highp float;
+  in vec3 position, paint;
+  uniform float time, kick, finale;
+  out vec4 pixel;
+  void main() {
+    vec2 p = position.xy;
+    if (position.z < -4.) {
+      float r = length(p), a = atan(p.y,p.x);
+      float petals = sin(8.*a + time*2. + 3.*r);
+      float ring = 16.*log(r+.2) + petals - time*6.;
+      vec3 rainbow = .52 + .48*cos(ring*.36 + time + vec3(0,2,4));
+      float ray = pow(.5+.5*cos(18.*a + 4.*r - time), 5.);
+      float laser = smoothstep(.96,1.,cos(ring));
+      vec3 sky = vec3(.06,.015,.15) + rainbow*(.16 + .33*ray + .3*laser + .11*petals);
+      sky += vec3(.5,.1,.6)*exp(-4.*abs(r-.63))*(1.+.5*kick);
+      sky *= 1.-.8*smoothstep(.7,2.2,r);
+      pixel = vec4(mix(sky,vec3(.071,.075,.084),finale), 1.);
+    } else {
+      vec3 n = normalize(cross(dFdx(position), dFdy(position)));
+      float light = max(0.,dot(n,normalize(vec3(-.6,.9,.65))));
+      float rim = pow(1.-n.z, 2.);
+      vec3 neon = mix(vec3(1,.08,.6),vec3(.05,1,1),.5-.5*n.x);
+      vec3 lit = paint*(.56+.55*light) + neon*rim*.68;
+      lit += .35*pow(max(0.,dot(n,normalize(vec3(-.4,.45,1)))),18.);
+      pixel = vec4(lit,1.);
+    }
+  }
+`)
+
+gl.linkProgram(program)
+if (!gl.getProgramParameter(program,gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(program))
+gl.useProgram(program)
+gl.enable(gl.DEPTH_TEST)
+
+// One static mesh. The paper folds alternate between two radii.
+const {sin,cos,PI} = Math
+const vertices = []
+function mesh(cols, rows, vertex, color) {
+  for (let i=0; i<cols; i++) for (let j=0; j<rows; j++) {
+    const a = vertex(i,j), b = vertex(i+1,j), c = vertex(i+1,j+1), d = vertex(i,j+1)
+    for (const v of [a,b,c,a,c,d]) vertices.push(...v,...color)
+  }
+}
+function oval(x,y,z,w,h,d,color) {
+  mesh(16,10,(i,j) => {
+    const a = i*PI/8, b = j*PI/10
+    return [x+w*sin(a)*sin(b), y+h*cos(b), z+d*cos(a)*sin(b)]
+  },color)
+}
+mesh(1,1,(i,j)=>[2*i-1,2*j-1,-5],[0,0,0])
+mesh(64,1,(i,j)=>{
+  const a = i*PI/32, r = .58 + .21*j + .06*(i%2)
+  return [r*sin(a), j*.95-.94, r*cos(a)]
+},[.96,.13,.39])
+
+// A lumpy golden crown with chocolate chips baked into the surface.
+function crust(a,b) {
+  const r = sin(b)*(1 + .04*sin(7*a+4*b) + .025*cos(11*a-2*b))
+  return [r*sin(a), .16+.78*cos(b)+.028*sin(6*a)*sin(b), r*cos(a)]
+}
+mesh(64,22,(i,j)=>crust(i*PI/32,j*.092),[1,.62,.17])
+const chocolate = [.26,.085,.045]
+for (let i=0; i<42; i++) {
+  const p = crust(i*2.4,Math.acos(1-i/35))
+  if (p[2]<.46 || p[1]>.62) oval(...p,.1,.075,.1,chocolate)
+}
+
+// Oversized shades with cyan reflections and a tiny grin.
+const black = [.065,.025,.14]
+for (const side of [-1,1]) {
+  oval(.41*side,.34,.89,.414,.276,.12,black)
+  oval(.41*side-.09,.43,.995,.119,.039,.02,[.25,1,1])
+}
+oval(0,.41,.94,.17,.05,.035,black)
+oval(0,.035,1,.135,.1,.03,black)
+oval(0,.002,1.025,.085,.045,.01,[1,.2,.45])
+
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer())
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(vertices),gl.STATIC_DRAW)
+for (const index of [0,1]) {
+  gl.enableVertexAttribArray(index)
+  gl.vertexAttribPointer(index,3,gl.FLOAT,false,24,index*12)
+}
+const uniforms = {}
+for (const key of ['aspect','time','kick','yaw','roll','size','bounce','finale']) {
+  uniforms[key] = gl.getUniformLocation(program,key)
+}
+function resize() {
+  const scale = Math.min(devicePixelRatio, 800/Math.min(innerWidth,innerHeight))
+  canvas.width = innerWidth*scale
+  canvas.height = innerHeight*scale
+  gl.viewport(0,0,canvas.width,canvas.height)
+  const edge = Math.min(innerWidth,innerHeight)
+  gl.uniform2f(uniforms.aspect,edge/innerWidth,edge/innerHeight)
+  if (document.body.classList.contains('done')) draw(10)
+}
+resize()
+addEventListener('resize',resize)
+
+function draw(t) {
+  // 144 BPM. Brass enters after eight kicks. The last hit rings out from beat 16.
+  const beat = t*2.4, kick = beat<16 ? Math.exp(-6*(beat%1)) : 0
+  const rise = Math.min(beat/8,1)
+  const drop = Math.max(beat-8,0)
+  const end = Math.min(1,Math.max(0,(beat-16)/1.3))
+  const scale = innerWidth>innerHeight ? .45 : Math.min(.67,.43*innerHeight/innerWidth)
+  gl.uniform1f(uniforms.finale, end)
+  gl.uniform1f(uniforms.time,t)
+  gl.uniform1f(uniforms.kick,kick)
+  gl.uniform1f(uniforms.yaw,4*PI*(1-rise*rise) + .38*sin(drop*PI/2)*(1-end))
+  gl.uniform1f(uniforms.roll,.18*sin(beat*PI)*(1-end) + 2*PI*Math.min(1,Math.max(0,(drop-4)/2)))
+  gl.uniform1f(uniforms.size,scale*(.15+.85*rise+.12*kick-.76*end))
+  gl.uniform1f(uniforms.bounce,.04*cos(beat*PI*2)*(1-end))
+  gl.clear(gl.DEPTH_BUFFER_BIT)
+  gl.drawArrays(gl.TRIANGLES,0,vertices.length/6)
+  title.hidden = beat<8 || end===1
+  document.body.classList.toggle('done',end===1)
+  title.style.transform = 'translateY(-50%) rotate(-6deg) scale('+(1+.12*kick)+')'
+  caption.textContent = beat<8 ? 'PREHEATING '+Math.floor(rise*100)+'%' : end<1 ? 'BEHOLD THE CRUMB' : 'Anyway, photos.'
+}
+// Called once by WKWebView, together with native audio playback.
+function start() {
+  const zero = performance.now()
+  function tick() {
+    const t = (performance.now()-zero)/1000
+    draw(t)
+    if (!document.body.classList.contains('done')) requestAnimationFrame(tick)
+  }
+  tick()
+}
+</script>
