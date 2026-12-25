@@ -23,7 +23,7 @@ final class BookShelf {
     func allowCellular(_ enabled: Bool) {
         cellular = enabled
         UserDefaults.standard.set(enabled, forKey: "Listening.cellular." + api.id)
-        if enabled { Task { await saveReadyAudio() } }
+        if enabled { startBulk() }
     }
 
     private var syncing = Set<String>()
@@ -39,22 +39,39 @@ final class BookShelf {
         return size == 0 ? "0 B" : ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
     }
 
-    private func measure() {
-        bytes.removeAll()
-        for book in books where book.valid {
-            var count = 0
-            for i in 0..<book.count {
-                if let size = try? file(book, i).resourceValues(forKeys: [.fileSizeKey]).fileSize {
-                    bytes[book.slug, default: 0] += Int64(size)
-                    count += 1
+    // Application Support files are immutable. Reconcile the index once per launch off the UI thread.
+    private var sizes = [String: [Int: Int64]]()
+    private func indexFiles() async {
+        let files = books.filter(\.valid).map { book in
+            (book.slug, (0..<book.count).map { file(book, $0) })
+        }
+        let snapshot = await Task.detached(priority: .utility) {
+            files.map { slug, urls in
+                var found: [Int: Int64] = [:]
+                for (i, url) in urls.enumerated() {
+                    if let n = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize { found[i] = Int64(n) }
                 }
+                return (slug, found)
             }
-            savedCounts[book.slug] = count
+        }.value
+        for (slug, found) in snapshot where books.contains(where: { $0.slug == slug }) {
+            sizes[slug, default: [:]].merge(found) { current, _ in current }
+            updateSize(slug)
         }
     }
 
+    private func updateSize(_ slug: String) {
+        let local = sizes[slug] ?? [:]
+        savedCounts[slug] = local.count
+        bytes[slug] = local.values.reduce(0,+)
+    }
+
+    private var indexing: Task<Void, Never>?
+    private var bulk: Task<Void, Never>?
+    private var lastLibrary: Data?
+    private var lastEditions: Data?
+
     private var verified = false
-    private var saving = false
 
     init(api: AccountAPI) {
         self.api = api
@@ -67,7 +84,7 @@ final class BookShelf {
             Task { @MainActor [weak self] in self?.wifi = local }
         }
         network.monitor.start(queue: DispatchQueue(label: "Muffly.AudioNetwork"))
-        measure()
+        indexing = Task { await indexFiles() }
         for book in books where book.valid {
             logs[book.slug] = try? JSONDecoder().decode(ListeningLog.self, from: Data(contentsOf: logFile(book)))
         }
@@ -86,100 +103,166 @@ final class BookShelf {
         defer { refreshing = false }
         do {
             _ = try? await api.rpc("claim_site_invitations")
+            await indexing?.value
             let library = try await api.rpc("audiobook_library", ["p_user": api.id])
-            var next = try JSONDecoder().decode([Book].self, from: library).filter(\.valid)
+            if library == lastLibrary {
+                let metadata = try await api.rpc("audiobook_editions", ["p_user": api.id])
+                if metadata == lastEditions {
+                    message = nil
+                    await retryPending()
+                    return
+                }
+                try apply(books, library: library, metadata: metadata)
+                await retryPending()
+                return
+            }
+            let next = try JSONDecoder().decode([Book].self, from: library).filter(\.valid)
             for old in books where !next.contains(where: { $0.slug == old.slug }) {
                 try? FileManager.default.removeItem(at: folder(old))
                 try? FileManager.default.removeItem(at: logFile(old))
                 logs[old.slug] = nil
+                sizes[old.slug] = nil
+                updateSize(old.slug)
             }
+            let previousCount = books.count
             books.removeAll { old in !next.contains { $0.slug == old.slug } }
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-            try JSONEncoder().encode(books).write(to: root.appending(path: "library.json"), options: .atomic)
+            if books.count < previousCount {
+                lastLibrary = nil
+                try JSONEncoder().encode(books).write(to: root.appending(path: "library.json"), options: .atomic)
+            }
             let metadata = try await api.rpc("audiobook_editions", ["p_user": api.id])
-            let editions = try JSONDecoder().decode([String: Book.Edition].self, from: metadata)
-            for i in next.indices { next[i].edition = editions[next[i].slug] }
-            guard api.active else { return }
-            books = next
-            measure()
-            verified = true
-            try JSONEncoder().encode(books).write(to: root.appending(path: "library.json"), options: .atomic)
-            message = nil
-            for book in next where logs[book.slug]?.pending.isEmpty == false { await sync(book) }
+            try apply(next, library: library, metadata: metadata)
+            await retryPending()
         } catch { message = "Couldn’t refresh. Saved audio is still available." }
+    }
+
+    private func apply(_ list: [Book], library: Data, metadata: Data) throws {
+        guard api.active else { return }
+        let editions = try JSONDecoder().decode([String: Book.Edition].self, from: metadata)
+        var next = list
+        for i in next.indices { next[i].edition = editions[next[i].slug] }
+        try JSONEncoder().encode(next).write(to: root.appending(path: "library.json"), options: .atomic)
+        books = next
+        bulk?.cancel()
+        verified = true
+        message = nil
+        lastLibrary = library
+        lastEditions = metadata
     }
 
     func autoSave(_ enabled: Bool) {
         automatic = enabled
         UserDefaults.standard.set(enabled, forKey: "Listening.auto." + api.id)
-        if enabled { Task { await saveReadyAudio() } }
+        if enabled { startBulk() }
     }
 
-    func saveReadyAudio() async {
-        guard verified, !saving, api.active else { return }
-        saving = true
-        defer { saving = false }
+    private func retryPending() async {
+        for book in books where logs[book.slug]?.pending.isEmpty == false { await sync(book) }
+    }
+
+    func startBulk() {
+        guard verified, api.active, bulk?.isCancelled != false else { return }
+        let previous = bulk
+        bulk = Task {
+            // Finish cancelling the old manifest before starting its replacement.
+            await previous?.value
+            guard !Task.isCancelled else { return }
+            await saveReadyAudio()
+            if !Task.isCancelled { bulk = nil }
+        }
+    }
+
+    func stopBulk() { bulk?.cancel() }
+
+    private func saveReadyAudio() async {
         let editions = books.filter { $0.edition != nil }
         let total = editions.reduce(0) { $0 + $1.count }
-        var done = 0
-        var missing: [(Book, Int)] = []
-        for book in editions {
-            var local = 0
-            for i in 0..<book.count {
-                if cached(book, i) { local += 1 } else { missing.append((book, i)) }
-            }
-            savedCounts[book.slug] = local
-            done += local
+        var missing = editions.flatMap { book in
+            (0..<book.count).filter { sizes[book.slug]?[$0] == nil }.map { (book, $0) }
+        }.sorted { $0.1 > $1.1 }
+        func report() {
+            let done = editions.reduce(0) { $0 + (savedCounts[$1.slug] ?? 0) }
+            offlineStatus = "\(done) / \(total) files offline"
         }
-        offlineStatus = "\(done) / \(total) files offline"
-        var failed = Set<String>()
-        var batchStart = Date()
-        missing.sort { $0.1 < $1.1 }
-        while !missing.isEmpty {
-            guard canSave, api.active, !Task.isCancelled else { return }
-            // Recheck access and prioritize fresh material even during a large initial fill.
-            if Date().timeIntervalSince(batchStart) > 60 {
-                await refresh()
-                batchStart = Date()
-                if books.contains(where: { current in
-                    !editions.contains(where: { $0.slug == current.slug && $0.count == current.count }) && current.edition != nil
-                }) { return }
-            }
-            let next = priority.flatMap { focus in
-                missing.firstIndex { $0.0.slug == focus.slug && ($0.1 == focus.index || $0.1 == focus.index + 1) }
-            }
-            let (book, index) = missing.remove(at: next ?? 0)
-            guard !failed.contains(book.slug) else { continue }
+        report()
+        while !missing.isEmpty && canSave && api.active && !Task.isCancelled {
+            if let focus = priority, let n = missing.firstIndex(where: {
+                $0.0.slug == focus.slug && $0.1 == focus.index + 1
+            }) { missing.swapAt(n, missing.count - 1) }
+            let pair = Array(missing.suffix(2))
+            missing.removeLast(pair.count)
             do {
-                _ = try await download(book, index, automaticFetch: true)
-                done += 1
-                offlineStatus = "\(done) / \(total) files offline"
+                try await fetchPair(pair, bulk: true)
+                report()
             } catch CocoaError.fileWriteOutOfSpace {
                 offlineStatus += " · Storage full"
                 return
-            } catch { failed.insert(book.slug) }
+            } catch {
+                offlineStatus += " · Interrupted, will retry"
+                return
+            }
         }
-        if !failed.isEmpty { offlineStatus += " · Interrupted, will retry" }
     }
 
-    func download(_ book: Book, _ index: Int, automaticFetch: Bool = false) async throws -> URL {
+    func save(_ book: Book, files: Range<Int>) async throws {
+        for i in stride(from: files.lowerBound, to: files.upperBound, by: 2) {
+            try Task.checkCancellation()
+            let pair = (i..<min(i+2, files.upperBound)).filter { sizes[book.slug]?[$0] == nil }
+            try await fetchPair(pair.map { (book, $0) }, bulk: false)
+        }
+    }
+
+    private func fetchPair(_ pair: [(Book, Int)], bulk: Bool) async throws {
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for (book, i) in pair {
+                group.addTask { _ = try await self.download(book, i, automaticFetch: bulk) }
+            }
+            try await group.waitForAll()
+        }
+    }
+
+    // Reserve a fourth slot for playback. Limit bulk traffic even for multipart books.
+    private var activeRequests = 0
+    private func chunk(_ path: String, bulk: Bool, urgent: Bool) async throws -> Data {
+        while activeRequests >= (bulk ? 2 : urgent ? 4 : 3) {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        try Task.checkCancellation()
+        guard api.active, !bulk || canSave else { throw CancellationError() }
+        activeRequests += 1
+        defer { activeRequests -= 1 }
+        let data = try await api.request("storage/v1/object/authenticated/audiobooks/" + path,
+                                         allowsCellular: !bulk || cellular)
+        guard !data.isEmpty else { throw URLError(.zeroByteResource) }
+        return data
+    }
+
+    func download(_ book: Book, _ index: Int, automaticFetch: Bool = false, urgent: Bool = false) async throws -> URL {
+        try Task.checkCancellation()
         let output = file(book, index)
         if let pending = transfers[output] {
             do { return try await pending.value }
             catch {
                 // A Wi-Fi transfer may fail as the listener switches to cellular.
+                try Task.checkCancellation()
                 if automaticFetch { throw error }
+                if let retry = transfers[output] { return try await retry.value }
             }
         }
         let pending = Task {
             defer { transfers[output] = nil }
-            return try await fetch(book, index, automaticFetch)
+            return try await fetch(book, index, automaticFetch, urgent)
         }
         transfers[output] = pending
-        return try await pending.value
+        return try await withTaskCancellationHandler {
+            try await pending.value
+        } onCancel: {
+            pending.cancel()
+        }
     }
 
-    private func fetch(_ book: Book, _ index: Int, _ automaticFetch: Bool) async throws -> URL {
+    private func fetch(_ book: Book, _ index: Int, _ automaticFetch: Bool, _ urgent: Bool) async throws -> URL {
         guard api.active, books.contains(where: { $0.slug == book.slug }) else { throw CancellationError() }
         let output = file(book, index)
         if cached(book, index) { return output }
@@ -196,31 +279,33 @@ final class BookShelf {
         defer { try? fm.removeItem(at: temporary) }
         let handle = try FileHandle(forWritingTo: temporary)
         defer { try? handle.close() }
-        for path in paths {
-            guard !automaticFetch || canSave else { throw CancellationError() }
-            let bytes = try await api.request("storage/v1/object/authenticated/audiobooks/" + path,
-                                              allowsCellular: !automaticFetch || cellular)
+        for i in stride(from: 0, to: paths.count, by: 2) {
+            async let first = chunk(paths[i], bulk: automaticFetch, urgent: urgent)
+            let second = i + 1 < paths.count ? try await chunk(paths[i+1], bulk: automaticFetch, urgent: urgent) : nil
+            let data = try await first
             guard api.active, !Task.isCancelled, books.contains(where: { $0.slug == book.slug }) else { throw CancellationError() }
-            guard !bytes.isEmpty else { throw URLError(.zeroByteResource) }
-            try handle.write(contentsOf: bytes)
+            try handle.write(contentsOf: data)
+            if let second { try handle.write(contentsOf: second) }
         }
         if !cached(book, index) {
             let size = try handle.offset()
             try fm.moveItem(at: temporary, to: output)
-            bytes[book.slug, default: 0] += Int64(size)
-            savedCounts[book.slug, default: 0] += 1
+            sizes[book.slug, default: [:]][index] = Int64(size)
+            updateSize(book.slug)
         }
         return output
     }
 
     func removeDownloads(_ book: Book) {
         if book.edition != nil {
+            stopBulk()
             autoSave(false)
             for (file, task) in transfers where file.deletingLastPathComponent().path == folder(book).path { task.cancel() }
             savedCounts[book.slug] = 0
             offlineStatus = "Auto-save paused"
         }
-        defer { measure() }
+        sizes[book.slug] = nil
+        updateSize(book.slug)
         do { try FileManager.default.removeItem(at: folder(book)) }
         catch { message = "Couldn’t remove saved audio." }
     }
@@ -228,7 +313,7 @@ final class BookShelf {
     func record(_ book: Book, seconds: Double, played: Bool) {
         logs[book.slug, default: ListeningLog()].record(api.owner, seconds: seconds, played: played)
         persist(book)
-        Task { await sync(book) }
+        if !played { Task { await sync(book) } }
     }
 
     private func persist(_ book: Book) {
@@ -236,10 +321,18 @@ final class BookShelf {
         catch { message = "Couldn’t save your position on this iPhone." }
     }
 
+    private var syncedAt = [String: Date]()
+    private var resync = Set<String>()
     func sync(_ book: Book) async {
-        guard syncing.insert(book.slug).inserted else { return }
-        defer { syncing.remove(book.slug) }
+        guard syncing.insert(book.slug).inserted else { resync.insert(book.slug); return }
+        defer {
+            syncing.remove(book.slug)
+            if resync.remove(book.slug) != nil && logs[book.slug]?.pending.isEmpty == false {
+                Task { await sync(book) }
+            }
+        }
         let batch = logs[book.slug]?.pending ?? []
+        if batch.isEmpty, let last = syncedAt[book.slug], Date().timeIntervalSince(last) < 20 { return }
         let entries: [[String: Any]] = batch.map { ["at_ms": $0.at_ms, "seconds": $0.seconds] }
         do {
             let history = try await api.rpc("audiobook_sync", ["p_user": api.id, "p_slug": book.slug, "p_entries": entries])
@@ -250,6 +343,7 @@ final class BookShelf {
             guard books.contains(where: { $0.slug == book.slug }) else { return }
             let saved = try JSONDecoder().decode([ListeningLog.Moment].self, from: history)
             logs[book.slug, default: ListeningLog()].acknowledge(batch, with: saved)
+            syncedAt[book.slug] = Date()
             persist(book)
         } catch { message = "Listening log offline. Changes will retry." }
     }

@@ -41,7 +41,11 @@ struct Book: Codable, Identifiable {
         guard count > 0, start < end, start < duration else { return 0..<0 }
         let first = locate(start)
         var limit = first
-        while limit < count && self.start(limit) < end { limit += 1 }
+        var cursor = self.start(first)
+        while limit < count && cursor < end {
+            cursor += edition?.segments[limit].seconds ?? 0
+            limit += 1
+        }
         return first..<limit
     }
 

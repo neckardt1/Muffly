@@ -5,7 +5,7 @@ import { useSearchParams } from "react-router";
 import { AccountSignIn } from "../../shell/AccountSignIn";
 import { useSiteSession } from "../../shell/session";
 import { SiteSharing } from "../sites/SiteSharing";
-import { network, bulkAllowed, localSizes, storageLabel, downloaded, segmentAudio, audio, download, historyFor, needsSync, offlineAccount, read, record, refresh, removeAudio, saveAudio, shelf, sync, upload,
+import { pairs, persistSizes, network, bulkAllowed, localSizes, storageLabel, downloaded, segmentAudio, audio, download, historyFor, needsSync, offlineAccount, read, record, refresh, removeAudio, saveAudio, shelf, sync, upload,
   type Book, type Listen } from "./library";
 import "./books.css";
 import { Segments } from "./Segments";
@@ -47,10 +47,10 @@ function Player({user, book}: {user: string; book: Book}) {
       setMessage(m => m === "Waiting to sync" ? "" : m);
     }, () => setMessage("Waiting to sync"));
   }
-  function save(el: HTMLAudioElement) {
+  function save(el: HTMLAudioElement, flush=true) {
     if (!el.duration || !Number.isFinite(el.currentTime)) return;
     last.current = Date.now();
-    try { record(user,book.slug,el.currentTime); update(); }
+    try { record(user,book.slug,el.currentTime); if (flush) update(); }
     catch { setMessage("Storage full. Position couldn’t be saved."); }
   }
   useEffect(() => {
@@ -66,11 +66,14 @@ function Player({user, book}: {user: string; book: Book}) {
     update();
     const el = ref.current!;
     const hide = () => { if (!el.paused) save(el); };
+    const background = () => { if (document.hidden) hide(); };
+    document.addEventListener("visibilitychange",background);
     window.addEventListener("pagehide",hide);
     window.addEventListener("focus",update);
     window.addEventListener("online",update);
-    const interval = setInterval(() => { if (el.paused && !document.hidden) update(); },30000);
+    const interval = setInterval(() => { if (!document.hidden || needsSync(user,book.slug)) update(); },30000);
     return () => {
+      document.removeEventListener("visibilitychange",background);
       window.removeEventListener("pagehide",hide);
       window.removeEventListener("focus",update);
       window.removeEventListener("online",update);
@@ -125,11 +128,11 @@ function Player({user, book}: {user: string; book: Book}) {
       onTimeUpdate={e => {
         const el = e.currentTarget;
         setTime(el.currentTime);
-        if (!el.paused && Date.now()-last.current >= 10000) save(el);
+        if (!el.paused && Date.now()-last.current >= 10000) save(el,false);
       }}/>
     {book.edition ? <Segments user={user} book={book} speed={speed} rate={rate} resume={mine} jump={jump} catchUp={catchUp}
-      save={(time,played) => {
-        try { record(user,book.slug,time,played); update(); }
+      save={(time,played,flush=true) => {
+        try { record(user,book.slug,time,played); if (flush) update(); }
         catch { setMessage("Storage full. Position couldn’t be saved."); }
       }}/> : url ? <>
       {length>0 && <ChapterNav time={time} seek={seek} list={chapters([{title:book.title,seconds:length}])}>
@@ -174,6 +177,7 @@ function Library({ user }: {user: string}) {
         const slug = path.split("/")[2];
         totals[slug] = (totals[slug] ?? 0) + size;
       }
+      persistSizes(user,sizes.current);
       setUsage(totals);
     };
     const changes = new Map<string,number>();
@@ -182,7 +186,8 @@ function Library({ user }: {user: string}) {
       if (item.user!==user) return;
       const path = "/offline-audio/"+item.slug+(item.index<0 ? "" : "/"+item.index);
       changes.set(path,item.size);
-      sizes.current.set(path,item.size);
+      if (item.size) sizes.current.set(path,item.size);
+      else for (const k of sizes.current.keys()) if (k===path || k.startsWith(path+"/")) sizes.current.delete(k);
       report();
     }
     window.addEventListener("audio-saved",saved);
@@ -206,6 +211,8 @@ function Library({ user }: {user: string}) {
   const [verified,setVerified] = useState<Book[]>([]);
   useEffect(()=>{
     let active = true;
+    let retry: number | undefined;
+    let filling = false;
     async function fill() {
       const editions = verified.filter(b=>b.edition);
       const total = editions.reduce((sum,b)=>sum+b.edition!.segments.length,0);
@@ -219,14 +226,30 @@ function Library({ user }: {user: string}) {
       const report = () => { if (active) setOffline(saved+" / "+total+" files offline"); };
       report();
       missing.sort((a,b)=>a[1]-b[1]);
-      for (const [b,i] of missing) {
-        if (!active || !bulkAllowed(user) || !isCurrent() || !navigator.onLine || document.hidden) return;
-        try { await segmentAudio(user,b,i,true); saved++; report(); }
-        catch { if (active) setOffline(saved+" / "+total+" offline · Check storage or connection. Will retry."); return; }
+      const allowed = () => active && bulkAllowed(user) && isCurrent() && navigator.onLine && !document.hidden;
+      try {
+        await pairs(missing,async ([b,i])=>{
+          await segmentAudio(user,b,i,true,true,allowed);
+          saved++;
+          report();
+        },allowed);
+      } catch {
+        if (allowed()) {
+          setOffline(saved+" / "+total+" offline · Check storage or connection. Will retry.");
+          retry = window.setTimeout(start,30000);
+        }
       }
     }
-    void fill().catch(()=>{if(active) setOffline("Offline storage unavailable.");});
-    return ()=>{active=false;};
+    function start() {
+      if (filling || document.hidden) return;
+      clearTimeout(retry);
+      filling = true;
+      void fill().catch(()=>{if(active) setOffline("Offline storage unavailable.");}).finally(()=>{filling=false;});
+    }
+    start();
+    document.addEventListener("visibilitychange",start);
+    window.addEventListener("online",start);
+    return ()=>{active=false;clearTimeout(retry);document.removeEventListener("visibilitychange",start);window.removeEventListener("online",start);};
   },[verified,automatic,cellular,connection,user,isCurrent]);
   const selected = books.find(b => b.slug === params.get("book"));
   useEffect(() => {
@@ -236,8 +259,10 @@ function Library({ user }: {user: string}) {
       try {
         const list = await refresh(user);
         if (!active || !isCurrent()) return;
-        setBooks(list);
-        setVerified(list);
+        const signature = JSON.stringify(list);
+        const stable = (old:Book[])=>JSON.stringify(old)===signature ? old : list;
+        setBooks(stable);
+        setVerified(stable);
         setStatus("");
         for (const book of list) if (book.slug !== selected?.slug &&
           needsSync(user,book.slug)) void sync(user,book.slug).catch(() => {});
@@ -290,9 +315,9 @@ function Library({ user }: {user: string}) {
         <div><label><input type="checkbox" checked={cellular} onChange={e=>{
           setCellular(e.target.checked);
           localStorage.setItem(key+":cellular",JSON.stringify(e.target.checked));
-        }}/> Allow cellular and unknown networks</label></div>
+        }}/> Allow cellular and unknown networks for library downloads</label></div>
         {automatic && !bulkAllowed(user) && <small>{!connection || connection==="unknown" ?
-          "This browser can’t detect Wi-Fi. Auto-save paused." : "Waiting for Wi-Fi."} Play still works.</small>}
+          "This browser can’t detect Wi-Fi. Auto-save paused." : "Waiting for Wi-Fi."} Playback buffers about 2 hours, including on cellular.</small>}
         <small>{offline} · While Audiobooks is open</small>
       </>}
       {books.map(book => <button key={book.slug} className="book" onClick={() => setParams({book:book.slug})}>

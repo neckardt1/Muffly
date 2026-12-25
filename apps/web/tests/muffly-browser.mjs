@@ -44,6 +44,13 @@ export async function checkMuffly(origin, remote) {
         const headers = {"access-control-allow-origin":origin,"access-control-allow-headers":request.headers()["access-control-request-headers"]??"*"};
         if (request.method()==="OPTIONS") return route.fulfill({status:204,headers});
         fetched.push(url.pathname.split("/").at(-1));
+        if (url.pathname.endsWith("silent0")) {
+          const wave=Buffer.alloc(720044,128);
+          for (const [i,str] of [[0,"RIFF"],[8,"WAVEfmt "],[36,"data"]]) wave.write(str,i);
+          for (const [i,v] of [[4,720036],[16,16],[24,8000],[28,8000],[40,720000]]) wave.writeUInt32LE(v,i);
+          for (const [i,v] of [[20,1],[22,1],[32,1],[34,8]]) wave.writeUInt16LE(v,i);
+          return route.fulfill({headers,body:wave});
+        }
         return route.fulfill({headers,body:Buffer.alloc(1000)});
       }
       assert.ok(url.pathname.startsWith("/rest/v1/"));
@@ -163,7 +170,7 @@ export async function checkMuffly(origin, remote) {
     assert.deepEqual(fetched,[]);
     await page.getByRole("button",{name:"Next 2 hours"}).click();
     await page.getByText("Saved offline",{exact:true}).waitFor();
-    assert.deepEqual(fetched,["extra0","extra1"]);
+    assert.deepEqual([...fetched].sort(),["extra0","extra1"]);
     await page.getByRole("button",{name:/‹ Library/}).click();
     await network("wifi");
     await page.getByText(/7 \/ 7 files offline/).waitFor();
@@ -176,9 +183,32 @@ export async function checkMuffly(origin, remote) {
     await page.getByLabel(/Allow cellular/).check();
     await page.getByText(/8 \/ 8 files offline/).waitFor();
     await page.getByText(/4 KB local/).waitFor();
-    assert.deepEqual(fetched,["extra0","extra1","extra2","extra3"]);
+    assert.deepEqual([...fetched].sort(),["extra0","extra1","extra2","extra3"]);
     await page.reload();
     await page.getByLabel(/Allow cellular/).and(page.locator(":checked")).waitFor();
+    // The active edition gets a rolling two-hour window on cellular, including
+    // the segment crossing the boundary. An idle edition stays untouched.
+    await page.getByLabel(/Allow cellular/).uncheck();
+    await network("cellular");
+    const slug = "audio-mobile";
+    rows.audiobook_library.push({slug,owner_id:owner,title:"Cellular edition",parts:1,mime:"audio/mpeg"});
+    rows.audiobook_editions[slug]={status:"complete",segments:[90,3600,3600,3600].map((seconds,i)=>({
+      title:"Section "+i,seconds,paths:["silent"+i]
+    }))};
+    growing.segments.push({title:"Final",seconds:180,paths:["idle"]});
+    await page.evaluate(()=>window.dispatchEvent(new Event("focus")));
+    await page.getByRole("button",{name:/Cellular edition/}).click();
+    const play = page.getByRole("button",{name:"Play",exact:true});
+    await play.waitFor();
+    assert.equal(fetched.length,4);
+    await play.click();
+    await page.waitForFunction(()=>document.querySelector(".books audio[src]")?.currentTime > 0.4);
+    await page.getByRole("button",{name:"Pause",exact:true}).click();
+    assert.deepEqual(fetched.slice(4).sort(),["silent0","silent1","silent2"]);
+    await page.getByText("Download now").click();
+    await page.getByRole("button",{name:"Full book"}).click();
+    await page.getByText("Saved offline",{exact:true}).waitFor();
+    assert.deepEqual(fetched.slice(4).sort(),["silent0","silent1","silent2","silent3"]);
     await open("/sites/");
     await page.getByRole("link", { name: "My site" }).click();
     const frame = page.frameLocator("iframe");
