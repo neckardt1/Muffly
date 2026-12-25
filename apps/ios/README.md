@@ -67,3 +67,15 @@ The tests use temporary storage, synthetic credentials and mocked HTTP responses
 Open Audiobooks → Book library, or choose a title directly. The native player stores downloads by signed-in account and keeps the last position and pending listening events on disk. Play downloads a regular book before starting. Generated editions fetch one part at a time and prefetch the next. Save up to 2h offline downloads whole parts through the two-hour boundary. Shared positions can be selected in the listening log. A seek is recorded but never advances the generation buffer by itself. The speed setting applies to all titles on this account and device.
 
 Use Add or share a book for the existing web upload and sharing controls. Offline copies can outlive sharing until the next successful library refresh.
+
+## Habit practice
+
+Open Habits → Practice now for a guided set of up to 15, or open an existing set.
+Tap or swipe the answer area to reveal. The device saves the current set, face and queued
+responses privately per account. Open the set online once before practicing offline.
+Reconnecting retries the original events. Confirmation, undo, set aside, early review and
+finish use the same learning service as the web app. A conflicting answer stays on the device.
+
+Use the speech bubble to comment, or More → Humanify to request a wording review.
+The latest 50 requests are available to that account through the existing learning summary.
+A request never edits the card or its schedule. Custom sets and browsing stay in Study library.

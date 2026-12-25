@@ -10,7 +10,7 @@ import { checkStudyDesk } from "./study-desk-browser.mjs";
 import { checkNewCardIntervals } from "./hosted-scenarios/review-intervals.mjs";
 
 const migrations = new URL("../../backend/supabase/migrations/", import.meta.url);
-const studyRpcs = new Set(["recall_learning_round","recall_set_new_limit","recall_study_home","recall_start_study_set","recall_study_manifest","recall_card_categories","recall_release_study_set"]);
+const studyRpcs = new Set(["recall_feedback","recall_learning_round","recall_set_new_limit","recall_study_home","recall_start_study_set","recall_study_manifest","recall_card_categories","recall_release_study_set"]);
 const userRpcs = new Set([...studyRpcs,"recall_action_queue","recall_latest_round", "recall_open_round", "recall_finish_round",
   "recall_browse_cards", "recall_round_preview", "recall_set_cards_active", "recall_record_action", "recall_check_in", "recall_due", "recall_opportunities"]);
 
