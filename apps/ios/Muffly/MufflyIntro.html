@@ -1,31 +1,16 @@
 <!doctype html>
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <style>
-  body { margin:0; overflow:hidden; background:#10051f; color:white; text-align:center; font-family:system-ui,sans-serif }
-  canvas { display:block; width:100vw; height:100vh }
-  header, footer { position:absolute; width:100%; top:15%; transform:translateY(-50%); }
-  header { font:italic 1000 18vmin/1 Arial,sans-serif; letter-spacing:-.05em;
-    color:#361454; text-shadow:0 .03em #f64cbe, 0 .07em #9826ee, 0 .1em #481469, 0 .13em #160b28 }
-  header::before { content:"MUFFLY"; position:absolute; inset:0; text-shadow:none; color:transparent;
-    background:linear-gradient(white 18%,#74ffff 46%,#713aff 48%,#ffc8ff 60%,white 76%);
-    background-clip:text; -webkit-background-clip:text; -webkit-text-stroke:.38vmin white }
-  footer { top:86%; font:900 3.8vmin ui-monospace,monospace; letter-spacing:.13em; text-shadow:0 2px 3px #11001b }
-  span { background:#150822; border:1px solid #fff9; padding:.55em .85em; border-radius:2em }
-  .done footer { top:60% }
-  .done span { border:none; background:none; font:500 5vmin system-ui; letter-spacing:normal }
-  @media (max-aspect-ratio: 3/4) {
-    header { top:clamp(17%, 50% - 51vmin, 24%) }
-    footer { top:clamp(75%, 50% + 49vmin, 83%) }
-  }
-  @media (orientation:landscape) { header { top:14%; font-size:16vmin } footer { top:88% } .done footer { top:68% } }
+  body { margin:0; overflow:hidden; background:#090315; touch-action:none; -webkit-user-select:none }
+  canvas { position:absolute; inset:0; width:100%; height:100% }
 </style>
-<canvas></canvas>
-<header hidden>MUFFLY</header>
-<footer><span>PREHEATING</span></footer>
+<canvas id="scene"></canvas>
+<canvas id="overlay"></canvas>
 <script>
-const canvas = document.querySelector('canvas')
-const title = document.querySelector('header')
-const caption = document.querySelector('span')
+const canvas = document.querySelector('#scene')
+const overlay = document.querySelector('#overlay')
+const ctx = overlay.getContext('2d')
 const gl = canvas.getContext('webgl2', {alpha:false, antialias:true})
 const program = gl.createProgram()
 function shader(type, code) {
@@ -40,7 +25,8 @@ shader(gl.VERTEX_SHADER, `
   layout(location=0) in vec3 point;
   layout(location=1) in vec3 color;
   uniform vec2 aspect;
-  uniform float yaw, roll, size, bounce;
+  uniform vec3 center, turn;
+  uniform float size, burst;
   out vec3 position, paint;
   mat2 rot(float a) { return mat2(cos(a),sin(a),-sin(a),cos(a)); }
   void main() {
@@ -50,43 +36,55 @@ shader(gl.VERTEX_SHADER, `
       gl_Position = vec4(point.xy, .99, 1.);
       position.xy /= aspect;
     } else {
-      position.xz = rot(yaw) * point.xz;
-      position.yz = rot(.25) * position.yz;
-      position.xy = rot(roll) * position.xy;
-      gl_Position = vec4((position.xy * size + vec2(0,bounce)) * aspect, -position.z * .3, 1.-position.z*.12);
+      position.xz = rot(turn.x) * point.xz;
+      position.yz = rot(turn.y) * position.yz;
+      position.xy = rot(turn.z) * position.xy;
+      if (burst > 0.) {
+        // Give each triangle its own trajectory.
+        float seed = float(gl_VertexID / 3);
+        position.xy += burst * fract(seed*.618) * vec2(sin(seed),cos(seed));
+      }
+      float depth = 1.-position.z*.19;
+      gl_Position = vec4((position.xy*size + center.xy*depth)*aspect,
+                          (center.z - position.z*.18)*depth, depth);
     }
   }
 `)
 shader(gl.FRAGMENT_SHADER, `
   precision highp float;
   in vec3 position, paint;
-  uniform float time, kick, finale;
+  uniform float beat, kick;
+  uniform vec3 ink;
   out vec4 pixel;
   void main() {
     vec2 p = position.xy;
     if (position.z < -4.) {
       float r = length(p), a = atan(p.y,p.x);
-      float petals = sin(8.*a + time*2. + 3.*r);
-      float ring = 16.*log(r+.2) + petals - time*6.;
-      vec3 rainbow = .52 + .48*cos(ring*.36 + time + vec3(0,2,4));
-      float ray = pow(.5+.5*cos(18.*a + 4.*r - time), 5.);
-      float laser = smoothstep(.96,1.,cos(ring));
-      vec3 sky = vec3(.06,.015,.15) + rainbow*(.16 + .33*ray + .3*laser + .11*petals);
-      sky += vec3(.5,.1,.6)*exp(-4.*abs(r-.63))*(1.+.5*kick);
-      sky *= 1.-.8*smoothstep(.7,2.2,r);
-      pixel = vec4(mix(sky,vec3(.071,.075,.084),finale), 1.);
+      float lane = floor(a*59.);
+      float seed = fract(sin(lane*74.)*312.71);
+      float star = smoothstep(.88,1.,seed)*smoothstep(.86,1.,fract(log(r+.01)*.52-beat*.28+seed*12.));
+      float swirl = a*5. + 7.*log(r+.1) - beat*1.5;
+      float fog = .5+.5*sin(swirl + sin(swirl*3.+beat)*.55);
+      float ring = abs(r-.72-.06*kick);
+      vec3 sky = vec3(.023,.008,.068)+ink*(.09+.2*fog+.09*seed);
+      sky += ink*(.45*exp(-7.*ring)+.55*exp(-140.*ring));
+      sky += .20*ink.bgr*pow(fog,8.) + star;
+      sky *= smoothstep(.10,.5,r)*(1.-.64*smoothstep(.8,2.1,r));
+      if (beat<4.) sky = vec3(.075,.004,.026)+ink*(.1*fog+.32*exp(-90.*ring));
+      if (beat>=15. && beat<16.) sky = vec3(.025,.008,.05);
+      pixel = vec4(sky,1.);
     } else {
       vec3 n = normalize(cross(dFdx(position), dFdy(position)));
       float light = max(0.,dot(n,normalize(vec3(-.6,.9,.65))));
-      float rim = pow(1.-n.z, 2.);
+      float rim = pow(1.-max(n.z,0.), 2.);
       vec3 neon = mix(vec3(1,.08,.6),vec3(.05,1,1),.5-.5*n.x);
-      vec3 lit = paint*(.56+.55*light) + neon*rim*.68;
-      lit += .35*pow(max(0.,dot(n,normalize(vec3(-.4,.45,1)))),18.);
+      vec3 lit = paint*(.47+.69*light) + neon*rim*.85;
+      lit += .40*pow(max(0.,dot(n,normalize(vec3(-.4,.45,1)))),18.);
+      if (beat<4.) lit = ink*(.15+.65*rim+.12*sin(p.y*180.+beat*8.));
       pixel = vec4(lit,1.);
     }
   }
 `)
-
 gl.linkProgram(program)
 if (!gl.getProgramParameter(program,gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(program))
 gl.useProgram(program)
@@ -101,9 +99,9 @@ function mesh(cols, rows, vertex, color) {
     for (const v of [a,b,c,a,c,d]) vertices.push(...v,...color)
   }
 }
-function oval(x,y,z,w,h,d,color) {
-  mesh(16,10,(i,j) => {
-    const a = i*PI/8, b = j*PI/10
+function oval(x,y,z,w,h,d,color,rows=10) {
+  mesh(rows*2,rows,(i,j) => {
+    const a = i*PI/rows, b = j*PI/rows
     return [x+w*sin(a)*sin(b), y+h*cos(b), z+d*cos(a)*sin(b)]
   },color)
 }
@@ -112,6 +110,12 @@ mesh(64,1,(i,j)=>{
   const a = i*PI/32, r = .58 + .21*j + .06*(i%2)
   return [r*sin(a), j*.95-.94, r*cos(a)]
 },[.96,.13,.39])
+
+// Close the base for the end-over-end shots.
+mesh(64,1,(i,j)=>{
+  const a = i*PI/32, r = j*(.58 + .06*(i%2))
+  return [r*sin(a),-.94,r*cos(a)]
+},[.71,.04,.22])
 
 // A lumpy golden crown with chocolate chips baked into the surface.
 function crust(a,b) {
@@ -122,7 +126,7 @@ mesh(64,22,(i,j)=>crust(i*PI/32,j*.092),[1,.62,.17])
 const chocolate = [.26,.085,.045]
 for (let i=0; i<42; i++) {
   const p = crust(i*2.4,Math.acos(1-i/35))
-  if (p[2]<.46 || p[1]>.62) oval(...p,.1,.075,.1,chocolate)
+  if (p[2]<.46 || p[1]>.62) oval(...p,.1,.075,.1,chocolate,4)
 }
 
 // Oversized shades with cyan reflections and a tiny grin.
@@ -142,50 +146,264 @@ for (const index of [0,1]) {
   gl.vertexAttribPointer(index,3,gl.FLOAT,false,24,index*12)
 }
 const uniforms = {}
-for (const key of ['aspect','time','kick','yaw','roll','size','bounce','finale']) {
+for (const key of ['aspect','beat','kick','turn','size','center','burst','ink']) {
   uniforms[key] = gl.getUniformLocation(program,key)
 }
+
+// Both canvases use a centered coordinate system, 1000 units on the short edge.
+let width, height
 function resize() {
-  const scale = Math.min(devicePixelRatio, 800/Math.min(innerWidth,innerHeight))
-  canvas.width = innerWidth*scale
-  canvas.height = innerHeight*scale
-  gl.viewport(0,0,canvas.width,canvas.height)
   const edge = Math.min(innerWidth,innerHeight)
-  gl.uniform2f(uniforms.aspect,edge/innerWidth,edge/innerHeight)
-  if (document.body.classList.contains('done')) draw(10)
+  const scale = Math.min(devicePixelRatio, 800/edge)
+  canvas.width = overlay.width = innerWidth*scale
+  canvas.height = overlay.height = innerHeight*scale
+  width = innerWidth/edge*1000
+  height = innerHeight/edge*1000
+  gl.viewport(0,0,canvas.width,canvas.height)
+  gl.uniform2f(uniforms.aspect,1000/width,1000/height)
+  ctx.translate(canvas.width/2,canvas.height/2)
+  ctx.scale(scale*edge/1000,scale*edge/1000)
+  ctx.textAlign = 'center'
+  ctx.lineJoin = 'round'
 }
 resize()
 addEventListener('resize',resize)
 
-function draw(t) {
-  // 144 BPM. Brass enters after eight kicks. The last hit rings out from beat 16.
-  const beat = t*2.4, kick = beat<16 ? Math.exp(-6*(beat%1)) : 0
-  const rise = Math.min(beat/8,1)
-  const drop = Math.max(beat-8,0)
-  const end = Math.min(1,Math.max(0,(beat-16)/1.3))
-  const scale = innerWidth>innerHeight ? .45 : Math.min(.67,.43*innerHeight/innerWidth)
-  gl.uniform1f(uniforms.finale, end)
-  gl.uniform1f(uniforms.time,t)
-  gl.uniform1f(uniforms.kick,kick)
-  gl.uniform1f(uniforms.yaw,4*PI*(1-rise*rise) + .38*sin(drop*PI/2)*(1-end))
-  gl.uniform1f(uniforms.roll,.18*sin(beat*PI)*(1-end) + 2*PI*Math.min(1,Math.max(0,(drop-4)/2)))
-  gl.uniform1f(uniforms.size,scale*(.15+.85*rise+.12*kick-.76*end))
-  gl.uniform1f(uniforms.bounce,.04*cos(beat*PI*2)*(1-end))
-  gl.clear(gl.DEPTH_BUFFER_BIT)
-  gl.drawArrays(gl.TRIANGLES,0,vertices.length/6)
-  title.hidden = beat<8 || end===1
-  document.body.classList.toggle('done',end===1)
-  title.style.transform = 'translateY(-50%) rotate(-6deg) scale('+(1+.12*kick)+')'
-  caption.textContent = beat<8 ? 'PREHEATING '+Math.floor(rise*100)+'%' : end<1 ? 'BEHOLD THE CRUMB' : 'Anyway, photos.'
+function muffin(x,y,r,yaw,roll,pitch=.19,depth=0,burst=0) {
+  gl.uniform3f(uniforms.center,x/500,-y/500,depth)
+  gl.uniform3f(uniforms.turn,yaw,pitch,roll)
+  gl.uniform1f(uniforms.size,r/500)
+  gl.uniform1f(uniforms.burst,burst)
+  gl.drawArrays(gl.TRIANGLES,6,vertices.length/6-6)
 }
-// Called once by WKWebView, together with native audio playback.
-function start() {
-  const zero = performance.now()
-  function tick() {
-    const t = (performance.now()-zero)/1000
-    draw(t)
-    if (!document.body.classList.contains('done')) requestAnimationFrame(tick)
+
+const red = '#ff1939', white = '#fff8e6', dark = '#10051b', gold = '#ffcf38', cyan = '#58ffff'
+function polygon(color,...points) {
+  ctx.fillStyle = color
+  ctx.beginPath()
+  for (let i=0; i<points.length; i+=2) ctx.lineTo(points[i],points[i+1])
+  ctx.fill()
+}
+function type(words,y,w,h,fill=white,outline=dark) {
+  ctx.save()
+  ctx.font = '900 100px Arial,sans-serif'
+  ctx.translate(0,y)
+  ctx.scale(w/ctx.measureText(words).width,h/70)
+  ctx.transform(1,0,-.19,1,0,0)
+  ctx.strokeStyle = outline
+  ctx.lineWidth = 13
+  ctx.strokeText(words,0,38)
+  ctx.fillStyle = ctx.strokeStyle = fill
+  ctx.lineWidth = 3
+  ctx.strokeText(words,0,35)
+  ctx.fillText(words,0,35)
+  ctx.restore()
+}
+function chrome(y,h) {
+  const gradient = ctx.createLinearGradient(0,y-h/2,0,y+h/2)
+  for (const [offset,color] of [[0,white],[.44,cyan],[.46,'#9958ff'],[.72,white],[1,'#ffd7f8']]) {
+    gradient.addColorStop(offset,color)
   }
-  tick()
+  return gradient
+}
+function tape(y,beat,color) {
+  ctx.fillStyle = dark
+  ctx.fillRect(-width/2,y-24,width,48)
+  for (let x=-width/2-100+(beat%1)*80; x<width/2; x+=80) {
+    polygon(color,x,y-20,x+40,y-20,x+12,y+20,x-28,y+20)
+  }
+}
+function sight(r,angle,color) {
+  ctx.save()
+  ctx.rotate(angle)
+  ctx.strokeStyle = ctx.fillStyle = color
+  ctx.lineWidth = 5
+  for (let i=0; i<60; i++) {
+    ctx.rotate(PI/30)
+    ctx.fillRect(r,0,i%5 ? 14 : 43,i%5 ? 3 : 8)
+    if (i%15===0) {
+      ctx.beginPath()
+      ctx.arc(0,0,r-15,.06,1.5)
+      ctx.stroke()
+      polygon(color,r-45,0,r-12,23,r-12,-23)
+    }
+  }
+  ctx.restore()
+}
+function sparks(beat,kick,color) {
+  ctx.save()
+  for (let i=1; i<=64; i++) {
+    ctx.rotate(2.4)
+    const d = 235+((i*77+beat*220)%980)
+    const length = 20+(i%7)*23+kick*66
+    polygon(i%3 ? color : white,d,0,d+length,i%5+2,d+length*.9,-3)
+  }
+  ctx.restore()
+}
+function wings(beat,kick) {
+  for (const side of [-1,1]) {
+    ctx.save()
+    ctx.scale(side,1)
+    ctx.rotate(.12*sin(beat*PI))
+    for (let i=0; i<12; i++) {
+      const r = 680-i*25+kick*50
+      polygon(i%2 ? white : gold,200,52,r,-r*.76,r*.85,-r*.46,266,94)
+      ctx.rotate(.091)
+    }
+    ctx.restore()
+  }
+  ctx.strokeStyle = gold
+  ctx.lineWidth = 17
+  ctx.beginPath()
+  ctx.ellipse(0,-316,190,40,.12,0,2*PI)
+  ctx.stroke()
+}
+
+let taps = 0, lastTap = -Infinity
+const beatsPerSecond = 204/60
+let zero = performance.now()
+function currentBeat() { return (performance.now()-zero)*beatsPerSecond/1000 }
+overlay.addEventListener('pointerdown', () => {
+  lastTap = currentBeat()
+  taps = Math.min(taps+1,4)
+})
+
+function draw(b) {
+  const kick = Math.exp(-5*(b%1)), phase = b%4
+  const side = Math.floor(b)%2 ? 1 : -1
+  const since = b-lastTap
+  const hit = Math.exp(-3*since)
+  const tall = Math.min(1.7,height/1000)
+  const band = 336*tall
+  const ink = b<4 || b>=48 ? [1,.03,.11] : b<12 ? [.22,.42,1] :
+    b<20 || (b>=32 && b<40) ? [1,.42,.05] : b<28 ? [.7,.06,1] : [.04,.7,.8]
+  gl.uniform3fv(uniforms.ink,ink)
+  gl.uniform1f(uniforms.beat,b)
+  gl.uniform1f(uniforms.kick,kick)
+  gl.clear(gl.DEPTH_BUFFER_BIT)
+  gl.drawArrays(gl.TRIANGLES,0,6)
+  ctx.clearRect(-width/2,-height/2,width,height)
+
+  // A tap adds more bodies to the orbit for the rest of the cue.
+  const clones = b>=20 && b<24 ? 2**(1+Math.floor(phase)) :
+    b>=24 && b<32 ? 12 : b>=40 && b<52 ? 16 : 0
+  const count = clones+4*taps
+  for (let i=0; i<count; i++) {
+    const a = i*2*PI/count + b*(.58+.12*taps)
+    const z = sin(a*3+b)
+    const r = 380+110*z+hit*220
+    muffin(cos(a)*r,sin(a)*r*tall,88+34*z+hit*60,.5*sin(a),a+b,.17,z>.82 ? -.48 : .49)
+  }
+  if (b<4) {
+    muffin(0,0,450+kick*60,b*1.9,.3*b)
+    sight(420,b*.4,red)
+    ctx.save()
+    ctx.rotate(-.09)
+    tape(-band,b,red)
+    tape(band,-b+4,red)
+    for (const side of [-1,1]) {
+      const y = side*(band-100)
+      if (tall>1.35) {
+        polygon(red,-68,y+52,0,y-64,68,y+52)
+        type('!',y+10,16,54,dark,red)
+      }
+    }
+    type('CRITICAL',-185,808,123,red)
+    type('MUFFIN',0,880+60*kick,190)
+    type('EVENT DETECTED',180,818,98,red)
+    ctx.restore()
+  } else if (b<8) {
+    sparks(b,kick,cyan)
+    sight(215+phase*70,-b,cyan)
+    muffin(0,0,32+phase*98+kick*34,2*PI*(4-phase),phase*PI/2)
+  } else if (b<12) {
+    // Smash zooms into alternating lenses.
+    muffin(side*phase*86,phase*71,374+phase*143+kick*60,side*.22,side*.18,.08)
+    sight(190-kick*41,-b,red)
+    type('TARGET LOCK',band,540,61,cyan)
+  } else if (b<15) {
+    for (let i=-1; i<=1; i++) {
+      const shift = (height>width ? i : 0)
+      const active = i===Math.floor(phase)-1
+      muffin((i-shift)*width*.3,shift*height*.28,active ? 303+kick*96 : 165,
+             active ? 0 : b*3,i*.52)
+    }
+    type(['BAKE','BAKE!','BAKE!!'][Math.floor(phase)],band,530,97,gold)
+  } else if (b<16) {
+    muffin(0,0,60,0,0)
+    type('oh.',102,63,27)
+  } else if (b<20) {
+    wings(b,kick)
+    muffin(0,0,258+kick*65,.23*sin(b*PI),.16*cos(b*PI))
+    type('IT RISES',band,636,103,gold)
+  } else if (b<28) {
+    sparks(b,kick,cyan)
+    const dive = b<24 ? 0 : sin(phase*PI/2)
+    muffin(220*dive,70*sin(b*PI),236+kick*64+180*Math.abs(dive),dive*PI,dive)
+    if (b<24) type('×'+count,-band,348+kick*66,119,cyan)
+  } else if (b<32) {
+    sight(380,b,white)
+    muffin(0,0,335,phase*.7,.4*phase,.24,0,phase*.58)
+  } else if (b<40) {
+    wings(b,kick)
+    sight(400+25*kick,b*.35,gold)
+    muffin(0,0,246+kick*42,b<36 ? 0 : phase*PI,.1*sin(b*PI),b<36 ? .12 : phase*PI)
+    type(b<36 ? 'BE AFRAID' : 'OF GLUTEN',band,805,110,gold)
+  } else if (b<48) {
+    sparks(b,kick,cyan)
+    const r = 241+kick*45
+    if (b<44) {
+      muffin(0,0,r+phase*42,phase*PI,phase*PI/2,phase*PI)
+    } else {
+      muffin(0,0,r,0,0,0,-.45)
+      for (const s of [-1,1]) {
+        const x = s*r*.5, y = -r*.42, end = s*width*.56*sin(phase*2.2)
+        polygon(red,x,y-20,end-120,height/2,end+120,height/2,x,y+20)
+        polygon(white,x,y,end-32,height/2,end+32,height/2)
+      }
+    }
+  } else if (b<52) {
+    sparks(b*2,kick,red)
+    muffin(0,0,312+phase*94,side*.3,side*.46,.24,-.45,Math.max(0,phase-2)*1.26)
+  } else {
+    sparks(b,kick,gold)
+    sight(399,b*.24,gold)
+    muffin(0,-132,248+kick*52,.2*sin(b*PI),.21)
+    ctx.save()
+    ctx.rotate(-.12)
+    for (const s of [-1,1]) {
+      polygon(gold,280*s,10,500*s,-136,373*s,45,470*s,3,305*s,155)
+    }
+    type('MUFFIN',61,655,136,gold)
+    type('ARMAGEDDON',221,881+kick*26,141,chrome(221,141))
+    type('M U F F L Y',359,267,36,white)
+    ctx.restore()
+  }
+
+  if (since<4) {
+    ctx.save()
+    ctx.rotate(-.17+.05*hit)
+    ctx.fillStyle = '#130017e6'
+    ctx.fillRect(-width,-262,width*2,524)
+    tape(-262,b,gold)
+    tape(262,56-b,gold)
+    type('UNSKIPPABLE',-110,908+hit*50,111,white,red)
+    type('CUTSCENE',45,889,145,white,red)
+    type('PENALTY   +'+4*taps+' MUFFINS',184,622,46,gold)
+    ctx.restore()
+  }
+}
+
+// WKWebView starts the 56-beat cue once. Taps never reset the exit timer.
+function start() {
+  // Pay the first frame's shader and font setup cost before starting the clock.
+  draw(0)
+  zero = performance.now()
+  function tick() {
+    const b = currentBeat()
+    draw(b)
+    if (b<56) requestAnimationFrame(tick)
+  }
+  requestAnimationFrame(tick)
 }
 </script>

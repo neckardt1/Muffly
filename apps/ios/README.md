@@ -1,8 +1,9 @@
 # Muffly for iPhone
 
-Open [Muffly.xcodeproj](Muffly.xcodeproj), select **Muffly** and run on iOS 18 or later. For a physical device select your team under Signing & Capabilities. Keep signing settings local. On first launch, a ten-second muffin rave plays before Home.
-Tap **Skip** at any time. Reduce Motion bypasses it, and Silent Mode or other audio keeps it quiet.
-To replay it in the simulator, use the temporary Xcode launch argument pair `-hasSeenMuffinRave NO`.
+Open [Muffly.xcodeproj](Muffly.xcodeproj), select **Muffly** and run on iOS 18 or later. For a physical device select your team under Signing & Capabilities. Keep signing settings local. On the first launch of this version, **Muffin Armageddon** plays for 16.47 seconds before Home, even if you saw the previous intro.
+Sound starts at your current media volume, even in Silent Mode, and mixes with other audio. Use the volume buttons to adjust media volume or tap **Mute** to silence just the intro. Tap the animation for more muffins. There’s no skip control. Reduce Motion bypasses the intro and counts it as seen.
+
+To test in the simulator, use the temporary Xcode launch argument pair `-hasSeenMuffinArmageddon NO`. Check that **Mute** and **Unmute** only change the sound, while repeated taps elsewhere trigger **UNSKIPPABLE CUTSCENE** without shortening or extending playback. Home opens at the same time either way. Remove the argument and relaunch to check that Home opens immediately.
 
 ## Command center
 
