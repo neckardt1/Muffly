@@ -171,7 +171,7 @@
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
-                CODE_SIGN_ENTITLEMENTS = "$(MUFFLY_APNS_ENTITLEMENTS)";
+                CODE_SIGN_ENTITLEMENTS = "$(MUFFLY_APNS_ENTITLEMENTS:default=MufflyLinks.entitlements)";
                 INFOPLIST_FILE = Background.plist;
 				INFOPLIST_KEY_NSCameraUsageDescription = "Muffly imports pictures from your connected USB camera.";
 				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "Muffly saves the best shots as edited JPEGs in Photos.";
@@ -203,7 +203,7 @@
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
-                CODE_SIGN_ENTITLEMENTS = "$(MUFFLY_APNS_ENTITLEMENTS)";
+                CODE_SIGN_ENTITLEMENTS = "$(MUFFLY_APNS_ENTITLEMENTS:default=MufflyLinks.entitlements)";
                 INFOPLIST_FILE = Background.plist;
 				INFOPLIST_KEY_NSCameraUsageDescription = "Muffly imports pictures from your connected USB camera.";
 				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "Muffly saves the best shots as edited JPEGs in Photos.";
