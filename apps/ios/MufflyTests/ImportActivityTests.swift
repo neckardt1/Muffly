@@ -45,4 +45,35 @@ struct ImportActivityTests {
         sample.update(from: saving, to: recorded, preview: true)
         #expect(!sample.report.contains("Saved to Photos"))
     }
+
+    @MainActor
+    @Test func sampleReviewKeepsOneAndDismissesTheOtherWithoutARealAccount() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let model = ImportModel(service: SimulatedPhotoService(), root: root)
+        defer {
+            model.start(.camera)
+            model.stop()
+            try? FileManager.default.removeItem(at: root)
+        }
+        func finish() async throws {
+            for _ in 0..<200 where model.isRunning { try await Task.sleep(for: .milliseconds(50)) }
+            try #require(!model.isRunning && model.progress.stage == .finished)
+            #expect(model.error == nil && model.reviewError == nil)
+        }
+        model.start(.sample)
+        try await finish()
+        #expect(model.previewOnly)
+        #expect(model.progress.previews.first?.selection?.rank == 1)
+        #expect(model.suggestions.map(\.frame.rank) == [2, 3])
+        let first = try #require(model.suggestions.first)
+        await model.decide(first, keep: false)
+        #expect(model.suggestions.count == 1 && !model.isRunning)
+        let last = try #require(model.suggestions.last)
+        await model.decide(last, keep: true)
+        try await finish()
+        #expect(model.suggestions.isEmpty)
+        #expect(model.progress.previews.first?.selection?.choice == last.frame.choice)
+        #expect(!FileManager.default.fileExists(atPath: first.preview.path))
+        #expect(!FileManager.default.fileExists(atPath: last.preview.path))
+    }
 }

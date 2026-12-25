@@ -1,16 +1,35 @@
 import Foundation
 import SQLite3
 
+struct RankedFrame: Codable, Sendable {
+    let parent: UUID
+    let rank: Int
+    let choice: PhotoChoice
+}
+
+struct PhotoSuggestion: Identifiable, Sendable {
+    let frame: RankedFrame
+    let shot: Shot
+    let preview: URL
+    var id: UUID { frame.choice.job }
+}
+
 /// Preserve frame order even if a reconnect returns the catalog in a different order.
 struct PhotoJob: Codable, Sendable {
     var id = UUID()
     let shots: [Shot]
     var started = false
     var saved = false
+    var selection: RankedFrame? = nil
 
     var formats: [String] { shots.map { $0.original.fileExtension } }
     var ids: [String] { shots.flatMap(\.ids) }
     func prefix(owner: UUID) -> String { "\(owner)/\(id)/".lowercased() }
+
+    fileprivate var priority: Int {
+        if started || saved { return 0 }
+        return selection?.choice.auto == true ? 1 : 2
+    }
 }
 
 /// Each sign-in owns a separate database. A manifest is durable before its first network request.
@@ -31,6 +50,7 @@ actor ImportHistory {
         let schema = """
             CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS pending (id TEXT PRIMARY KEY, manifest BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS suggestions (id TEXT PRIMARY KEY, captured REAL NOT NULL, manifest BLOB NOT NULL);
             """
         guard sqlite3_open(folder.appendingPathComponent("imports.sqlite").path, &handle) == SQLITE_OK,
               let handle, sqlite3_exec(handle, schema, nil, nil, nil) == SQLITE_OK else {
@@ -51,8 +71,19 @@ actor ImportHistory {
     }
 
     func pending() throws -> [PhotoJob] {
+        try jobs("SELECT manifest FROM pending ORDER BY rowid").sorted { $0.priority < $1.priority }
+    }
+
+    func suggestions() throws -> [PhotoSuggestion] {
+        try jobs("SELECT manifest FROM suggestions ORDER BY captured DESC, rowid").map { job in
+            guard let frame = job.selection, let shot = job.shots.first else { throw HistoryError() }
+            return PhotoSuggestion(frame: frame, shot: shot, preview: previewURL(job.id))
+        }
+    }
+
+    private func jobs(_ sql: String) throws -> [PhotoJob] {
         var jobs = [PhotoJob]()
-        try query("SELECT manifest FROM pending ORDER BY rowid") { row in
+        try query(sql) { row in
             guard let bytes = sqlite3_column_blob(row, 0) else { throw HistoryError() }
             let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(row, 0)))
             jobs.append(try JSONDecoder().decode(PhotoJob.self, from: data))
@@ -62,14 +93,66 @@ actor ImportHistory {
 
     func enqueue(_ jobs: [PhotoJob]) throws {
         guard !jobs.isEmpty else { return }
-        try query("BEGIN")
-        do {
+        try transaction {
             for job in jobs { try store(job) }
-            try query("COMMIT")
+        }
+    }
+
+    /// Replace the burst with its keepers and review options in one commit.
+    func rank(_ job: PhotoJob, choices: [PhotoChoice]) throws -> [PhotoJob] {
+        guard job.selection == nil, !job.saved, !choices.isEmpty,
+              Set(choices.map(\.pick)).count == choices.count,
+              Set(choices.map(\.job)).count == choices.count,
+              choices.allSatisfy({ job.shots.indices.contains($0.pick) && (1...10).contains($0.score) && $0.job != job.id })
+        else { throw PhotoServiceError.invalidResponse }
+
+        let parent = directory.appendingPathComponent(job.id.uuidString.lowercased())
+        let captured = String((job.shots.first?.date ?? Date()).timeIntervalSince1970)
+        var keepers = [PhotoJob]()
+        var copies = [URL]()
+        do {
+            try transaction {
+                for (index, choice) in choices.enumerated() {
+                    let id = choice.job.uuidString.lowercased()
+                    try query("SELECT id FROM pending WHERE id=? UNION ALL SELECT id FROM suggestions WHERE id=?",
+                              [id, id]) { _ in throw PhotoServiceError.invalidResponse }
+                    let frame = RankedFrame(parent: job.id, rank: index + 1, choice: choice)
+                    let child = PhotoJob(id: choice.job, shots: [job.shots[choice.pick]], selection: frame)
+                    if choice.auto {
+                        try store(child)
+                        keepers.append(child)
+                    } else {
+                        let preview = previewURL(choice.job)
+                        let source = parent.appendingPathComponent("\(choice.pick).jpg")
+                        try Data(contentsOf: source).write(to: preview, options: .atomic)
+                        copies.append(preview)
+                        try query("INSERT INTO suggestions VALUES (?, ?, ?)", [id, captured], JSONEncoder().encode(child))
+                    }
+                }
+                try record(job.ids)
+                try remove(job)
+                guard sqlite3_changes(database) == 1 else { throw HistoryError() }
+            }
+            return keepers
         } catch {
-            try? query("ROLLBACK")
+            for url in copies { try? FileManager.default.removeItem(at: url) }
             throw error
         }
+    }
+
+    func decide(_ id: UUID, keep: Bool) throws {
+        let key = [id.uuidString.lowercased()]
+        try transaction {
+            if keep {
+                try query("INSERT OR IGNORE INTO pending SELECT id, manifest FROM suggestions WHERE id=?", key)
+            }
+            try query("DELETE FROM suggestions WHERE id=?", key)
+        }
+        try? FileManager.default.removeItem(at: previewURL(id))
+    }
+
+    private func previewURL(_ id: UUID) -> URL {
+        directory.appendingPathComponent(id.uuidString.lowercased() + ".jpg")
     }
 
     func store(_ job: PhotoJob) throws {
@@ -88,6 +171,17 @@ actor ImportHistory {
         guard !ids.isEmpty else { return }
         let values = Array(repeating: "(?)", count: ids.count).joined(separator: ",")
         try query("INSERT OR IGNORE INTO seen (id) VALUES " + values, ids)
+    }
+
+    private func transaction(_ body: () throws -> Void) throws {
+        try query("BEGIN IMMEDIATE")
+        do {
+            try body()
+            try query("COMMIT")
+        } catch {
+            try? query("ROLLBACK")
+            throw error
+        }
     }
 
     private func query(_ sql: String, _ params: [String] = [], _ data: Data? = nil,

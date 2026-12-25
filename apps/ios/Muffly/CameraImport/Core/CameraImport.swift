@@ -20,7 +20,14 @@ struct ImportProgress {
     var pending = 0
     var skipped = 0
     var current: Data?
-    var previews: [Data] = []
+    var selected: RankedFrame?
+    var suggestionsAdded = 0
+    var previews: [PickPreview] = []
+}
+
+struct PickPreview {
+    let data: Data
+    let selection: RankedFrame?
 }
 
 enum ImportFailure: LocalizedError {
@@ -96,22 +103,26 @@ final class CameraImport {
         state.total = jobs.reduce(0) { $0 + $1.shots.count }
         state.pending = jobs.count
         var choice = recovery
-        for var job in jobs {
+        // Reverse once so newly ranked keepers can run before the next burst.
+        jobs.reverse()
+        while var job = jobs.popLast() {
             try Task.checkCancellation()
             if job.saved { state.picked += 1 }
             state.current = nil
+            state.selected = job.selection
             let directory = history.directory.appendingPathComponent(job.id.uuidString.lowercased())
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            // Cache only this burst's small previews. Originals are temporary and stay on the card.
-            if !job.started, source != nil, choice != .cancel {
+            // The child already has an approved preview. It only needs the original.
+            if job.selection == nil, !job.started, source != nil, choice != .cancel {
                 for index in job.shots.indices {
                     _ = try await preview(job.shots[index], index: index, in: directory)
                 }
             }
+            var children: [PhotoJob]?
             while true {
                 try Task.checkCancellation()
                 do {
-                    try await process(&job, in: directory, recovery: &choice)
+                    children = try await process(&job, in: directory, recovery: &choice)
                     break
                 } catch {
                     try Task.checkCancellation()
@@ -126,14 +137,20 @@ final class CameraImport {
                     // Re-enter through status, even when an upload appeared to fail.
                 }
             }
-            try await history.remove(job)
+            if let children {
+                // rank() committed these jobs and retired the parent together.
+                jobs.append(contentsOf: children.reversed())
+            } else {
+                try await history.remove(job)
+            }
             try? FileManager.default.removeItem(at: directory)
-            state.reviewed += job.shots.count
-            state.pending -= 1
+            state.reviewed += job.shots.count - (children?.count ?? 0)
+            state.pending = jobs.count
             choice = nil
         }
         try Task.checkCancellation()
         state.current = nil
+        state.selected = nil
         announce(.finished)
         return state
     }
@@ -147,17 +164,27 @@ final class CameraImport {
         return (Shot.bursts(shots).map { PhotoJob(shots: $0) }, selection.known, Set(files.map(\.id)))
     }
 
-    private func process(_ job: inout PhotoJob, in directory: URL, recovery: inout Recovery?) async throws {
-        announce(.checking)
+    private func process(_ job: inout PhotoJob, in directory: URL, recovery: inout Recovery?) async throws -> [PhotoJob]? {
+        announce(.checking, job.selection == nil ? nil : job.shots.first?.original, detail: job.selection?.label)
         var status: PhotoStatus
         if job.started {
             status = try await service.status(job: job.id)
         } else {
-            status = try await service.begin(job: job.id, formats: job.formats)
+            if let selected = job.selection {
+                // The parent uses the original burst index. Every child uses index zero.
+                status = try await service.keep(job: selected.parent, pick: selected.choice.pick)
+            } else {
+                status = try await service.begin(job: job.id, formats: job.formats)
+            }
             job.started = true
             try await history.store(job)
         }
         if recovery == .cancel, !job.saved {
+            // Ranking may have finished while the phone was offline. That parent is already terminal.
+            if status.stage == .ranked {
+                state.skipped += job.shots.count
+                return nil
+            }
             status = try await service.action(job: job.id, action: .cancelled)
         } else if recovery == .retry, status.stage == .failed {
             status = try await service.action(job: job.id, action: .retry)
@@ -167,6 +194,9 @@ final class CameraImport {
         let prefix = job.prefix(owner: service.userID)
         while true {
             try Task.checkCancellation()
+            if job.selection != nil && [.ranked, .previews, .selecting].contains(status.stage) {
+                throw PhotoServiceError.invalidResponse
+            }
             let index = status.pick
             let picked = index.flatMap { job.shots.indices.contains($0) ? job.shots[$0] : nil }
             var wait = true
@@ -187,6 +217,16 @@ final class CameraImport {
                 }
             case .selecting:
                 announce(.selecting, detail: status.detail)
+            case .ranked:
+                guard let choices = status.choices else { throw PhotoServiceError.invalidResponse }
+                if choices.isEmpty {
+                    announce(.rejected)
+                    try await history.record(job.ids)
+                    return nil
+                }
+                let children = try await history.rank(job, choices: choices)
+                state.suggestionsAdded += choices.count - children.count
+                return children
             case .needRaw:
                 guard let index, let picked else { throw PhotoServiceError.invalidResponse }
                 state.current = nil
@@ -202,7 +242,7 @@ final class CameraImport {
                     try Task.checkCancellation()
                     let size = try original.resourceValues(forKeys: [.fileSizeKey]).fileSize
                     guard file.byteCount <= 0 || size == Int(file.byteCount) else { throw USBError.incomplete(file.name) }
-                    announce(.uploadingRAW, file)
+                    announce(.uploadingRAW, file, detail: job.selection?.label)
                     try await service.uploadRAW(original, path: path)
                     wait = false
                 } else {
@@ -225,17 +265,17 @@ final class CameraImport {
                 announce(.confirming, picked.original)
                 let receipt = try await service.action(job: job.id, action: .saved)
                 guard receipt.stage == .saved else { throw PhotoServiceError.invalidResponse }
-                return
+                return nil
             case .rejected, .saved:
                 if status.stage == .rejected { announce(.rejected) }
                 try await history.record(job.ids)
-                return
+                return nil
             case .failed:
                 announce(.failed, picked?.original ?? job.shots.first?.original)
                 throw ImportFailure.worker(status.detail ?? "Photo processing failed. Retry or cancel this burst.")
             case .cancelled:
                 state.skipped += job.shots.count
-                return
+                return nil
             }
             if wait { try await Task.sleep(for: pollInterval) }
             status = try await service.status(job: job.id)
@@ -261,7 +301,7 @@ final class CameraImport {
             try await destination.save(output, capturedAt: shot.date)
         }
         state.picked += 1
-        if let thumbnail { state.previews.append(thumbnail) }
+        if let thumbnail { state.previews.append(PickPreview(data: thumbnail, selection: state.selected)) }
         announce(.recording, file)
     }
 

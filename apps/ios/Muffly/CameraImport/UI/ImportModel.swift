@@ -23,6 +23,14 @@ final class ImportModel {
     private let testService: PhotoService?
     private let root: URL
     private(set) var cardHint: String?
+    private var history: ImportHistory?
+    private var sampleService: SimulatedPhotoService?
+    private(set) var suggestions: [PhotoSuggestion] = []
+    private(set) var reviewError: String?
+    private(set) var deciding = false
+
+    var canDecide: Bool { !deciding && (!isRunning || waiting) }
+
     var signedIn: Bool { account.userID != nil || testService != nil }
     var needsSignIn: Bool { !signedIn && input != .sample }
     var previewOnly: Bool {
@@ -45,6 +53,9 @@ final class ImportModel {
         UIApplication.shared.isIdleTimerDisabled = false
         isRunning = false
         cameraFolder = CameraFolder(owner: account.userID)
+        history = nil
+        suggestions = []
+        reviewError = nil
         activity = ImportActivity()
         start(.camera)
     }
@@ -73,6 +84,7 @@ final class ImportModel {
         if progress.stage == .finished {
             if progress.total == 0 && progress.rawFiles == 0 { return "No RAW photos" }
             if progress.total == 0 { return "Up to date" }
+            if progress.picked == 0 && progress.suggestionsAdded > 0 && !suggestions.isEmpty { return "Ready to review" }
             if progress.picked == 0 { return previewOnly ? "No picks" : "No photos saved" }
             let count = progress.picked
             return "\(count) \(count == 1 ? "photo" : "photos") " + (previewOnly ? "picked" : "saved")
@@ -102,6 +114,37 @@ final class ImportModel {
         start(.camera)
     }
 
+    private func refreshSuggestions(_ id: UUID) async {
+        guard id == runID, let history else { return }
+        do {
+            let items = try await history.suggestions()
+            guard id == runID else { return }
+            suggestions = items
+            reviewError = nil
+        } catch {
+            if id == runID { reviewError = error.localizedDescription }
+        }
+    }
+
+    func decide(_ suggestion: PhotoSuggestion, keep: Bool) async {
+        guard canDecide, let history, suggestions.contains(where: { $0.id == suggestion.id }),
+              history.owner == (input == .sample ? sampleService?.userID : testService?.userID ?? account.userID)
+        else { return }
+        let id = runID
+        deciding = true
+        defer { deciding = false }
+        do {
+            try await history.decide(suggestion.id, keep: keep)
+            guard id == runID else { return }
+            suggestions.removeAll { $0.id == suggestion.id }
+            reviewError = nil
+            activity.record((keep ? "Queued " : "Dismissed ") + suggestion.shot.original.name)
+            if keep { start(input, restored: true) }
+        } catch {
+            if id == runID { reviewError = error.localizedDescription }
+        }
+    }
+
     func forgetFolder() {
         cameraFolder.forget()
         activity.record("Saved folder removed")
@@ -116,7 +159,7 @@ final class ImportModel {
     // A card may mount several seconds after the phone notices a USB connection.
     func watchFolder() async {
         while !Task.isCancelled, signedIn, cameraFolder.name != nil {
-            if !isRunning, input != .sample {
+            if !isRunning, !deciding, input != .sample {
                 let previous = cameraFolder.availability
                 let id = runID
                 let url = await cameraFolder.nextConnection()
@@ -130,7 +173,7 @@ final class ImportModel {
                             activity.record("\(name) · \(status.label)", issue: status == .denied)
                         }
                     }
-                    if let url { start(.folder(url), restored: true) }
+                    if let url, !deciding { start(.folder(url), restored: true) }
                 }
             }
             do { try await Task.sleep(for: .seconds(2)) } catch { return }
@@ -143,6 +186,17 @@ final class ImportModel {
         previous?.cancel()
         let id = UUID()
         runID = id
+        if (self.input == .sample) != (input == .sample) {
+            if let sampleService {
+                let directory = FileManager.default.temporaryDirectory
+                    .appendingPathComponent(sampleService.userID.uuidString.lowercased())
+                try? FileManager.default.removeItem(at: directory)
+            }
+            sampleService = input == .sample ? SimulatedPhotoService() : nil
+            history = nil
+            suggestions = []
+            reviewError = nil
+        }
         self.input = input
         error = nil
         needsSettings = false
@@ -206,6 +260,7 @@ final class ImportModel {
                     activity.finish("\(error.localizedDescription) (\(underlying.domain) \(underlying.code))", issue: true)
                 }
             }
+            if progress.suggestionsAdded > 0 { await refreshSuggestions(id) }
         }
     }
 
@@ -213,7 +268,8 @@ final class ImportModel {
         let sample = input == .sample
         let service: PhotoService
         if sample {
-            service = SimulatedPhotoService()
+            guard let sampleService else { throw PhotoServiceError.invalidResponse }
+            service = sampleService
         } else if let testService {
             service = testService
         } else {
@@ -225,7 +281,9 @@ final class ImportModel {
 
         let history = try ImportHistory(root: sample ? FileManager.default.temporaryDirectory : root,
                                         owner: service.userID)
-        defer { if sample { try? FileManager.default.removeItem(at: history.directory) } }
+        self.history = history
+        await refreshSuggestions(id)
+        try Task.checkCancellation()
         let pipeline = CameraImport(service: service, destination: previewOnly ? nil : PhotoLibrary(), history: history,
                                     pollInterval: sample ? .milliseconds(650) : .seconds(3))
         let report: (ImportProgress) -> Void = { [self] state in
