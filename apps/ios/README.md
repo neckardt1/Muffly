@@ -60,3 +60,9 @@ xcodebuild -project Muffly.xcodeproj -scheme Muffly -destination 'platform=iOS S
 ```
 
 The tests use temporary storage, synthetic credentials and mocked HTTP responses. A signed-in physical run with a Sony is still required to verify USB access, live selection, editing and the final save together.
+
+## Audiobooks
+
+Open Audiobooks → Book library, or choose a title directly. The native player stores downloads by signed-in account and keeps the last position and pending listening events on disk. Play downloads a regular book before starting. Generated editions fetch one part at a time and prefetch the next. Save up to 2h offline downloads whole parts through the two-hour boundary. Shared positions can be selected in the listening log. A seek is recorded but never advances the generation buffer by itself. The speed setting applies to all titles on this account and device.
+
+Use Add or share a book for the existing web upload and sharing controls. Offline copies can outlive sharing until the next successful library refresh.

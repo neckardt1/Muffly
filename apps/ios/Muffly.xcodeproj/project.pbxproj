@@ -171,6 +171,7 @@
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
+                INFOPLIST_FILE = Background.plist;
 				INFOPLIST_KEY_NSCameraUsageDescription = "Muffly imports pictures from your connected USB camera.";
 				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "Muffly saves the best shots as edited JPEGs in Photos.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
@@ -201,6 +202,7 @@
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
+                INFOPLIST_FILE = Background.plist;
 				INFOPLIST_KEY_NSCameraUsageDescription = "Muffly imports pictures from your connected USB camera.";
 				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "Muffly saves the best shots as edited JPEGs in Photos.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;

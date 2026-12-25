@@ -33,6 +33,7 @@ struct MufflyShell: View {
 
     @Environment(\.scenePhase) private var phase
     @State private var account = PhotoAccount()
+    @State private var listener: ListeningPlayer?
     @State private var camera: ImportModel?
     @State private var photoCommand: CameraImportView.Command?
     @State private var screen = Screen.home
@@ -67,6 +68,9 @@ struct MufflyShell: View {
                     }
                     .id(owner)
                 }
+                if let listener {
+                    ListeningView(player: listener).visible(screen == .work(.books))
+                }
                 if let camera {
                     CameraImportView(model: camera, command: $photoCommand)
                         .visible(screen == .work(.photos))
@@ -90,6 +94,8 @@ struct MufflyShell: View {
             UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         }
         .onChange(of: account.userID) {
+            listener?.close()
+            listener = nil
             pages.removeAll()
             data = CommandData()
             unavailable = false
@@ -216,21 +222,30 @@ struct MufflyShell: View {
                 row("Camera setup", "questionmark.circle", .secondary) { photos(.setup) }
                 if !importing { row("Try sample import", "play.circle", .secondary) { photos(sample: true) } }
             }
-        case .books, .sites:
-            let books = app == .books
-            let entries = books ? data.books : data.sites
+        case .books:
             Section {
-                row(books ? "Book library" : "All private sites", app.icon, app.color, entries.map { "\($0.count)" }) {
-                    web(app, books ? "/audiobooks/" : "/sites/")
+                if let title = listener?.book?.title {
+                    row("Resume", "play.circle", app.color, title) { screen = .work(.books) }
                 }
+                row("Book library", app.icon, app.color, data.books.map { "\($0.count)" }) { listen() }
+                row("Add or share a book", "person.badge.plus", app.color) { web(.account, "/audiobooks/") }
+            }
+            if let entries = data.books, !entries.isEmpty {
+                Section("Listen") {
+                    ForEach(entries, id: \.slug) { entry in
+                        row(entry.title, "play", app.color) { listen(entry.slug) }
+                    }
+                }
+            }
+        case .sites:
+            Section {
+                row("All private sites", app.icon, app.color, data.sites.map { "\($0.count)" }) { web(app, "/sites/") }
                 row("Manage sharing", "person.2", app.color) { web(app, "/settings/sharing") }
             }
-            if let entries, !entries.isEmpty {
-                Section(books ? "Listen" : "Open") {
+            if let entries = data.sites, !entries.isEmpty {
+                Section("Open") {
                     ForEach(entries, id: \.slug) { entry in
-                        row(entry.title, books ? "play" : "doc.text", app.color) {
-                            web(app, (books ? "/audiobooks/?book=" : "/sites/") + entry.slug)
-                        }
+                        row(entry.title, "doc.text", app.color) { web(app, "/sites/" + entry.slug) }
                     }
                 }
             }
@@ -277,6 +292,14 @@ struct MufflyShell: View {
         screen = .work(app)
     }
 
+    private func listen(_ slug: String? = nil) {
+        guard let owner = account.userID else { showAccount = true; return }
+        let player = listener ?? ListeningPlayer(api: AccountAPI(account: account, owner: owner))
+        listener = player
+        screen = .work(.books)
+        if let slug { player.select(slug) } else { player.close() }
+    }
+
     private func photos(_ action: CameraImportView.Command? = nil, sample: Bool = false) {
         if camera == nil { camera = ImportModel(account: account) }
         if sample { camera?.start(.sample) }
@@ -315,7 +338,7 @@ struct MufflyShell: View {
                     Button {
                         showApps = false
                         current = app
-                        screen = pages[app] != nil || (app == .photos && camera != nil) ? .work(app) : .commands(app)
+                        screen = pages[app] != nil || (app == .books && listener != nil) || (app == .photos && camera != nil) ? .work(app) : .commands(app)
                     } label: {
                         VStack {
                             Image(systemName: app.icon).font(.title).foregroundStyle(.white)
