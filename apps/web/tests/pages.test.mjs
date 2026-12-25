@@ -23,6 +23,7 @@ const legacyCanaryId = "22222222-2222-4222-8222-222222222222";
 const expectedDigest = id => createHash("sha256")
   .update("neckardtapps:recall-consent:owner:v1:" + id.toLowerCase(), "utf8").digest("hex");
 const fixture = {
+  MUFFLY_APP_ID_PREFIX: "TEST123456",
   NECKARDT_APPS_SUPABASE_URL: "https://abcdefghijklmnopqrst.supabase.co",
   NECKARDT_APPS_SUPABASE_PUBLISHABLE_KEY: "sb_publishable_build_fixture",
   VITE_CANARY_CLIENT_ID: "11111111-1111-4111-8111-111111111111",
@@ -34,7 +35,7 @@ const fixture = {
 const run = (out, vars = {}) => spawnSync(process.execPath, [build, out], {
   encoding: "utf8", env: {
     ...process.env,
-    NECKARDT_APPS_SUPABASE_URL: "", NECKARDT_APPS_SUPABASE_PUBLISHABLE_KEY: "",
+    MUFFLY_APP_ID_PREFIX: "", NECKARDT_APPS_SUPABASE_URL: "", NECKARDT_APPS_SUPABASE_PUBLISHABLE_KEY: "",
     RECALL_SUPABASE_URL: "", RECALL_SUPABASE_PUBLISHABLE_KEY: "",
     VITE_CANARY_CLIENT_ID: "", VITE_CANARY_USER_DIGEST: "", RECALL_LEGACY_CANARY_USER_ID: "",
     VITE_CANARY_USER_ID: "", VITE_CANARY_CALLBACK_URL: "",
@@ -105,7 +106,7 @@ test("Pages serves the app and separate OAuth consent on the custom domain and b
     const done = run(out, fixture);
     assert.equal(done.status, 0, done.stderr);
     await assertOwnerValuesAbsent(out, [primaryOwnerId, legacyCanaryId, expectedDigest(legacyCanaryId)]);
-    assert.deepEqual((await readdir(out)).sort(), ["404.html", "assets", "audiobooks-sw.js", "index.html", "oauth", "recall"]);
+    assert.deepEqual((await readdir(out)).sort(), [".well-known", "404.html", "assets", "audiobooks-sw.js", "index.html", "oauth", "recall"]);
     assert.deepEqual(await readdir(join(out, "oauth")), ["consent"]);
     assert.deepEqual(await readdir(join(out, "oauth", "consent")), ["index.html"]);
     const assets = await readdir(join(out, "assets"));
@@ -117,6 +118,15 @@ test("Pages serves the app and separate OAuth consent on the custom domain and b
     await t.test("Nounly requires a signed-in viewer and the reviewed private quiz", {
       skip: !process.env.CHROME_BIN && !process.env.GITHUB_ACTIONS
     }, () => checkNounly(origin, fixture.NECKARDT_APPS_SUPABASE_URL));
+    const association = await fetch(origin + "/.well-known/apple-app-site-association", { redirect: "error" });
+    assert.equal(association.status, 200);
+    const { applinks: { details: [app] } } = await association.json();
+    assert.deepEqual(app.appIDs, ["TEST123456.com.neckardt.Muffly"]);
+    const paths = app.components.filter(rule => !rule.exclude).map(rule => rule["/"]);
+    for (const path of ["/", "/apps/", "/recall/", "/tasks/", "/sites/*", "/audiobooks/", "/nounly/", "/profile", "/settings/sharing"]) {
+      assert(paths.includes(path));
+    }
+    assert(!paths.some(path => path.startsWith("/oauth") || path === "/*"));
     await t.test("Muffly commands and native token rotation work without browser sign-in", {
       skip: !process.env.CHROME_BIN && !process.env.GITHUB_ACTIONS
     }, () => checkMuffly(origin, fixture.NECKARDT_APPS_SUPABASE_URL));
@@ -238,6 +248,7 @@ test("root build accepts public defaults and refuses partial, secret, or false-h
   try {
     const out = join(tmp, "site");
     for (const bad of [
+      { MUFFLY_APP_ID_PREFIX: "unverified.example" },
       { NECKARDT_APPS_SUPABASE_URL: fixture.NECKARDT_APPS_SUPABASE_URL },
       { NECKARDT_APPS_SUPABASE_PUBLISHABLE_KEY: fixture.NECKARDT_APPS_SUPABASE_PUBLISHABLE_KEY },
       { ...fixture, NECKARDT_APPS_SUPABASE_PUBLISHABLE_KEY: "sb_secret_fake_must_not_ship" },
@@ -249,6 +260,7 @@ test("root build accepts public defaults and refuses partial, secret, or false-h
     }
     const done = run(out);
     assert.equal(done.status, 0, done.stderr);
+    assert(!(await readdir(out)).includes(".well-known"));
     for (const path of ["index.html", "oauth/consent/index.html"]) {
       const js = graphText(await pageGraph(out, await readFile(join(out, path), "utf8")));
       assert(js.includes(defaults.url), path);

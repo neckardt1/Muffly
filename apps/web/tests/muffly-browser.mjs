@@ -24,7 +24,7 @@ export async function checkMuffly(origin, remote) {
       window.webkit = { messageHandlers: { muffly: { postMessage: window.host } } };
     });
     const rows = {
-      account_profiles: { display_name: "Fixture", picture: null },
+      account_profiles: { display_name: "Fixture", picture: null, dot_url: null },
       tasks_read: { lists: [{ id: "private-list", kind: "private" }], tasks: [], focus: [], focusDay: "2026-01-01" },
       recall_study_home: { overall: { fresh: 0, learning: 0, longer: 0 }, categories: [], rounds: [],
         recalls: 0, actions: 0, today_recalls: 0, today_actions: 0, guided_finished_at: null, next_review_at: null },
@@ -44,6 +44,12 @@ export async function checkMuffly(origin, remote) {
       if (request.method() === "OPTIONS") return route.fulfill({ status: 204, headers });
       const name = url.pathname.split("/").at(-1);
       seen.push([name, request.headers().authorization]);
+      if (name === "account_profiles" && request.method() === "POST") {
+        const saved = request.postDataJSON();
+        assert.deepEqual(Object.keys(saved).sort(), ["dot_url", "user_id"]);
+        assert.equal(saved.user_id, owner);
+        rows.account_profiles.dot_url = saved.dot_url;
+      }
       if (name === "tasks_create") {
         created = request.postDataJSON();
         return route.fulfill({ json: "event", headers });
@@ -115,6 +121,22 @@ export async function checkMuffly(origin, remote) {
     await open("/profile");
     await page.locator('input[autocomplete="nickname"]').waitFor();
     assert.equal(await page.getByLabel("Account name").inputValue(), "Fixture");
+    const dot = page.getByLabel("Private Dot link");
+    const save = page.getByRole("button", { name: "Save profile" });
+    await dot.fill("https://chatgpt.com.invalid/dots?id=other");
+    await save.click();
+    await page.getByText("Paste your full", { exact: false }).waitFor();
+    assert.equal(rows.account_profiles.dot_url, null);
+    const destination = "https://chatgpt.com/dots?id=fixture~private";
+    await dot.fill(destination);
+    await save.click();
+    await page.getByText("Profile saved.").waitFor();
+    await page.reload();
+    assert.equal(await dot.inputValue(), destination);
+    await dot.fill("");
+    await save.click();
+    await page.getByText("Profile saved.").waitFor();
+    assert.equal(rows.account_profiles.dot_url, null);
     assert.equal(await page.getByText("Sign out").count(), 0);
     assert.ok(!await page.evaluate(() => JSON.stringify(localStorage).includes("auth-token")));
     assert.ok(seen.every(([, auth]) => ["Bearer first", "Bearer second"].includes(auth)));

@@ -65,6 +65,17 @@ struct CommandData {
                           books: books)
     }
 
+    @MainActor
+    static func dotLink(account: PhotoAccount, owner: UUID) async throws -> URL? {
+        struct Profile: Decodable { let dot_url: String? }
+        let token = try await account.token(for: owner)
+        let path = "account_profiles?select=dot_url&user_id=eq." + owner.uuidString.lowercased()
+        guard let rows: [Profile] = await read(path, token, nil) else { throw URLError(.badServerResponse) }
+        guard let value = rows.first?.dot_url else { return nil }
+        guard let url = MufflyLink.dotURL(value) else { throw URLError(.badURL) }
+        return url
+    }
+
     private static let client = URLSession(configuration: .ephemeral)
 
     private static func read<T: Decodable>(_ path: String, _ token: String, _ arguments: [String: String]?) async -> T? {

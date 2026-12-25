@@ -1,11 +1,13 @@
 import type { getSiteClient } from "./site-client.ts";
 
-export type AccountProfile = { display_name: string; picture: string | null };
+export type AccountProfile = { display_name: string; picture: string | null; dot_url?: string | null };
+export const isDotLink = (url: string) => url.length <= 512 && /^https:\/\/chatgpt\.com\/dots\?id=[A-Za-z0-9_-]+(~[A-Za-z0-9_-]+)?$/.test(url);
 export const emptyProfile: AccountProfile = { display_name: "", picture: null };
 export function profileStore(client: ReturnType<typeof getSiteClient>) {
+  // Pages can arrive before the new nullable profile column on Live Beta.
   return {
     async load(userId: string) {
-      const { data, error } = await client.from("account_profiles").select("display_name,picture")
+      const { data, error } = await client.from("account_profiles").select()
         .eq("user_id", userId).maybeSingle();
       if (error) throw error;
       return data ?? emptyProfile;
@@ -13,7 +15,7 @@ export function profileStore(client: ReturnType<typeof getSiteClient>) {
     async save(userId: string, changes: Partial<AccountProfile>) {
       const { data, error } = await client.from("account_profiles")
         .upsert({ user_id: userId, ...changes }, { defaultToNull: false })
-        .select("display_name,picture").single();
+        .select().single();
       if (error) throw error;
       return data;
     }

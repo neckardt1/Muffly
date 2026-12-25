@@ -15,6 +15,20 @@ To test in the simulator, use the temporary Xcode launch argument pair `-hasSeen
 
 For a simulator smoke test, use a test account. Start a task draft, switch to Habits through Apps and switch back. Verify the draft survives, then open a private site, switch to Account and sign out. Verify the next account has its own views. Try Photos → Try sample import without an account. The SwiftUI preview is in [MufflyShell](Muffly/Shell/MufflyShell.swift).
 
+## Dot and Universal Links
+
+Tap **Dot** from Home or an app. On first use, paste your private ChatGPT Dot link in **Account → Edit profile** and save it. Clear the field to remove the shortcut. Each account has its own destination. On the website, a saved link appears in **Apps → Dot**.
+
+Share normal HTTPS links such as `https://apps.neckardt.com/recall/`, `/tasks/`, `/audiobooks/`, `/nounly/` or `/sites/`. The iPhone opens the matching command list or view after sign-in. A Habits link doesn't start a set. Desktop and devices without the associated build use the website.
+
+To activate on iPhone:
+
+1. Enable **Associated Domains** on the Apple App ID for `com.neckardt.Muffly` and refresh the signing profiles. Copy the App ID prefix from that identifier (the part before `.com.neckardt.Muffly` in a signed build's application identifier).
+2. Set the repository Actions variable `MUFFLY_APP_ID_PREFIX` to that public ten-character prefix and run the existing Pages deployment. Check `https://apps.neckardt.com/.well-known/apple-app-site-association` returns the matching JSON directly and that Apple's CDN has it at `https://app-site-association.cdn-apple.com/a/v1/apps.neckardt.com`.
+3. Once provisioned, set the Muffly target's **Code Signing Entitlements** (`CODE_SIGN_ENTITLEMENTS`) to `MufflyLinks.entitlements` in Debug and Release and archive. Leave `MUFFLY_APNS_ENTITLEMENTS` unset for links alone. If enabling both capabilities, include the associated-domains entry in `Muffly.entitlements` and use the push setting below with that file for signing.
+
+Test from Messages or Dot on a freshly installed signed build, first cold and then while running. Check the same URL on desktop. Opening a link from Safari on the same domain can stay in Safari by design.
+
 ## First import
 
 1. Sign in with an existing Neckardt Apps email and password. Signing in allows private preview and finalist uploads. The phone keeps the session in Keychain. Use the account button to sign out.

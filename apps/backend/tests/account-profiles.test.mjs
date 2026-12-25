@@ -19,6 +19,7 @@ test("account profiles are private to direct, signed-in owners", async t => {
     grant usage on schema auth to authenticated;
   `);
   await db.exec(await readFile(new URL("../supabase/migrations/20261128070821_account_profiles.sql", import.meta.url), "utf8"));
+  await db.exec(await readFile(new URL("../supabase/migrations/20261225102000_profile_dot_url.sql", import.meta.url), "utf8"));
   await db.query("insert into auth.users values ($1), ($2)", [owner, other]);
   const signIn = (sub, extra = {}) => db.query("select set_config('request.jwt.claims',$1,false)",
     [JSON.stringify({ sub, is_anonymous: false, ...extra })]);
@@ -31,12 +32,26 @@ test("account profiles are private to direct, signed-in owners", async t => {
   await assert.rejects(save(owner, "a".repeat(81), null), /check constraint/);
   await assert.rejects(save(owner, "", "https://example.org/picture"), /check constraint/);
   await assert.rejects(db.query("update account_profiles set user_id=$1", [other]), /row-level security/);
+  const dot = "https://chatgpt.com/dots?id=fixture~owner";
+  const change = link => db.query("update account_profiles set dot_url=$1 where user_id=$2", [link, owner]);
+  await change(dot);
+  for (const invalid of ["https://other.example/dots?id=x", dot + "&next=elsewhere", dot + "#secret", dot + "a".repeat(512)]) {
+    await assert.rejects(change(invalid), /check constraint/);
+  }
+  await save(owner, "Edited name", null);
+  assert.deepEqual((await db.query("select dot_url from account_profiles")).rows, [{dot_url: dot}]);
   for (const [sub, extra] of [[other, {}], [owner, {client_id: randomUUID()}], [owner, {is_anonymous: true}]]) {
     await signIn(sub, extra);
     assert.deepEqual((await db.query("select * from account_profiles")).rows, []);
+    assert.equal((await change(null)).affectedRows, 0);
     assert.equal((await db.query("update account_profiles set display_name='blocked'")).affectedRows, 0);
     await assert.rejects(save(owner, "blocked", null), /row-level security/);
   }
+  await signIn(other);
+  await db.query("insert into account_profiles(user_id,dot_url) values ($1,$2)", [other,"https://chatgpt.com/dots?id=other"]);
+  await signIn(owner);
+  assert.deepEqual((await db.query("select dot_url from account_profiles")).rows, [{dot_url: dot}]);
+  assert.equal((await change(null)).affectedRows, 1);
   for (const role of ["anon", "neckardt_apps_oauth", "recall_canary_oauth"]) {
     await db.exec(`reset role; set role ${role}`);
     await assert.rejects(db.query("select * from account_profiles"), /permission denied/);
