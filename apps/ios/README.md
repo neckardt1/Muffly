@@ -79,3 +79,19 @@ finish use the same learning service as the web app. A conflicting answer stays 
 Use the speech bubble to comment, or More → Humanify to request a wording review.
 The latest 50 requests are available to that account through the existing learning summary.
 A request never edits the card or its schedule. Custom sets and browsing stay in Study library.
+
+## Notifications
+
+Account → Account settings & sign out → Enable notifications opts the iPhone into
+morning practice reminders and alerts for completed photo edits. Turn these off in
+Notification settings. Alerts use generic wording. Tapping opens the matching app.
+Test both a development device and a signed TestFlight build. Simulators and local
+provider tests do not verify APNs delivery.
+
+The VPS user service in `ops/muffly-push.service` checks once a minute. It starts
+only with private mode-0600 `apns.p8` and `apns.json` in the existing private
+`~/db-release-state` directory. Use a push-enabled Apple signing key for
+`com.neckardt.Muffly` and a JSON object with its `keyId` and `team` (Team ID).
+Run `systemctl --user start muffly-push` after provisioning. Practice reminders run
+once per device between 8 and 10 a.m. Pacific when practice is pending. Photo edits
+coalesce between passes. No notification contains card text or image data.

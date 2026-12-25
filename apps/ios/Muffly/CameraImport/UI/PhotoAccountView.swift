@@ -1,4 +1,6 @@
 import SwiftUI
+import UIKit
+import UserNotifications
 
 struct PhotoAccountView: View {
     let account: PhotoAccount
@@ -45,6 +47,7 @@ struct PhotoAccountView: View {
                 }
                 if busy { ProgressView() }
                 if let error { Text(error).foregroundStyle(.orange) }
+                if account.userID != nil { NotificationPermissionSection(account: account) }
             }
             .disabled(busy)
             .navigationTitle("Muffly account")
@@ -67,12 +70,80 @@ struct PhotoAccountView: View {
                     try await account.signIn(email: address, password: password)
                     password = ""
                 } else {
+                    await PushDevice.shared.disconnect(account)
                     try await account.signOut()
                 }
                 dismiss()
             } catch {
                 self.error = error.localizedDescription
             }
+        }
+    }
+}
+
+private struct NotificationPermissionSection: View {
+    let account: PhotoAccount
+    @Environment(\.scenePhase) private var phase
+    @Environment(\.openURL) private var openURL
+    @State private var status: UNAuthorizationStatus?
+    @State private var requesting = false
+    @State private var failed = false
+
+    var body: some View {
+        Section("Notifications") {
+            if let status {
+                LabeledContent("Permission", value: description(for: status))
+                if status == .notDetermined {
+                    Text("Get a morning reminder when practice is due and a notification when photo edits are ready.")
+                    Button("Enable notifications") {
+                        requesting = true
+                        Task { await requestPermission() }
+                    }
+                    .disabled(requesting)
+                    if failed { Text("Couldn’t request permission. Try again.") }
+                } else {
+                    if status != .denied {
+                        if let detail = PushDevice.shared.status { Text(detail).font(.footnote) }
+                        Button("Retry registration") { Task { await PushDevice.shared.connect(account) } }
+                    }
+                    Button("Notification settings") {
+                        if let url = URL(string: UIApplication.openNotificationSettingsURLString) {
+                            openURL(url)
+                        }
+                    }
+                }
+            } else {
+                ProgressView("Checking permission")
+            }
+        }
+        .task(id: phase) {
+            if phase == .active {
+                status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
+            }
+        }
+    }
+
+    private func requestPermission() async {
+        defer { requesting = false }
+        let center = UNUserNotificationCenter.current()
+        failed = false
+        do {
+            _ = try await center.requestAuthorization(options: [.alert, .sound, .badge])
+        } catch {
+            failed = true
+        }
+        status = await center.notificationSettings().authorizationStatus
+        await PushDevice.shared.connect(account)
+    }
+
+    private func description(for status: UNAuthorizationStatus) -> String {
+        switch status {
+        case .authorized: "Allowed"
+        case .denied: "Off"
+        case .provisional: "Quiet delivery"
+        case .ephemeral: "Temporary"
+        case .notDetermined: "Not requested"
+        @unknown default: "Unknown"
         }
     }
 }
