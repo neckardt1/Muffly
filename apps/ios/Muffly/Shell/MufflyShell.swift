@@ -34,6 +34,9 @@ struct MufflyShell: View {
     }
 
     @Environment(\.scenePhase) private var phase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var confirmReplay = false
+    @State private var replayingIntro = false
     @State private var account = PhotoAccount()
     @State private var practice: PracticeStore?
     @State private var listener: ListeningPlayer?
@@ -90,6 +93,19 @@ struct MufflyShell: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
             dock
+        }
+        .allowsHitTesting(!replayingIntro)
+        .accessibilityHidden(replayingIntro)
+        .overlay {
+            if replayingIntro {
+                MufflyIntro(audioInUse: { listener?.playing == true }) { replayingIntro = false }
+            }
+        }
+        .alert("Play Muffin Armageddon?", isPresented: $confirmReplay) {
+            Button("Cancel", role: .cancel) {}
+            Button("Play") { replayingIntro = true }
+        } message: {
+            Text("Reduce Motion is on. This plays 16 seconds of rapid motion, flashes and sound.")
         }
         .sheet(isPresented: $showApps) { picker }
         .sheet(isPresented: $showAccount, onDismiss: {
@@ -167,6 +183,23 @@ struct MufflyShell: View {
                 }
             }
             .navigationTitle(app?.rawValue ?? "Home")
+            .toolbar {
+                if app == nil {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            if reduceMotion { confirmReplay = true }
+                            else { replayingIntro = true }
+                        } label: {
+                            Image("Muffin")
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Replay Muffin Armageddon")
+                        .accessibilityHint("Plays the intro with sound.")
+                    }
+                }
+            }
             .refreshable { await refresh() }
             .task(id: account.userID) { await refresh() }
             .onChange(of: phase) { if phase == .active { Task { await refresh() } } }
