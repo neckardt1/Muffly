@@ -1,0 +1,11 @@
+[Unit]
+Description=Rehearse Muffly in disposable mobile browser accounts
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/neckardt-release
+Environment=DOCKER_HOST=unix://%t/docker.sock
+Environment=PATH=%h/.local/lib/neckardt-docker:/usr/lib/postgresql/17/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 ops/morning/run.py
+TimeoutStartSec=340
+UMask=0077
