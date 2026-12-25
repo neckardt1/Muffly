@@ -28,11 +28,12 @@ private enum Module: String, CaseIterable {
 
 struct MufflyShell: View {
     private enum Screen: Equatable {
-        case home, commands(Module), work(Module)
+        case home, commands(Module), work(Module), practice
     }
 
     @Environment(\.scenePhase) private var phase
     @State private var account = PhotoAccount()
+    @State private var practice: PracticeStore?
     @State private var listener: ListeningPlayer?
     @State private var camera: ImportModel?
     @State private var photoCommand: CameraImportView.Command?
@@ -68,6 +69,9 @@ struct MufflyShell: View {
                     }
                     .id(owner)
                 }
+                if let practice {
+                    PracticeView(store: practice) { center(.habits) }.visible(screen == .practice)
+                }
                 if let listener {
                     ListeningView(player: listener).visible(screen == .work(.books))
                 }
@@ -78,7 +82,7 @@ struct MufflyShell: View {
                 switch screen {
                 case .home: commands(nil)
                 case .commands(let app): commands(app)
-                case .work: EmptyView()
+                case .work, .practice: EmptyView()
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -94,6 +98,8 @@ struct MufflyShell: View {
             UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         }
         .onChange(of: account.userID) {
+            practice = nil
+            if screen == .practice { center(.habits) }
             listener?.close()
             listener = nil
             pages.removeAll()
@@ -105,6 +111,14 @@ struct MufflyShell: View {
                 if case .work(let app) = screen { screen = .commands(app) }
             } else {
                 camera?.accountChanged()
+            }
+        }
+        .task(id: account.userID) {
+            guard let owner = account.userID else { return }
+            let saved = PracticeStore(api: AccountAPI(account: account, owner: owner))
+            if !saved.state.pending.isEmpty || !saved.state.feedback.isEmpty {
+                practice = saved
+                await saved.sync()
             }
         }
         .onAppear {
@@ -194,15 +208,15 @@ struct MufflyShell: View {
             }
         case .habits:
             Section("Practice") {
-                row("Study library", "books.vertical", .green, due) { web(app, "/recall/") }
+                row("Practice now", "play.fill", .green, due) { study() }
+                row("Study library", "books.vertical", .green) { web(app, "/recall/") }
                 row("Browse cards", "rectangle.stack", .green) { web(app, "/recall/?view=browse") }
             }
             if let rounds = data.practice?.rounds, !rounds.isEmpty {
                 Section("In progress") {
                     ForEach(rounds, id: \.id) { round in
-                        let kind = round.independent ? "study" : "guided"
                         row(round.independent ? "Resume set" : "Daily practice", "play", .green, "\(round.answered) / \(round.total)") {
-                            web(app, "/recall/?view=" + kind + "/" + round.id.uuidString.lowercased())
+                            study(round.id)
                         }
                     }
                 }
@@ -292,6 +306,15 @@ struct MufflyShell: View {
         screen = .work(app)
     }
 
+    private func study(_ id: UUID? = nil) {
+        guard let owner = account.userID else { showAccount = true; return }
+        let session = practice ?? PracticeStore(api: AccountAPI(account: account, owner: owner))
+        practice = session
+        current = .habits
+        screen = .practice
+        Task { await session.open(id?.uuidString.lowercased()) }
+    }
+
     private func listen(_ slug: String? = nil) {
         guard let owner = account.userID else { showAccount = true; return }
         let player = listener ?? ListeningPlayer(api: AccountAPI(account: account, owner: owner))
@@ -311,7 +334,7 @@ struct MufflyShell: View {
     private var dock: some View {
         HStack(spacing: 0) {
             tab("Account", Module.account.icon, screen == .commands(.account) || screen == .work(.account)) { center(.account) }
-            tab(current.rawValue, current.icon, screen == .commands(current) || screen == .work(current)) { center(current) }
+            tab(current.rawValue, current.icon, screen == .commands(current) || screen == .work(current) || screen == .practice) { center(current) }
             tab("Apps", "square.grid.2x2", showApps) { showApps = true }
             tab("Home", "house", screen == .home) { screen = .home }
         }
@@ -338,6 +361,7 @@ struct MufflyShell: View {
                     Button {
                         showApps = false
                         current = app
+                        if app == .habits && practice != nil { screen = .practice; return }
                         screen = pages[app] != nil || (app == .books && listener != nil) || (app == .photos && camera != nil) ? .work(app) : .commands(app)
                     } label: {
                         VStack {

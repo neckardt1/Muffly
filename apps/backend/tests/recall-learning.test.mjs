@@ -191,3 +191,18 @@ test('a shared completion preserves recall order and leaves out deliberate corre
   assert.deepEqual([result.review_count,result.superseded_count],[4,0]);
   assert.deepEqual(result.items.map(i=>[i.position,i.card_id]),[[0,ids[0]],[1,ids[1]],[2,ids[0]],[3,ids[3]]]);
 });
+
+test('card feedback replays once, stays private and leaves the schedule intact', async t => {
+  const {db,owner,other,call,card,schedule} = await fixture(t);
+  const id = await card('A cue');
+  const original = await schedule(id);
+  const args = {p_id:randomUUID(),p_card:id,p_kind:'comment',p_note:'Clarify the cue'};
+  for (let i=0;i<2;i++) assert.equal(await call('recall_feedback',args),args.p_id);
+  await assert.rejects(call('recall_feedback',{...args,p_note:'Different'}));
+  await assert.rejects(rpc(db,other,'recall_feedback',args));
+  await assert.rejects(rpc(db,other,'recall_feedback',{...args,p_owner:owner}));
+  await call('recall_feedback',{...args,p_id:randomUUID(),p_kind:'humanify',p_note:''});
+  assert.equal((await call('recall_study_home')).learning.feedback.length,2);
+  assert.deepEqual((await rpc(db,other,'recall_study_home'))[0].recall_study_home.learning.feedback,[]);
+  assert.deepEqual(await schedule(id),original);
+});
