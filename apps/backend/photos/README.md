@@ -1,0 +1,47 @@
+# Sony burst API
+
+Use the existing Supabase project, publishable key and the user's signed-in password session.
+One job represents one burst from CameraImport. Keep the ordered local shot IDs, original
+capture dates and a lowercase UUID on the phone. Send no names, paths or EXIF in the manifest.
+
+1. POST `/rest/v1/rpc/photo_begin` with `{"p_job":"<uuid>","p_formats":["arw","dng"]}`.
+   Use 1–20 RAW shots, lowercase formats, pairing any companion JPEG with its RAW.
+   Reusing a job ID with the same manifest returns current state.
+2. Upload an upright, metadata-stripped JPEG for each index in `missing`, ideally 1024 px
+   on the long side and at most 2 MiB. Use the private `photos` bucket and object name
+   `<user-uuid>/<job-uuid>/preview/<index>.jpg`. Indices start at zero. No upsert.
+3. Poll `POST /rest/v1/rpc/photo_status` with `{"p_job":"<uuid>"}` every few seconds
+   while active. All three RPCs return the same JSON shape. For example, after selection
+
+   ```json
+   {"stage":"need_raw","pick":1,"missing":[],"raw":"<user-uuid>/<job-uuid>/raw/1.dng","result":null,"detail":null}
+   ```
+
+   | Stage | Phone behavior |
+   | --- | --- |
+   | previews | Send only missing indices. Empty means queued. |
+   | selecting | Wait for Codex. |
+   | rejected | No keeper. Record the reviewed burst. |
+   | need_raw | Upload only the picked original to `raw` if non-null (50 MiB maximum). Null means received. |
+   | developing | Show `detail` for proof, review and export progress. |
+   | ready | Authenticated download of `result` from the same bucket. Save JPEG via PhotoKit with the local capture date. |
+   | failed | Show `detail`. Retry transient errors, or cancel and start a new job for corrupt input. |
+   | saved, cancelled | Terminal. The worker removes all remote files. |
+
+4. POST `/rest/v1/rpc/photo_action` with `{"p_job":"<uuid>","p_action":"saved"}` **after**
+   PhotoKit and local history confirm success. Other actions are `retry` and `cancelled`.
+   Rejected bursts also clean up automatically. Unacknowledged jobs retain their files.
+
+Persist the queue under the signed-in user. On reconnect or a lost upload response, fetch
+status again before sending any bytes. A missing original needs the card reconnected.
+Never mark a failed save as imported. No local development fallback.
+
+## Worker
+
+The VPS user timer runs `python3 -B apps/backend/photos/worker.py` from the trusted checkout
+with the existing private SQL connection, Codex CLI login, bubblewrap, ImageMagick and
+darktable 5.4. The worker claims one job at a time. Each Storage request needs its random
+30-minute job ticket. Codex receives stripped previews and rendered proofs. It returns a
+frame index or bounded edit values. RAW decoding and JPEG rendering run without networking.
+
+Run `node --test apps/backend/tests/photos.test.mjs` for isolation and protocol tests.
