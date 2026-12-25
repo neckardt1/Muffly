@@ -48,7 +48,7 @@ jobs:
       - name: Build public site
         if: steps.plan.outputs.publish == 'true'
         env:
-          MUFFLY_APP_ID_PREFIX: ${{ vars.MUFFLY_APP_ID_PREFIX }}
+          MUFFLY_APP_ID_PREFIX: "63J3699TPK"
           VITE_CANARY_USER_DIGEST: ${{ vars.RECALL_CANARY_USER_DIGEST }}
           RECALL_LEGACY_CANARY_USER_ID: ${{ !vars.RECALL_CANARY_USER_DIGEST && vars.RECALL_CANARY_USER_ID || '' }}
           VITE_CANARY_CLIENT_ID: ${{ vars.RECALL_CANARY_CLIENT_ID }}

@@ -21,11 +21,7 @@ Tap **Dot** from Home or an app. On first use, paste your private ChatGPT Dot li
 
 Share normal HTTPS links such as `https://apps.neckardt.com/recall/`, `/tasks/`, `/audiobooks/`, `/nounly/` or `/sites/`. The iPhone opens the matching command list or view after sign-in. A Habits link doesn't start a set. Desktop and devices without the associated build use the website.
 
-To activate on iPhone:
-
-1. Enable **Associated Domains** on the Apple App ID for `com.neckardt.Muffly` and refresh the signing profiles. Copy the App ID prefix from that identifier (the part before `.com.neckardt.Muffly` in a signed build's application identifier).
-2. Set the repository Actions variable `MUFFLY_APP_ID_PREFIX` to that public ten-character prefix and run the existing Pages deployment. Check `https://apps.neckardt.com/.well-known/apple-app-site-association` returns the matching JSON directly and that Apple's CDN has it at `https://app-site-association.cdn-apple.com/a/v1/apps.neckardt.com`.
-3. Once provisioned, set the Muffly target's **Code Signing Entitlements** (`CODE_SIGN_ENTITLEMENTS`) to `MufflyLinks.entitlements` in Debug and Release and archive. Leave `MUFFLY_APNS_ENTITLEMENTS` unset for links alone. If enabling both capabilities, include the associated-domains entry in `Muffly.entitlements` and use the push setting below with that file for signing.
+Pages publishes the association for `63J3699TPK.com.neckardt.Muffly`. Debug and Release use `MufflyLinks.entitlements` by default. After deployment, check the JSON at [the origin](https://apps.neckardt.com/.well-known/apple-app-site-association) and [Apple’s CDN](https://app-site-association.cdn-apple.com/a/v1/apps.neckardt.com).
 
 Test from Messages or Dot on a freshly installed signed build, first cold and then while running. Check the same URL on desktop. Opening a link from Safari on the same domain can stay in Safari by design.
 
@@ -98,10 +94,10 @@ A request never edits the card or its schedule. Custom sets and browsing stay in
 
 ## Notifications
 
-Push delivery is pending Apple signing setup. Enable Push Notifications for the app
-identifier in the Apple Developer account and refresh the Xcode Cloud signing profiles.
-Then set the Xcode build setting `MUFFLY_APNS_ENTITLEMENTS = Muffly.entitlements`
-and verify an archive. Until then, permission can be requested but registration stays off.
+Push registration stays off until the provider is configured. When enabling it,
+copy the associated-domains entry into `Muffly.entitlements` so links keep working,
+set `MUFFLY_APNS_ENTITLEMENTS = Muffly.entitlements` and verify the signed archive.
+Users can already grant notification permission.
 
 Account → Account settings & sign out → Enable notifications opts a configured iPhone into
 morning practice reminders and alerts for completed photo edits. Turn these off in
