@@ -124,6 +124,8 @@ test("book audio, membership, listener attribution and offline replays", async t
   assert.equal(await reserve(1),"default"); // A render beats the confirmation.
   await assert.rejects(trial(a,"start"),/Refresh/);
   await offer();
+  await db.query("update audiobooks.editions set estimated_seconds=12000 where slug=$1",[slug]);
+  assert.equal((await manifest(b))[slug].estimated_seconds,12000);
   const before = (await manifest(a))[slug];
   assert.deepEqual(before.trial,{first:1,count:6,status:"available",can_manage:true,extra_cents:48,total_cents:144});
   assert.equal((await manifest(b))[slug].trial,undefined);

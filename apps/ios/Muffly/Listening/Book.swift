@@ -16,10 +16,18 @@ struct Book: Codable, Identifiable {
         let title: String
         let seconds: Double
         let paths: [String]
+        var model: String?
+    }
+    struct Trial: Codable {
+        let status: String
+        let first, count, extra_cents, total_cents: Int
+        let can_manage: Bool
     }
     struct Edition: Codable {
         let status: String
         let segments: [Segment]
+        var estimated_seconds: Double?
+        var trial: Trial?
     }
 
     let slug: String
@@ -97,6 +105,12 @@ struct ListeningLog: Codable {
         }
         guard total > 0 else { return (partial ? "Queued" : time(position) + " · Duration unknown", partial ? nil : stamp) }
         let left = max(0, total-position)
+        if partial, let estimate = book.edition?.estimated_seconds, estimate > max(position,total) {
+            let minutes = max(5, Int(((estimate-position)/Double(speed)/3).rounded()) * 5)
+            let duration = minutes >= 60 ? "\(minutes/60)h \(minutes%60)m" : "\(minutes)m"
+            return ("≈\(duration) left in book" + String(format: " at %.2f×", Double(speed)/100)
+                + " · " + time(left*100/Double(speed)) + " ready", left > 0 ? stamp : nil)
+        }
         if left == 0 { return (partial ? "Caught up · More pending" : "100% · Finished", nil) }
         let start = partial ? time(position) + " in" : "\(min(99, Int(position/total*100)))%"
         let remaining = time(left*100/Double(speed)) + (partial ? " ready" : " left")

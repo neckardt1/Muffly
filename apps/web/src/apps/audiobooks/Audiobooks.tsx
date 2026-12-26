@@ -20,6 +20,13 @@ export function bookProgress(book:Book,position:number,speed:number,duration=0) 
   const total = book.edition ? book.edition.segments.reduce((n,s)=>n+s.seconds,0) : duration;
   const partial = !!book.edition && book.edition.status!=="complete";
   if (!total) return {text:partial?"Queued":clock(position)+" · Duration unknown",finished:partial};
+  const estimate = book.edition?.estimated_seconds;
+  if (partial && estimate && estimate>Math.max(position,total)) {
+    const minutes = Math.max(5,Math.round((estimate-position)*100/speed/300)*5);
+    const duration = minutes>=60 ? Math.floor(minutes/60)+"h "+minutes%60+"m" : minutes+"m";
+    return {text:"≈"+duration+" left in book at "+(speed/100).toFixed(2)+"× · "+
+      clock(Math.ceil(Math.max(0,total-position)*100/speed))+" ready",finished:position>=total};
+  }
   if (position>=total) return {text:partial?"Caught up · More pending":"100% · Finished",finished:true};
   const start = partial ? clock(position)+" in" : Math.floor(position/total*100)+"%";
   return {text:start+" · "+clock(Math.ceil((total-position)*100/speed))+

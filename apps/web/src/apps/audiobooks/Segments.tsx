@@ -1,3 +1,4 @@
+import { sharingClient } from "../sites/sharing";
 import { chapters } from "./chapters";
 import { ChapterNav } from "./ChapterNav";
 import { useEffect, useRef, useState } from "react";
@@ -13,6 +14,20 @@ type Props = { auto:boolean; user:string; book:Book; resume:number; speed:number
 
 export function Segments({ auto,user, book, resume, speed, rate, save, jump, catchUp }:Props) {
   const edition = book.edition!;
+  const trial = edition.trial;
+  const [busy,setBusy] = useState(false);
+  const [failed,setFailed] = useState(false);
+  const [revealed,reveal] = useState<number>();
+  async function manage() {
+    if (!trial?.can_manage || busy) return;
+    setBusy(true);
+    try {
+      await sharingClient().rpc("audiobook_trial",{p_user:user,p_slug:book.slug,p_first:trial.first,
+        p_action:trial.status==="available"?"start":"stop"}).throwOnError();
+      setFailed(false);
+    } catch { setFailed(true); }
+    finally { setBusy(false); window.dispatchEvent(new Event("focus")); }
+  }
   const parts = edition.segments;
   let total = 0;
   const starts = parts.map(part => { const start = total; total += part.seconds; return start; });
@@ -32,6 +47,7 @@ export function Segments({ auto,user, book, resume, speed, rate, save, jump, cat
   const audio = useRef<HTMLAudioElement>(null);
   const index = target.index;
   const part = parts[index];
+  useEffect(()=>reveal(undefined),[index]);
   const offset = starts[index] ?? 0;
   const last = useRef(0);
   const playingFrom = useRef(0);
@@ -206,6 +222,19 @@ export function Segments({ auto,user, book, resume, speed, rate, save, jump, cat
       </ChapterNav>
       <small>{cached.size} of {parts.length} files offline</small>
     </>}
+    {trial && <details>
+      <summary>Blind voice trial · {trial.status}</summary>
+      {trial.status==="available" ? <p>Next six sections in random order. Three Full, three Turbo. Up to 4,000 characters each.
+        Up to ${(trial.total_cents/100).toFixed(2)} total · ${(trial.extra_cents/100).toFixed(2)} extra vs Turbo.</p>
+        : <p>Starts at section {trial.first+1} · {trial.count} sections</p>}
+      {trial.can_manage && <>
+        {trial.status==="active" && <small>Stopping keeps audio already committed.</small>}
+        <button disabled={busy} onClick={manage}>{trial.status==="available"?"Start paid trial":"Stop future trial sections"}</button>
+      </>}
+      {failed && <small>Couldn’t confirm the change. Refresh before retrying.</small>}
+      {part?.model && (revealed===index ? <p>{part.model}</p> :
+        <button onClick={()=>reveal(index)}>Reveal current section’s model</button>)}
+    </details>}
     {error && <button onClick={()=>setTarget({...target,time:position})}>{error} Retry</button>}
   </>;
 }

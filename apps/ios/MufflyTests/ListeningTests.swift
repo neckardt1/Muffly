@@ -28,6 +28,8 @@ struct ListeningTests {
         #expect(status.recent != nil)
         book.edition = .init(status: "ready", segments: segments)
         #expect(log.progress(book, owner: me, speed: 150).text.contains("5:00 ready"))
+        book.edition?.estimated_seconds = 5550
+        #expect(log.progress(book, owner: me, speed: 150).text == "≈1h 0m left in book at 1.50× · 5:00 ready")
         #expect(log.progress(book, owner: me, speed: 150, current: 600).recent == nil)
     }
 
