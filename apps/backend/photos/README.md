@@ -90,10 +90,17 @@ Never mark a failed save as imported. No local development fallback.
 
 The VPS user timer runs `python3 -B apps/backend/photos/worker.py` from the trusted checkout
 with the existing private SQL connection, Codex CLI login, bubblewrap, ImageMagick and
-darktable 5.4. The worker runs up to two independent jobs, each in its own temporary folder.
-Each burst can fetch two previews at a time. Only one darktable render runs at a time
-so downloads and Codex waits can overlap within the VPS memory budget. Each Storage request needs its random
-30-minute job ticket. Codex receives stripped previews and rendered proofs. It returns ranked choices, a legacy
+darktable 5.4. The worker runs up to three independent jobs, each in its own temporary folder.
+Each burst can fetch two previews at a time. Up to two Codex calls can overlap with one
+two-thread darktable render. The 1120-pixel proofs use early downsampling. The full export
+keeps the original resolution and quality settings. A stage update renews the active
+30-minute ticket. Cancelled, expired and replaced tickets cannot renew. Codex receives stripped previews and rendered proofs. It returns ranked choices, a legacy
 frame index or bounded edit values. RAW decoding and JPEG rendering run without networking.
 
 Run `node --test apps/backend/tests/photos.test.mjs` for isolation and protocol tests.
+
+On the VPS, `python3 -B apps/backend/photos/report.py --minutes 15` summarizes the live queue,
+CPU and memory, completed edits per minute, stage times, slot waits, transfer volumes and failures.
+The rate counts worker decisions over the requested window. The phone reports decisions it observed
+over the last minute. Journal events use a fresh random tag per attempt and omit image content,
+filenames, credentials, account identifiers, prompts and answers.
