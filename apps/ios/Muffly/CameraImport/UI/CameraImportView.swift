@@ -10,6 +10,7 @@ struct CameraImportView: View {
     @Binding var command: Command?
     @State private var accountPresented = false
     @State private var cancelPresented = false
+    @State private var skipIssue: PhotoIssue?
     @State private var setupPresented = false
     @State private var reviewPresented = false
     @State private var activityPresented = false
@@ -27,6 +28,10 @@ struct CameraImportView: View {
     private var working: Bool { model.isRunning }
     private var sample: Bool { model.input == .sample }
     private var photosBlocked: Bool { photos == .denied || photos == .restricted }
+    private var presenting: Bool {
+        accountPresented || cancelPresented || setupPresented || reviewPresented ||
+            activityPresented || folderPresented || folderError != nil || skipIssue != nil
+    }
 
     private let accent = Color(red: 1, green: 0.48, blue: 0.32)
     private let backdrop = Color(uiColor: .systemGroupedBackground)
@@ -36,7 +41,15 @@ struct CameraImportView: View {
             VStack(alignment: .leading, spacing: 22) {
                 header
                 summary
-                if !model.needsSignIn { stages }
+                if !model.needsSignIn {
+                    if model.lastReceipt == nil && !sample {
+                        Text("Copies RAWs to this iPhone; uploads small previews and only shortlisted RAWs for Codex edits.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    stages
+                    if !sample { receipt }
+                    if !model.issues.isEmpty { issues }
+                }
                 if let error = model.reviewError { notice(error) }
                 if let first = model.suggestions.first {
                     Button { reviewPresented = true } label: {
@@ -93,6 +106,7 @@ struct CameraImportView: View {
             }
         }
         .tint(accent)
+        .onChange(of: presenting, initial: true) { model.presentingUI = presenting }
         .sheet(isPresented: $accountPresented) { PhotoAccountView(account: model.account) }
         .sheet(isPresented: $reviewPresented) { SuggestionReview(model: model).tint(accent) }
         .onChange(of: model.account.userID) { reviewPresented = false }
@@ -106,6 +120,15 @@ struct CameraImportView: View {
         } message: {
             Text("The server will discard this work. Your camera originals stay untouched.")
         }
+        .confirmationDialog("Skip this work?", isPresented: Binding(
+            get: { skipIssue != nil }, set: { if !$0 { skipIssue = nil } }), titleVisibility: .visible, presenting: skipIssue) { issue in
+                Button("Skip", role: .destructive) {
+                    model.resolveIssue(issue, recovery: .skip)
+                    skipIssue = nil
+                }
+            } message: { issue in
+                Text("Skip " + issue.name + " from this import? Your camera originals are untouched. Muffly won’t import these same shots again.")
+            }
         .sheet(isPresented: $setupPresented) { CameraSetupView(model: model) }
         .sheet(isPresented: $activityPresented) { ActivityView(model: model) }
         .fileImporter(isPresented: $folderPresented, allowedContentTypes: [.folder]) { selection in
@@ -172,6 +195,9 @@ struct CameraImportView: View {
                     if let message = model.error {
                         notice(message)
                         if let hint = model.recoveryHint { Text(hint).font(.subheadline) }
+                    } else if model.stopped {
+                        Text("Resume whenever you’re ready. Work already on the server may finish while paused.")
+                            .foregroundStyle(.secondary)
                     } else if model.waiting && model.copyError == nil {
                         Text(waitingHint).foregroundStyle(.secondary)
                     } else if complete && !model.copying {
@@ -227,9 +253,90 @@ struct CameraImportView: View {
             }
             Divider()
             row("Review", "\(automatic) \(model.previewOnly ? "picked" : "auto-saved") · \(optional) ready", "photo.stack")
-            if photosBlocked && !sample { notice("Add to Photos access denied.") }
+            if photosBlocked && !sample { notice("Add to Photos is off. Edits can continue; enable access to save approved photos.") }
         }
         .padding(16).background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    @ViewBuilder private var receipt: some View {
+        if let recent = model.lastReceipt {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Latest import").font(.headline)
+                    Spacer()
+                    Text(recent.date, format: .dateTime.month().day().hour().minute())
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Text("\(recent.copied)/\(recent.planned) copied · \(recent.saved) saved · \(recent.suggestions) to review")
+                    .font(.subheadline.monospacedDigit())
+                if recent.issues > 0 || recent.pending > 0 {
+                    Text("\(recent.issues) issues · \(recent.pending) jobs pending").font(.caption).foregroundStyle(.secondary)
+                }
+                if model.workingBytes > 0 {
+                    Text("Muffly working storage · " + ByteCountFormatter.string(fromByteCount: model.workingBytes, countStyle: .file))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .padding(14).background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 14))
+        }
+    }
+
+    private var issues: some View {
+        let permission = model.issues.filter { $0.issue.kind != .processing }
+        let failed = model.issues.filter { $0.issue.kind == .processing }
+        return VStack(alignment: .leading, spacing: 12) {
+            if !permission.isEmpty {
+                Text("\(permission.count) approved \(permission.count == 1 ? "edit" : "edits") awaiting Photos")
+                    .font(.headline)
+                Text("Finished JPEGs are saved in Muffly until Photos access is available.")
+                    .font(.caption).foregroundStyle(.secondary)
+                if permission.contains(where: { $0.issue.kind == .photos }) {
+                    Button("Allow Photos") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                    }.font(.subheadline.bold())
+                } else {
+                    Button("Resume saves") { Task { await model.resumeSaved() } }
+                        .font(.subheadline.bold())
+                        .disabled(model.stopped)
+                }
+            }
+            if !failed.isEmpty {
+                if !permission.isEmpty { Divider() }
+                Text("\(failed.count) \(failed.count == 1 ? "item needs" : "items need") attention").font(.headline)
+                if failed.count > 3 {
+                    DisclosureGroup("Show failed items") {
+                        ForEach(failed) { issue in issueRow(issue) }
+                    }
+                } else {
+                    ForEach(failed) { issue in issueRow(issue) }
+                }
+            }
+            if !permission.isEmpty {
+                DisclosureGroup("Manage waiting saves") {
+                    ForEach(permission) { issue in issueRow(issue) }
+                }.font(.subheadline)
+            }
+        }
+        .padding(14).background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func issueRow(_ issue: PhotoIssue) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(issue.name + (issue.shots > 1 ? " · \(issue.shots) shots" : ""))
+                .font(.subheadline.bold())
+            if issue.issue.kind == .processing {
+                Text(issue.issue.message).font(.caption).foregroundStyle(.secondary)
+            }
+            HStack {
+                if issue.issue.kind == .processing {
+                    Button("Retry") { model.resolveIssue(issue, recovery: .retry) }
+                        .disabled(model.processing || model.stopped || model.isStopping)
+                }
+                Spacer()
+                Button("Skip", role: .destructive) { skipIssue = issue }
+                    .disabled(model.processing || model.stopped || model.isStopping)
+            }.font(.subheadline.bold())
+        }
     }
 
     @ViewBuilder private func meter(_ name: String, _ done: Int, _ total: Int, _ icon: String, _ unit: String) -> some View {
@@ -259,6 +366,7 @@ struct CameraImportView: View {
     }
 
     private var resultHint: String {
+        if !model.issues.isEmpty { return "Available edits are finished. Retry or skip the remaining issues below." }
         if state.total == 0, state.rawFiles == 0 { return "Choose a folder with ARW or DNG originals. JPEGs work as companions." }
         if state.skipped > 0 { return "Canceled shots stay on the camera." }
         if state.total == 0 { return "No new originals on this card." }
@@ -282,7 +390,7 @@ struct CameraImportView: View {
         if [.selecting, .developing, .queued].contains(state.stage) {
             return "Still checking the server every three seconds. You can reopen Muffly to resume."
         }
-        return "This step is taking longer than usual. You can stop and retry."
+        return "This step is taking longer than usual. You can pause and resume."
     }
 
     private func row(_ name: String, _ value: String, _ icon: String) -> some View {
@@ -311,10 +419,10 @@ struct CameraImportView: View {
                     Button("Import a folder") { folderPresented = true }
                     if model.copyError != nil { Button("Check camera") { model.start(.camera) } }
                 }
-                Button(model.isStopping ? "Stopping…" : "Stop import") { model.stop() }
+                Button(model.isStopping ? "Pausing…" : "Pause import") { model.stop() }
                     .buttonStyle(ImportButton()).disabled(model.isStopping)
             } else {
-                if model.needsSettings || photosBlocked {
+                if (model.needsSettings || photosBlocked) && !model.issues.contains(where: { $0.issue.kind == .photos }) {
                     Button("Open Muffly settings") {
                         if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
                     }.buttonStyle(ImportButton())
@@ -362,7 +470,8 @@ struct CameraImportView: View {
     }
 
     private var primaryAction: String {
-        if model.error != nil { return model.stopped ? "Start again" : "Try again" }
+        if model.stopped { return "Resume import" }
+        if model.error != nil { return "Try again" }
         return sample ? "Done" : "Check for new shots"
     }
 }
