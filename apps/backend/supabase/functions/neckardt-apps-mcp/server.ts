@@ -59,7 +59,7 @@ export function createHandler(projectUrl: string, testKeys?: JWTVerifyGetKey, ev
       if (req.method === "server/discover")
         return { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: advertised };
       if (!allowedEvents) throw new McpError(ErrorCode.MethodNotFound, "Method not found");
-      try { return await allowedEvents.handle(req.method, req.params, authenticated?.subject ?? null); }
+      try { return await allowedEvents.handle(req.method, req.params, authenticated?.subject ?? null, authenticated); }
       catch (error) {
         if (error instanceof McpError) throw error;
         throw new McpError(ErrorCode.InternalError, "Event service unavailable");

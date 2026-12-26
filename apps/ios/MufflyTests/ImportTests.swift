@@ -1017,6 +1017,30 @@ struct ImportTests {
         #expect(try await db.pending().isEmpty)
     }
 
+    @Test func retryBatchComparisonWhileOtherPartsWaitForIt() async throws {
+        defer { clean() }
+        let model = ImportModel(service: service, library: library, root: root)
+        let card = Card()
+        card.files += [file("next.ARW", 90), file("next.JPG", 90)]
+        var resumed = false
+        service.onStatus = { [service] id in
+            if resumed { return PhotoStatus(stage: .rejected) }
+            if service.jobs.count < 2 { return PhotoStatus(stage: .selecting) }
+            return PhotoStatus(stage: id == service.jobs.first ? .failed : .selecting, detail: "Batch retry")
+        }
+        service.onRetry = { _ in resumed = true; return PhotoStatus(stage: .rejected) }
+        defer { model.stop(); service.onStatus = nil; service.onRetry = nil }
+        model.read(.camera, source: card)
+        try await until { model.processing && !model.issues.isEmpty && !model.copying }
+        let parts = Array(service.parts.values)
+        #expect(Set(parts.map { $0.batch }).count == 1)
+        #expect(parts.allSatisfy { $0.part.count == 2 } && Set(parts.map { $0.part.index }) == [0,1])
+        model.resolveIssue(try #require(model.issues.first), recovery: .retry)
+        try await until { !model.processing }
+        #expect(resumed && model.issues.isEmpty && model.error == nil && model.copy.safeToUnplug)
+        #expect(service.jobs.count == 2 && library.dates.isEmpty)
+    }
+
     @Test func oneFailedBurstDoesNotStopOtherEditsAndCanBeRetried() async throws {
         defer { clean() }
         let model = ImportModel(service: service, library: library, root: root)
@@ -1349,6 +1373,15 @@ struct ImportTests {
         try await until { !again.copying && service.jobs.count == 2 }
         #expect(second.downloads == ["added.ARW"])
         #expect(again.workload.id == group && again.workload.bursts == 2 && again.workload.frames == 5)
+        let initial = try #require(service.parts[service.jobs[0]])
+        let added = try #require(service.parts[service.jobs[1]])
+        #expect(initial.batch != added.batch && initial.part.count == 1 && added.part.count == 1)
+        service.pins = [added.batch: [first]]
+        await again.refreshFocus()
+        #expect(again.suggestions.first?.highlighted == false)
+        service.pins = [initial.batch: [first]]
+        await again.refreshFocus()
+        #expect(again.suggestions.first?.highlighted == true)
         finish = true
         try await until { !again.isRunning }
         #expect(again.error == nil && again.workload.edited == 4 && again.workload.edits == 4)
@@ -1505,6 +1538,13 @@ private final class Server: PhotoService {
     var dropRaw = false
     var dropReceipt = false
     var brokenJPEG = false
+    var parts = [UUID: (batch: UUID, part: PhotoBatchPart)]()
+    var pins = [UUID: [UUID]]()
+    func beginBatch(job: UUID, formats: [String], batch: UUID, part: PhotoBatchPart) async throws -> PhotoStatus {
+        parts[job] = (batch, part)
+        return try await begin(job: job, formats: formats)
+    }
+    func reviewFocus(_ batches: Set<UUID>) async throws -> [UUID: [UUID]] { pins }
     var queueSnapshot = [UUID: PhotoEditState]()
     var queueQueries = [Set<UUID>]()
     func editQueue(_ jobs: Set<UUID>) async throws -> [UUID: PhotoEditState] {

@@ -1,12 +1,31 @@
-# Sony burst API
+# Camera imports
 
 Use the existing Supabase project, publishable key and the user's signed-in password session.
-Start one selection job per burst from CameraImport. Keep the ordered local shot IDs, original
+Each newly discovered card import has a private editorial ID. Keep the ordered local shot IDs, original
 capture dates and a lowercase UUID on the phone. Send no names, paths or EXIF in the manifest.
 
-## Shortlist and edited review
+## Batch curation
 
-New clients start with `photo_begin_shortlist`. A ranked parent with `shortlist: true` returns only
+New imports use `photo_begin_batch` with a job UUID, formats, the stable import UUID,
+a zero-based part index and the part count. The existing bursts carry files.
+A reconnected card retains unfinished parts and starts a separate import for new shots.
+A skipped part counts toward completeness and leaves its frame numbers unused.
+
+The worker compares the import's numbered previews together and publishes a sparse
+shortlist. Independent RAW exports run in parallel. Finished JPEGs remain private until
+the second comparison publishes keepers and alternatives atomically. Only decisions
+for live leases can commit. An interrupted comparison can reuse the existing exports.
+
+The private VPS inbox is available through `python3 -B apps/backend/photos/curate.py --owner EMAIL`.
+The account must be confirmed. `--batch UUID` lists decisions and page counts.
+`--sheet previews` or `--sheet edits` with `--page N` returns a numbered JPEG to redirected
+output. Only stripped contact sheets are retained for a second look, for up to seven days.
+`--highlight 3 8` places those alternatives first in Review. Empty `--highlight` clears
+the emphasis. Phone saves, dismissals and originals are independent of these highlights.
+
+## Existing independent imports
+
+Earlier clients start with `photo_begin_shortlist`. A ranked parent with `shortlist: true` returns only
 `pick` and `job` for each frame worth editing. Empty shortlists are rejected. Queue all those
 children locally, call `photo_keep` for each original pick index and send only the requested
 RAWs. The child has pick 0. Each ticket still grants access to that job alone.

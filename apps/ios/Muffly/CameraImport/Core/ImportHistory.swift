@@ -27,11 +27,13 @@ struct PhotoSuggestion: Identifiable, Sendable {
     let edit: URL?
     let onPhone: Bool
     let batch: UUID?
+    var highlighted = false
     var savedWinner: SavedBurstWinner? = nil
     var id: UUID { frame.choice.job }
     var inspectorURL: URL { edit ?? preview }
 
     func precedes(_ other: Self) -> Bool {
+        if highlighted != other.highlighted { return highlighted }
         if frame.rankScore != other.frame.rankScore { return frame.rankScore > other.frame.rankScore }
         let date = shot.date ?? .distantPast
         let otherDate = other.shot.date ?? .distantPast
@@ -98,6 +100,7 @@ struct PhotoJob: Codable, Sendable {
     // A partially copied batch survives a crash, but cannot be submitted.
     var copying: Bool?
     var batch: UUID?
+    var part: PhotoBatchPart?
     var issue: PhotoJobIssue?
     // New ranked children elect one automatic keeper after the burst's
     // finished-edit judgments are available. Old manifests remain independent.
