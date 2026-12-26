@@ -82,9 +82,27 @@ export function deliver(row, bearer, open = connect) {
     const text = dot ? 'You have a new message.' :
       row.kind==='photos' ? 'Your photo edits are ready.' : 'Habit practice is ready.';
     const aps = {alert:{title:'Muffly',body:text},sound:'default'};
-    if (dot) aps.badge=row.badge;
+    if (dot) {
+      aps.badge=row.badge;
+      if (row.push_title || row.push_body) {
+        aps.alert={title:row.push_title || 'Muffly',body:row.push_body || ''};
+      }
+    }
     const route = dot ? {dotNotice:row.stamp} : {device:row.installation};
-    request.end(JSON.stringify({aps,muffly:row.kind,...route}));
+    const payload = {aps,muffly:row.kind,...route};
+    // Count JSON escapes, routing and the badge in the APNs 4 KiB budget.
+    if (Buffer.byteLength(JSON.stringify(payload))>4096) {
+      const body=aps.alert.body;
+      aps.alert.body='…';
+      let remaining=4096-Buffer.byteLength(JSON.stringify(payload)), prefix='';
+      for (const character of body) {
+        remaining-=Buffer.byteLength(JSON.stringify(character))-2;
+        if (remaining<0) break;
+        prefix+=character;
+      }
+      aps.alert.body=prefix+'…';
+    }
+    request.end(JSON.stringify(payload));
   });
 }
 
@@ -112,7 +130,11 @@ export async function sendDue(row,bearer,run=query,open=connect) {
   // Earlier network requests can take seconds. Discard superseded alerts
   // and get the current badge immediately before contacting APNs.
   if (row.kind==='dot') {
-    const current = await run('select row_to_json(d)'+notice(row)+' and seen='+quote(row.seen));
+    // Only fetch explicitly published preview text for the still-eligible
+    // installation, in the same snapshot as the final delivery check.
+    const current = await run(`select to_jsonb(d) || (
+      select jsonb_build_object('push_title',n.push_title,'push_body',n.push_body)
+      from muffly_private.notifications n where n.id=d.stamp::uuid)`+notice(row)+' and seen='+quote(row.seen));
     if (!current.trim()) return;
     row = JSON.parse(current);
   }
