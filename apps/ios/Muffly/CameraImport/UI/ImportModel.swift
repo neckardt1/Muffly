@@ -1,5 +1,6 @@
 import Observation
 import UIKit
+import UserNotifications
 
 @MainActor @Observable
 final class ImportModel {
@@ -25,14 +26,20 @@ final class ImportModel {
     var isRunning: Bool { processing || copying }
     var canSwitchApps: Bool { processing && !copying && progress.canBackground && consumer?.addedWork != true }
     private(set) var manualKeeps = 0
+    private(set) var issues: [PhotoIssue] = []
+    private(set) var lastReceipt: ImportReceipt?
+    private(set) var workingBytes: Int64 = 0
+    var presentingUI = false
     private(set) var isStopping = false
     private(set) var activity = ImportActivity()
     private var cameraDenied = false
     private var photosDenied = false
-    var needsSettings: Bool { cameraDenied || photosDenied }
+    var needsSettings: Bool { cameraDenied || photosDenied || issues.contains { $0.issue.kind == .photos } }
     private(set) var recoveryHint: String?
     private(set) var stopped = false
     private var task: Task<Void, Never>?
+    private var resumeWake: (id: UUID, task: Task<Void, Never>)?
+    private var resumeAgain = false
     private var runID = UUID()
     let account: PhotoAccount
     private(set) var cameraFolder: CameraFolder
@@ -69,6 +76,7 @@ final class ImportModel {
     }
 
     func accountChanged(openCamera: Bool) {
+        cancelResume()
         stopReader()
         task?.cancel()
         consumer = nil
@@ -87,32 +95,73 @@ final class ImportModel {
         cameraFolder = CameraFolder(owner: account.userID)
         history = nil
         suggestions = []
+        issues = []
+        lastReceipt = nil
+        workingBytes = 0
         reviewError = nil
         activity = ImportActivity()
-        if openCamera { start(.camera) }
-        else { input = .camera }
+        input = .camera
+        restorePause()
+        if openCamera && !stopped { activate() }
+        else { Task { await resumeSaved() } }
     }
 
     /// A background wake or app launch must never start USB discovery or mount Files.
+    /// Coalesce overlapping foreground, notification and account callbacks; a
+    /// caller that joins an existing wake waits for it (including BGTask callers).
     func resumeSaved() async {
+        if let wake = resumeWake {
+            resumeAgain = true
+            await wake.task.value
+            return
+        }
+        let wakeID = UUID()
+        let wake = Task {
+            while resumeWake?.id == wakeID && !Task.isCancelled {
+                resumeAgain = false
+                await resumeSavedOnce()
+                if !resumeAgain { break }
+            }
+            if resumeWake?.id == wakeID { resumeWake = nil }
+        }
+        resumeWake = (wakeID, wake)
+        await wake.value
+    }
+
+    private func cancelResume() {
+        resumeWake?.task.cancel()
+        resumeWake = nil
+        resumeAgain = false
+    }
+
+    private func resumeSavedOnce() async {
         let id = runID
-        guard !processing, !deciding, !stopped, error == nil, input != .sample,
+        guard !deciding, input != .sample,
               let owner = testService?.userID ?? account.userID else { return }
+        restorePause()
         do {
             let db = try queue(owner)
+            // Returning to the foreground or granting Photos access should restart
+            // only the affected saves, not rerun edited photos or other failed jobs.
+            if !stopped && testService == nil && PhotoLibrary.canRetry {
+                try Task.checkCancellation()
+                let retried = try await db.retryPhotoSaves()
+                guard id == runID, !Task.isCancelled else { return }
+                if retried > 0 && processing && !stopped { consumer?.addedWork = true }
+            }
             let jobs = try await db.pending()
-            let hasWork = jobs.contains { $0.copying != true }
-            guard id == runID, !deciding else { return }
+            let hasWork = jobs.contains { $0.copying != true && $0.issue == nil }
+            guard id == runID, !deciding, !Task.isCancelled else { return }
             if !copying, let interrupted = jobs.first(where: { $0.copying == true }) {
                 if !hasWork { progress.jobID = interrupted.id }
                 cardHint = "Reconnect the card for " + interrupted.shots[0].original.name + "."
             }
             // A cold launch from a review alert needs the suggestions before
             // navigation, even if this launch also restarts another upload.
-            await refreshSuggestions(id)
-            if id == runID, hasWork, !stopped { drain() }
+            await refreshSuggestions(id, storage: true)
+            if id == runID, hasWork, !stopped, error == nil, !processing, !Task.isCancelled { drain() }
         } catch {
-            if id == runID { self.error = error.localizedDescription }
+            if id == runID, !Task.isCancelled { self.error = error.localizedDescription }
         }
     }
 
@@ -127,6 +176,7 @@ final class ImportModel {
 
     var cameraStatus: String {
         if input == .sample { return "Sample" }
+        if stopped { return "Paused · connection not checked" }
         if cameraDenied { return "Camera access denied" }
         if copying {
             if case .scanning(let files, _) = sourceEvent { return "Files · \(files) found" }
@@ -153,11 +203,12 @@ final class ImportModel {
 
     var title: String {
         if needsSignIn { return "Sign in to import" }
-        if isStopping { return "Stopping import" }
-        if stopped { return "Import stopped" }
+        if isStopping { return "Pausing import" }
+        if stopped { return "Import paused" }
         if copying { return sourceEvent?.title ?? copy.operation }
         if error != nil { return "Import paused" }
         if copyError != nil && !processing { return "Camera paused" }
+        if !processing && !issues.isEmpty { return "Finished available work" }
         if waiting, let name = cameraFolder.name {
             switch cameraFolder.availability {
             case .unchecked, .available: return "Checking \(name)"
@@ -167,6 +218,7 @@ final class ImportModel {
             }
         }
         if progress.stage == .finished {
+            if !issues.isEmpty { return "Finished available work" }
             if progress.total == 0 && progress.rawFiles == 0 { return "No RAW photos" }
             if progress.total == 0 { return "Up to date" }
             if progress.picked == 0 && progress.suggestionsAdded > 0 && !suggestions.isEmpty { return "Ready to review" }
@@ -187,8 +239,8 @@ final class ImportModel {
     }
 
     func activate() {
-        guard reader == nil, usb == nil, !stopped, !isStopping,
-              ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+        restorePause()
+        guard !isStopping, ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
         #if targetEnvironment(simulator)
         // Keep the results visible when coming back from the simulated Photos app.
         guard input != .sample || progress.stage != .finished else { return }
@@ -198,20 +250,37 @@ final class ImportModel {
         }
         #endif
         guard input != .sample, signedIn else { return }
-        if cameraFolder.name == nil { read(.camera) }
+        if !stopped && reader == nil && usb == nil && cameraFolder.name == nil { read(.camera) }
         Task { await resumeSaved() }
     }
 
-    private func refreshSuggestions(_ id: UUID) async {
+    private func refreshSuggestions(_ id: UUID, storage: Bool = false) async {
         guard id == runID, let history else { return }
         do {
             let items = try await history.suggestions()
+            let failed = try await history.issues()
+            let receipt = try await history.lastReceipt()
+            let bytes = storage ? await history.workingBytes() : workingBytes
             guard id == runID else { return }
             suggestions = items
+            issues = failed
+            lastReceipt = receipt
+            workingBytes = bytes
+            if !copying {
+                let queued = try await history.pending()
+                guard id == runID else { return }
+                if let interrupted = queued.first(where: { $0.copying == true }) {
+                    cardHint = "Reconnect the card for " + interrupted.shots[0].original.name + "."
+                    if !processing { progress.jobID = interrupted.id }
+                } else { cardHint = nil }
+            }
             if items.isEmpty { reviewError = nil }
-            if !items.isEmpty, input != .sample, testService == nil, history.owner == account.userID,
-               try await history.takeReviewAlert(), id == runID {
-                await PushDevice.shared.reviewReady(for: history.owner, account: account)
+            if !items.isEmpty, input != .sample, testService == nil, history.owner == account.userID {
+                let settings = await UNUserNotificationCenter.current().notificationSettings()
+                if [.authorized, .provisional, .ephemeral].contains(settings.authorizationStatus),
+                   id == runID, try await history.takeReviewAlert(), id == runID {
+                    await PushDevice.shared.reviewReady(for: history.owner, account: account)
+                }
             }
         } catch {
             if id == runID { reviewError = error.localizedDescription }
@@ -246,6 +315,7 @@ final class ImportModel {
             } else {
                 if keep { manualKeeps += 1; progress.picked += 1 }
                 activity.record((keep ? (previewOnly ? "Picked " : "Saved to Photos · ") : "Dismissed ") + item.shot.original.name)
+                await refreshSuggestions(runID, storage: true)
             }
         } catch {
             if history === self.history { reviewError = error.localizedDescription }
@@ -307,10 +377,31 @@ final class ImportModel {
         }
     }
 
+    private var pauseKey: String? {
+        (testService?.userID ?? account.userID).map { "photo-import-paused." + $0.uuidString }
+    }
+
+    private func restorePause() {
+        if input != .sample, let key = pauseKey {
+            stopped = UserDefaults.standard.bool(forKey: key)
+        }
+    }
+
+    private func setPaused(_ value: Bool) {
+        stopped = value
+        if input != .sample, let key = pauseKey { UserDefaults.standard.set(value, forKey: key) }
+    }
+
+    func resolveIssue(_ issue: PhotoIssue, recovery: CameraImport.Recovery) {
+        guard !processing, !isStopping, !stopped, issues.contains(where: { $0.id == issue.id }) else { return }
+        drain(recovery: recovery, target: issue.id)
+    }
+
     func start(_ input: Input, restored: Bool = false, recovery: CameraImport.Recovery? = nil) {
         guard !isStopping, !copying else { return }
         if input == .sample || self.input == .sample {
             guard !processing, !deciding else { return }
+            cancelResume()
             stopReader()
             if let sampleService {
                 let directory = FileManager.default.temporaryDirectory
@@ -321,10 +412,16 @@ final class ImportModel {
             sampleService = input == .sample ? SimulatedPhotoService() : nil
             history = nil
             suggestions = []
+            issues = []
+            lastReceipt = nil
+            workingBytes = 0
             reviewError = nil
             progress = ImportProgress()
         }
-        stopped = false
+        if input != .sample {
+            if self.input == .sample { self.input = .camera }
+            setPaused(false)
+        } else { stopped = false }
         if input == .sample {
             self.input = .sample
             drain(sample: true)
@@ -390,10 +487,12 @@ final class ImportModel {
                 }
                 guard id == readerID else { return }
                 cardHint = nil
+                await refreshSuggestions(runID, storage: true)
+                guard id == readerID else { return }
                 if result.total > 0 {
                     if testService == nil { PhotoBackground.schedule() }
                     if processing { consumer?.addedWork = true }
-                    else if error == nil { drain() }
+                    else if error == nil { await resumeSaved() }
                 } else if !processing && error == nil && progress.stage != .finished {
                     progress = result
                     progress.stage = .finished
@@ -453,9 +552,9 @@ final class ImportModel {
     }
 
     // Exactly one consumer owns remote operations, including retries and PhotoKit receipts.
-    private func drain(sample: Bool = false, recovery: CameraImport.Recovery? = nil) {
+    private func drain(sample: Bool = false, recovery: CameraImport.Recovery? = nil, target: UUID? = nil) {
         guard !processing, !isStopping else { return }
-        let recoveryJob = recovery == nil ? nil : progress.jobID
+        let recoveryJob = recovery == nil ? nil : target ?? progress.jobID
         let previous = task
         let id = UUID()
         runID = id
@@ -502,15 +601,15 @@ final class ImportModel {
                         updateIdleTimer()
                     }
                     action = nil
-                    await refreshSuggestions(id)
+                    await refreshSuggestions(id, storage: true)
                 } while pipeline.addedWork && !Task.isCancelled
                 if !sample && testService == nil && !copying { PhotoBackground.cancel() }
             } catch {
                 guard id == runID else { return }
                 if Task.isCancelled {
-                    stopped = true
-                    self.error = sample ? "The preview was canceled." : "Start again to continue with the remaining shots."
-                    activity.finish("Import stopped")
+                    if sample { self.error = "The preview was paused." }
+                    else if stopped { self.error = "Resume to continue. Work already on the server may finish while paused." }
+                    activity.finish("Import paused")
                 } else if case ImportFailure.needsCard(let file) = error {
                     if let job = progress.jobID { try? await history?.needsCard(job) }
                     guard id == runID else { return }
@@ -529,7 +628,7 @@ final class ImportModel {
                     }
                     activity.finish(error.localizedDescription, issue: true)
                 }
-                await refreshSuggestions(id)
+                await refreshSuggestions(id, storage: true)
             }
         }
     }
@@ -537,18 +636,22 @@ final class ImportModel {
     @discardableResult
     func pauseCameraIfNeeded() -> Bool {
         guard input != .sample, reader != nil || usb != nil || cameraFolder.name != nil else { return false }
+        if copying && !copy.safeToUnplug {
+            cardHint = "Copy interrupted. Reopen Muffly and reconnect the same card to continue."
+        }
         stopReader()
         if cameraFolder.name != nil { cameraFolder.rearm() }
         return true
     }
 
     func stop() {
-        guard isRunning || reader != nil else { return }
+        guard isRunning || reader != nil || resumeWake != nil else { return }
+        cancelResume()
         stopReader()
-        stopped = true
+        setPaused(true)
         isStopping = processing
         if input != .sample && testService == nil { PhotoBackground.cancel() }
-        activity.record("Stop requested")
+        activity.record("Pause requested")
         task?.cancel()
     }
 }

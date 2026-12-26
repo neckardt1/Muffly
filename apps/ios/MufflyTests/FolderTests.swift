@@ -50,4 +50,26 @@ struct FolderTests {
         let remaining = Shot.unprocessed(second.files, excluding: known)
         #expect(Set(remaining.flatMap(\.ids)).isDisjoint(with: pair.ids))
     }
+
+    @MainActor
+    @Test func selectingDifferentCardFolderDepthsDoesNotReimportKnownFiles() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dcim = root.appendingPathComponent("DCIM")
+        let subfolder = dcim.appendingPathComponent("100MSDCF")
+        try FileManager.default.createDirectory(at: subfolder, withIntermediateDirectories: true)
+        let original = subfolder.appendingPathComponent("DSC01234.ARW")
+        try Data([1, 2, 3]).write(to: original)
+
+        let card = FolderSource(directory: root)
+        let first = try #require(try await card.connect().files.first)
+        card.disconnect()
+        for folder in [dcim, subfolder] {
+            let selected = FolderSource(directory: folder)
+            let catalog = try await selected.connect(skippingMetadataFor: [first.id])
+            selected.disconnect()
+            #expect(catalog.files.first?.id == first.id)
+            #expect(Shot.unprocessed(catalog.files, excluding: [first.id]).isEmpty)
+        }
+    }
 }

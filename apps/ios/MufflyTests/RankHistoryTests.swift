@@ -151,4 +151,34 @@ struct RankHistoryTests {
         let files = try FileManager.default.contentsOfDirectory(atPath: db.directory.path)
         #expect(!files.contains { $0.hasSuffix(".jpg") })
     }
+
+    @Test func photoPermissionRetryNeverRecreatesAlreadyDeliveredOrRemovedJobs() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try ImportHistory(root: root, owner: owner)
+        var waiting = burst(100)
+        waiting.issue = PhotoJobIssue(kind: .photos, message: "Photos off")
+        var foreground = burst(90)
+        foreground.issue = PhotoJobIssue(kind: .foreground, message: "Open Muffly")
+        var failed = burst(80)
+        failed.issue = PhotoJobIssue(kind: .processing, message: "Bad RAW")
+        try await db.enqueue([waiting, foreground, failed])
+
+        async let first: Int = db.retryPhotoSaves()
+        async let second: Int = db.retryPhotoSaves()
+        let (a, b) = try await (first, second)
+        #expect(a + b == 2)
+        var saved = try #require(try await db.pending().first(where: { $0.id == waiting.id }))
+        #expect(saved.issue == nil)
+        saved.saved = true
+        try await db.store(saved)
+        try await db.remove(foreground)
+        #expect(try await db.retryPhotoSaves() == 0)
+        let live = try await db.pending()
+        #expect(live.first(where: { $0.id == saved.id })?.saved == true)
+        #expect(live.first(where: { $0.id == failed.id })?.issue?.kind == .processing)
+        #expect(!live.contains(where: { $0.id == foreground.id }))
+        try await db.remove(saved)
+        #expect(try await db.retryPhotoSaves() == 0)
+        #expect(try await db.pending().map(\.id) == [failed.id])
+    }
 }
