@@ -34,7 +34,7 @@ export function AppTileIcon({ app }: { app: Tile }) {
 }
 
 export function AppTileGrid({ onSelect }: { onSelect?: () => void }) {
-  const { tiles, home } = useRegistry();
+  const { tiles, standardEntry } = useRegistry();
   const location = useLocation();
   const group = (items: Tile[]) => <div className="app-tile-grid">
     {items.map(app => <Link key={app.id} className="app-tile" to={app.path} onClick={onSelect}
@@ -52,6 +52,6 @@ export function AppTileGrid({ onSelect }: { onSelect?: () => void }) {
     {!!primary.length && group(primary)}
     {!!more.length && <><h2 className="other-tools">More</h2>{group(more)}</>}
     {!!fallback.length && <><h2 className="other-tools">Other tools</h2>{group(fallback)}</>}
-    {home && <Link className="all-apps-link" to="/" state={{standardHome: true}} onClick={onSelect}>Standard Home</Link>}
+    {standardEntry && <Link className="all-apps-link" to="/" state={standardEntry} onClick={onSelect}>Standard Home</Link>}
   </>;
 }

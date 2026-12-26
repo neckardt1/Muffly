@@ -146,13 +146,17 @@ export function broker(owner: string, screen: Screen, current: () => boolean,
   return async function handle(event: MessageEvent, child: Window | null, nonce: string) {
     const { action, args, request, channel } = event.data ?? {};
     const reply = event.ports[0];
-    if (!child || event.source !== child || event.origin !== "null" || !current()
+    if (!child || event.source !== child || event.origin !== "null"
       || channel !== nonce || !reply || typeof action !== "string" || !object(args) || !identifier(request)) return;
+    let response;
     try {
-      const value = await perform(action, args, request);
-      if (current()) reply.postMessage({value});
+      response = {value: await perform(action, args, request)};
     } catch {
-      if (current()) reply.postMessage({error: "Couldn’t confirm this action. Check your connection or reopen the screen."});
+      response = {error: "Couldn’t confirm this action. Check your connection or reopen the screen."};
+    }
+    // A covered Home still owns the request port. Settle it without disclosing a stale result.
+    try {
+      reply.postMessage(current() ? response : {error: "Screen inactive. Check current state."});
     } finally {
       reply.close();
     }

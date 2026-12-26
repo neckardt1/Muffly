@@ -102,7 +102,9 @@ private struct ModulePage: UIViewRepresentable {
     }
 
     func updateUIView(_ view: WKWebView, context: Context) {
+        let changed = visible != context.coordinator.visible
         context.coordinator.page = self
+        if changed { context.coordinator.updateVisibility(view) }
     }
 
     static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
@@ -120,6 +122,23 @@ private struct ModulePage: UIViewRepresentable {
             active && page.owner == page.account.userID && (page.experience.map { visible && $0.current() } ?? true)
         }
         init(_ page: ModulePage) { self.page = page }
+
+        func updateVisibility(_ view: WKWebView) {
+            guard active, page.experience != nil, page.owner == page.account.userID else { return }
+            if !visible {
+                view.pauseAllMediaPlayback(completionHandler: nil)
+                view.evaluateJavaScript("window.mufflyCovered=true; window.dispatchEvent(new Event('mufflycover'))",
+                                        completionHandler: nil)
+            } else if current {
+                view.evaluateJavaScript("window.mufflyCovered=false; window.dispatchEvent(new Event('mufflyresume'))",
+                                        completionHandler: nil)
+            }
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            // A rapid switch can cover the page before its document exists.
+            if !visible { updateVisibility(webView) }
+        }
 
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
             let url = action.request.url

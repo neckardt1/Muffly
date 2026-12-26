@@ -33,7 +33,8 @@ export function AppShell({ profile, children }: Props) {
   const panel = useRef<HTMLDivElement>(null);
   const location = useLocation();
   const appId = location.pathname.split("/")[1]?.toLowerCase();
-  const { tiles, count, refresh } = useRegistry();
+  const { tiles, count, refresh, standardEntry, onStandard } = useRegistry();
+  const atHome = location.pathname === "/" || location.pathname === "/index.html";
   const currentApp = appId === "experience"
     ? tiles.find(app => app.revision && app.id === new URLSearchParams(location.search).get("id"))
     : tiles.find(app => !app.revision && app.id === appId);
@@ -89,7 +90,8 @@ export function AppShell({ profile, children }: Props) {
     <a className="skip-link" href="#main-content">Skip to content</a>
     {!inMuffly && <header className="topbar">
       <div className="topbar-inner">
-        <NavLink className="chrome-button home-link" to="/" end aria-label="Home" onClick={() => setOpen(false)}>
+        <NavLink className="chrome-button home-link" to="/" end aria-label="Home" onClick={() => setOpen(false)}
+          replace={atHome} state={atHome && !onStandard ? standardEntry : null}>
           <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">
             <path d="m3 10 9-7 9 7M5 9v12h5v-7h4v7h5V9" strokeLinejoin="round" />
           </svg><span>Home</span>

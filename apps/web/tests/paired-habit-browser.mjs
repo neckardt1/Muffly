@@ -12,7 +12,7 @@ import { checkNewCardIntervals } from "./hosted-scenarios/review-intervals.mjs";
 const migrations = new URL("../../backend/supabase/migrations/", import.meta.url);
 const studyRpcs = new Set(["daily_home","daily_practice_skip","recall_feedback","recall_learning_round","recall_set_new_limit","recall_study_home","recall_start_study_set","recall_study_manifest","recall_card_categories","recall_release_study_set"]);
 const userRpcs = new Set([...studyRpcs,"muffly_shell","muffly_read","muffly_screen","muffly_save","muffly_outcome",
-  "photo_reviews","photo_choice","photo_action","tasks_read","tasks_change","recall_action_queue","recall_latest_round", "recall_open_round", "recall_finish_round",
+  "photo_reviews","photo_choice","photo_action","tasks_read","tasks_change","tasks_undo","recall_action_queue","recall_latest_round", "recall_open_round", "recall_finish_round",
   "recall_browse_cards", "recall_round_preview", "recall_set_cards_active", "recall_record_action", "recall_check_in", "recall_due", "recall_opportunities"]);
 
 export async function bootstrap(db, stopBefore) {

@@ -9,7 +9,7 @@ To test in the simulator, use the temporary Xcode launch argument pair `-hasSeen
 
 ## Command center
 
-**Home** opens the signed-in account’s published screen, if any. **Apps** shows its ordered apps, unread messages and badges. **Apps → Standard Home** opens the original plan, alarm, photo picks and shortcuts when Home is customized. **Other tools** keeps built-in apps accessible if their tiles have been replaced.
+**Home** opens the signed-in account’s published screen, if any. Tap Home again to switch between that screen and Standard Home. **Apps** shows its ordered apps, unread messages and badges. **Apps → Standard Home** opens the original plan, alarm, photo picks and shortcuts when Home is customized. **More** contains secondary apps and built-in tools whose tiles have been replaced. Link-only apps open from a direct link or targeted message.
 
 Muffly listens for changes to your apps, messages and photo choices while active. It checks again after reconnecting and when you open Home or Apps. An interactive screen runs in an isolated frame. Its host checks the published revision and permissions before forwarding actions. Saved work belongs to the account and screen ID. A photo choice goes to the importing app’s own queue and can finish after the screen goes away.
 

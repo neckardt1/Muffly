@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useLocation } from "react-router";
 import { apps } from "./apps";
 import { inMuffly } from "./muffly";
@@ -14,8 +14,11 @@ type Notice = { id: string; title: string; body: string; target: string | null; 
 type Registry = { tiles: Tile[]; home: Tile | null; notices: Notice[] };
 const defaults: Tile[] = apps.map(app => ({ ...app, badge: 0, tier: "primary" }));
 const fallback: Registry = { tiles: defaults, home: null, notices: [] };
-const context = createContext({ ...fallback, count: 0, change: 0, loading: false, refresh: () => {}, read: (_id: string) => {} });
+const context = createContext({ ...fallback, standardEntry: null as {standardHome: string} | null, onStandard: false, covered: false,
+  count: 0, change: 0, loading: false, refresh: () => {}, read: (_id: string) => {} });
 export const useRegistry = () => useContext(context);
+const host = inMuffly ? window as Window & {mufflyCovered?: boolean} : null;
+export const nativeCovered = () => !!host?.mufflyCovered;
 const slug = /^[a-z][a-z0-9-]{0,62}$/;
 export const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 
@@ -54,16 +57,19 @@ export function RegistryProvider({children}: {children: ReactNode}) {
   const entry = ["/", "/index.html", "/apps", "/apps/", "/experience", "/experience/"].includes(location.pathname)
     ? location.key : "";
   const [snapshot, set] = useState<{ identity: typeof isCurrent; registry: Registry; change: number }>();
+  const [covered, setCovered] = useState(nativeCovered);
   const change = useRef(0);
   const sequence = useRef(0);
   const refresh = useCallback(() => {
-    if (!enabled || !owner || !isCurrent()) return;
+    if (!enabled || !owner || !isCurrent() || nativeCovered()) return;
     const request = ++sequence.current;
+    const current = () => isCurrent() && request === sequence.current && !nativeCovered();
     const publish = (registry: Registry) => {
-      if (isCurrent() && request === sequence.current) set({ identity: isCurrent, registry, change: change.current });
+      if (!current()) return;
+      set({ identity: isCurrent, registry, change: change.current });
     };
     void readRegistry(owner).then(publish, error => {
-      if (isCurrent() && request === sequence.current) {
+      if (current()) {
         set(prev => error instanceof Offline && prev?.identity === isCurrent ? prev : { identity: isCurrent, registry: fallback, change: 0 });
       }
     });
@@ -78,8 +84,16 @@ export function RegistryProvider({children}: {children: ReactNode}) {
 
   useEffect(() => {
     if (!enabled || !owner) return;
+    const cover = () => {
+      if (host) host.mufflyCovered = true;
+      sequence.current++;
+      setCovered(true);
+    };
     const resume = (event?: Event) => {
-      if (document.hidden || !isCurrent()) return;
+      if (host && event?.type === "mufflyresume") host.mufflyCovered = false;
+      if (!isCurrent() || nativeCovered()) return;
+      if (host) setCovered(false); // The draft stays usable while the registry refreshes.
+      if (document.hidden && event?.type !== "mufflyresume") return;
       if (event) reconcile();
       else refresh();
       if (!inMuffly) void retryChoices(owner, isCurrent);
@@ -87,11 +101,15 @@ export function RegistryProvider({children}: {children: ReactNode}) {
     resume();
     window.addEventListener("online", resume);
     window.addEventListener("focus", resume);
+    host?.addEventListener("mufflycover", cover);
+    host?.addEventListener("mufflyresume", resume);
     document.addEventListener("visibilitychange", resume);
     return () => {
       sequence.current++;
       window.removeEventListener("online", resume);
       window.removeEventListener("focus", resume);
+      host?.removeEventListener("mufflycover", cover);
+      host?.removeEventListener("mufflyresume", resume);
       document.removeEventListener("visibilitychange", resume);
     };
   }, [enabled, owner, isCurrent, refresh, reconcile, entry]);
@@ -124,6 +142,10 @@ export function RegistryProvider({children}: {children: ReactNode}) {
 
   const current = enabled && snapshot?.identity === isCurrent ? snapshot : undefined;
   const registry = current?.registry;
+  // History may outlive both the signed-in session and its published Home.
+  const standardEntry = useMemo(() => registry?.home ? {standardHome: crypto.randomUUID()} : null,
+    [isCurrent, registry?.home?.id]);
+  const onStandard = !!standardEntry && location.state?.standardHome === standardEntry.standardHome;
   const [now, tick] = useState(Date.now);
   const due = (registry?.notices ?? []).filter(n => Date.parse(n.at) <= Date.now());
   useEffect(() => {
@@ -148,7 +170,7 @@ export function RegistryProvider({children}: {children: ReactNode}) {
     });
   }
   return <context.Provider value={{ ...(registry ?? fallback), notices: due, count, change: current?.change ?? 0,
-    loading: enabled && !registry, refresh, read }}>
+    loading: enabled && !registry, standardEntry, onStandard, covered, refresh, read }}>
     {children}
   </context.Provider>;
 }
