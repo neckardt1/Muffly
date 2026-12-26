@@ -17,7 +17,9 @@ async function post(name: string, body: Record<string, unknown>) {
 
 async function rpc(action: string, payload: Record<string, unknown>) {
   const automatic = action === "subscribe_automatic";
-  const response = action.startsWith("photo_")
+  const response = action.startsWith("work_")
+    ? await post("muffly_notify", { action: action.slice(5), payload })
+    : action.startsWith("photo_")
     ? await post("photo_notify", { action: action.slice(6), payload })
     : await post(automatic ? "habit_notify_subscribe_automatic" : "habit_notify_rpc",
     automatic ? {payload} : {action,payload});
