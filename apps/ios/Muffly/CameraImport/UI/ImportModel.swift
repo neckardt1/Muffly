@@ -586,7 +586,7 @@ final class ImportModel {
                 let pipeline = CameraImport(service: service, destination: previewOnly ? nil : library, history: db,
                     pollInterval: sample ? .milliseconds(650) : (testService == nil ? .seconds(3) : .milliseconds(10)))
                 consumer = pipeline
-                pipeline.refreshReview = { [weak self] in await self?.refreshSuggestions(id) }
+                pipeline.refreshReview = { [weak model = self] in await model?.refreshSuggestions(id) }
                 await refreshSuggestions(id)
                 var action = recovery
                 repeat {

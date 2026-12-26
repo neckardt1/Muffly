@@ -53,10 +53,12 @@ struct PhotoAccountView: View {
                 if let error { Text(error).foregroundStyle(.orange) }
                 if account.userID != nil { NotificationPermissionSection(account: account) }
                 if !photoContext {
-                    Section("Device permissions") {
+                    Section {
                         Button("iPhone settings", systemImage: "gear") {
                             if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
                         }
+                    } header: {
+                        Text("Device permissions")
                     } footer: {
                         Text("Muffly asks for relevant feature permissions when you use them.")
                     }
