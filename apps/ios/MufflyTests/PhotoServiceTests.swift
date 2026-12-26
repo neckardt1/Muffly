@@ -36,6 +36,14 @@ struct PhotoServiceTests {
         #expect(status.choices == [])
     }
 
+    @Test func readsOnlyRequestedEditStatesAndValidatesIDs() async throws {
+        let client = service()
+        let id = try #require(UUID(uuidString: keeper))
+        #expect(try await client.editQueue([id]) == [id: .active])
+        #expect(try await client.editQueue([]).isEmpty)
+        await #expect(throws: PhotoServiceError.self) { _ = try await client.editQueue([self.job]) }
+    }
+
     @Test func decodesLegacySinglePickWithoutChoices() throws {
         let data = Data(#"{"stage":"need_raw","missing":[],"pick":1,"raw":"\#(object)/raw/1.dng"}"#.utf8)
         let status = try JSONDecoder().decode(PhotoStatus.self, from: data)
@@ -235,6 +243,9 @@ private final class PhotoProtocol: URLProtocol {
         switch (request.httpMethod, request.url?.path) {
         case ("POST", "/rest/v1/rpc/photo_begin_shortlist") where matches(["p_job": burst, "p_formats": ["arw", "dng"]]):
             respond(200, #"{"stage":"previews","missing":[1],"choices":[]}"#)
+        case ("POST", "/rest/v1/rpc/photo_edit_queue")
+            where matches(["p_jobs": [keeper]]) || matches(["p_jobs": [burst]]):
+            respond(200, #"{"\#(keeper)":"active"}"#)
         case ("POST", "/rest/v1/rpc/photo_status") where matches(["p_job": burst]):
             respond(200, #"""
             {"stage":"ranked","missing":[],"choices":[

@@ -222,6 +222,9 @@ with tempfile.TemporaryDirectory() as folder:
     await db.query("update photos.jobs set cleaned=true,ticket=null,until_at=null where ticket=$1",[clean.ticket]);
   };
   id=randomUUID();
+  const editQueue=async (user,ids)=>(await run(user,
+    "select public.photo_edit_queue($1::uuid[]) as data",[ids]))[0].data;
+  assert.equal((await db.query("select has_function_privilege('anon','public.photo_edit_queue(uuid[])','execute') ok")).rows[0].ok,false);
   const frames=["dng","arw","dng","arw"];
   assert.equal((await rpc(a,"begin_ranked",frames)).shortlist,false);
   assert.equal((await rpc(a,"begin_shortlist",frames)).shortlist,false,"Existing rankings keep their protocol");
@@ -241,15 +244,22 @@ with tempfile.TemporaryDirectory() as folder:
     const child=await rpc(a,"keep",pick);
     id=candidates[pick].job;
     assert.equal(child.raw,a+"/"+id+"/raw/0."+frames[pick]);
+    const scope=[id,id,burst,randomUUID()];
+    assert.deepEqual(await editQueue(a,scope),{[id]:"waiting"});
     await put(a,"raw/0."+frames[pick]);
+    assert.deepEqual(await editQueue(a,scope),{[id]:"queued"});
+    assert.deepEqual(await editQueue(b,scope),{});
+    assert.deepEqual(await editQueue(a,[]),{});
     assert.equal((await queue())["ready for edit"],1);
     let edit=await claim();
     assert.equal(edit.stage,"developing");
     assert.equal(edit.retry,false);
+    assert.deepEqual(await editQueue(a,scope),{[id]:"active"});
     if(pick===0) {
       const stale=edit.ticket;
       await db.query("update photos.jobs set until_at=now()-interval '1 second' where ticket=$1",[stale]);
       assert.equal((await queue())["awaiting reclaim"],1);
+      assert.deepEqual(await editQueue(a,scope),{[id]:"queued"});
       edit=await claim();
       assert.equal(edit.retry,true);
       assert.notEqual(edit.ticket,stale);
@@ -259,6 +269,7 @@ with tempfile.TemporaryDirectory() as folder:
     await worker(edit.ticket,insert,[edit.prefix+"result.jpg"]);
     await processJob(edit,decision,pick===2);
     const result=await rpc(a,"status");
+    assert.deepEqual(await editQueue(a,scope),{[id]:"edited"});
     assert.deepEqual(result.verdict,{decision,score:decision==="review"?9:8,score_tenths:decision==="review"?87:82});
     assert.equal(result.stage,pick===0?"rejected":"ready");
     assert.equal(result.result,pick===0?null:edit.prefix+"result.jpg");
@@ -267,7 +278,9 @@ with tempfile.TemporaryDirectory() as folder:
     id=burst;
     assert.equal((await rpc(a,"keep",pick)).stage,pick===0?"rejected":"saved");
     await cleanJob();
+    assert.deepEqual(await editQueue(a,scope),{[scope[0]]:"edited"});
   }
+  assert.deepEqual(await editQueue(a,candidates.map(c=>c.job)),Object.fromEntries(candidates.map(c=>[c.job,"edited"])));
   assert.equal((await db.query("select photo_ready from muffly_push.devices")).rows[0].photo_ready,null);
   assert.equal(await claim(),undefined);
 });

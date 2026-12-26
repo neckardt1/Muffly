@@ -503,7 +503,12 @@ final class CameraImport {
                         announce(.offline, detail: error.localizedDescription + " Transfer queued on this iPhone.")
                     } else { throw error }
                 } else {
-                    if result.work.isJPEG { state.jpegDownloadsDone += 1 }
+                    if result.work.isJPEG {
+                        try await history.markReceived(result.work.job.id)
+                        state.jpegDownloadsDone += 1
+                    } else if !result.work.isRAW {
+                        try await history.markPreviews(result.work.job, sent: result.work.job.shots.count)
+                    }
                     submitted.append(result.work.job)
                 }
             }
@@ -632,9 +637,11 @@ final class CameraImport {
                 state.edits += children.count
                 jobs.append(contentsOf: children.reversed())
                 state.reviewed += job.shots.count - children.count
-            case .finished:
+            case .finished, .cancelled:
+                let discarded: Bool
+                if case .cancelled = outcome { discarded = true } else { discarded = requested?.discards == true }
                 if requested == .skip { try await history.record(job.ids) }
-                try await history.remove(job)
+                try await history.remove(job, discarded: discarded)
                 if job.selection == nil { state.burstsDone += 1 } else { state.editsDone += 1 }
                 state.reviewed += job.shots.count
             }
@@ -823,7 +830,7 @@ final class CameraImport {
         }
     }
 
-    private enum Outcome { case children([PhotoJob]), transfer(TransferWork), deferred, submitted, blocked, finished }
+    private enum Outcome { case children([PhotoJob]), transfer(TransferWork), deferred, submitted, blocked, cancelled, finished }
 
     private func process(_ job: inout PhotoJob, recovery: inout Recovery?,
                          initial: PhotoStatus?, submitting: Bool) async throws -> Outcome {
@@ -855,15 +862,21 @@ final class CameraImport {
             }
             // A server decision precedes download, Photos permission and the delivery receipt.
             if job.selection != nil, [.ready, .saved, .rejected].contains(status.stage) {
-                editResults.insert(job.id)
-                state.serverEditsDone = editResults.count
+                if editResults.insert(job.id).inserted {
+                    try await history.markEdited(job.id)
+                    state.serverEditsDone = editResults.count
+                }
             }
             if recoverJobFailures && job.selection == nil {
+                let previous = previewProgress[job.id]
                 switch status.stage {
                 case .previews: markPreview(job, count: max(0, job.shots.count - status.missing.count))
                 case .selecting, .ranked, .rejected, .needRaw, .developing, .ready, .saved:
                     markPreview(job, count: job.shots.count)
                 default: break
+                }
+                if let sent = previewProgress[job.id], previous != sent {
+                    try await history.markPreviews(job, sent: sent)
                 }
             }
             let index = status.pick
@@ -991,7 +1004,7 @@ final class CameraImport {
                 throw ImportFailure.worker(status.detail ?? "Photo processing failed. Retry or cancel this burst.")
             case .cancelled:
                 state.skipped += job.shots.count
-                return .finished
+                return .cancelled
             }
             if wait {
                 // Yield a polling slot to freshly staged bursts, without
@@ -1026,6 +1039,7 @@ final class CameraImport {
             try await service.download(path: result, to: output)
             try await processor.validateJPEG(output)
         }
+        try await history.markReceived(job.id)
         if verdict?.decision == .review {
             let preview = try await processor.preview(output)
             try Task.checkCancellation()

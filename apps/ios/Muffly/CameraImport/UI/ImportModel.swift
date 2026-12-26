@@ -26,6 +26,19 @@ final class ImportModel {
     var isRunning: Bool { processing || copying }
     var canSwitchApps: Bool { processing && !copying && progress.canBackground && consumer?.addedWork != true }
     private(set) var manualKeeps = 0
+    private(set) var workload = ImportWorkload()
+    private(set) var editRate = RollingRate()
+    private var queueSnapshot = [UUID: PhotoEditState]()
+    private var queueChecked: Date?
+    private(set) var queueUnavailable = false
+    var waitingEdits: Int { workload.outstanding.count { queueSnapshot[$0] == .waiting } }
+    var blockedEdits: Int { workload.outstanding.count { queueSnapshot[$0] == .blocked } }
+    var queuedEdits: Int { workload.outstanding.count { queueSnapshot[$0] == .queued } }
+    var activeEdits: Int { workload.outstanding.count { queueSnapshot[$0] == .active } }
+    var queueCurrent: Bool {
+        guard let queueChecked, Date().timeIntervalSince(queueChecked) < 12 else { return false }
+        return true
+    }
     private(set) var issues: [PhotoIssue] = []
     private(set) var lastReceipt: ImportReceipt?
     private(set) var workingBytes: Int64 = 0
@@ -105,6 +118,7 @@ final class ImportModel {
         stopped = false
         error = nil
         cardHint = nil
+        showWorkload(ImportWorkload())
         progress = ImportProgress()
         cameraFolder = CameraFolder(owner: account.userID)
         history = nil
@@ -302,6 +316,48 @@ final class ImportModel {
         Task { await resumeSaved() }
     }
 
+    private func showWorkload(_ current: ImportWorkload) {
+        if workload.id != current.id {
+            queueChecked = nil
+            queueSnapshot = [:]
+            queueUnavailable = false
+            editRate = RollingRate()
+        }
+        workload = current
+        editRate.observe(Int64(current.edited), at: ProcessInfo.processInfo.systemUptime)
+    }
+
+    // One read-only snapshot while Photos is visible. The transfer consumer
+    // can pause, wait on a JPEG or retry independently of this status check.
+    func refreshEditQueue() async {
+        guard let db = history, input != .sample, db.owner == (testService?.userID ?? account.userID),
+              processing || copying || !workload.outstanding.isEmpty else { return }
+        do {
+            let current = try await db.workload()
+            guard db === history, !Task.isCancelled else { return }
+            showWorkload(current)
+            guard !current.outstanding.isEmpty, !changingPhotoNetwork,
+                  testService != nil || !PhotoNetworkPolicy.waitsForWiFi(
+                    allowsCellular: allowsCellularPhotos, wifiOrWired: PhotoConnectivity.shared.wifiOrWired)
+            else { queueChecked = nil; queueUnavailable = true; return }
+            let snapshot = try await service().editQueue(current.outstanding)
+            guard db === history, !Task.isCancelled else { return }
+            let completed = Set(snapshot.compactMap { $0.value == .edited ? $0.key : nil })
+            let revised = try await db.workload(edited: completed)
+            guard db === history, !Task.isCancelled else { return }
+            showWorkload(revised)
+            guard revised.id == current.id else { return }
+            if !queueCurrent { editRate = RollingRate() }
+            editRate.observe(Int64(revised.edited), at: ProcessInfo.processInfo.systemUptime)
+            queueSnapshot = snapshot
+            queueChecked = Date()
+            queueUnavailable = false
+        } catch {
+            // Progress is optional. Never turn a failed check into a failed import.
+            if db === history && !Task.isCancelled { queueChecked = nil; queueUnavailable = true }
+        }
+    }
+
     private func refreshSuggestions(_ id: UUID, storage: Bool = false) async {
         guard id == runID, let history else { return }
         do {
@@ -309,7 +365,9 @@ final class ImportModel {
             let failed = try await history.issues()
             let receipt = try await history.lastReceipt()
             let bytes = storage ? await history.workingBytes() : workingBytes
+            let current = try await history.workload()
             guard id == runID else { return }
+            showWorkload(current)
             suggestions = items
             issues = failed
             lastReceipt = receipt
@@ -491,6 +549,7 @@ final class ImportModel {
             runID = UUID()
             sampleService = input == .sample ? SimulatedPhotoService() : nil
             history = nil
+            showWorkload(ImportWorkload())
             suggestions = []
             issues = []
             lastReceipt = nil
