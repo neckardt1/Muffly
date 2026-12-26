@@ -160,8 +160,12 @@ export async function checkExperience(origin, remote) {
     // Live feedback goes to the existing document and leaves unsaved working intact.
     const {changed, disconnect} = await joined(owner);
     await frame.locator("textarea").fill("New draft");
-    await db.query(`update muffly_private.state set value=value||'{"feedback":"Check the load"}'
-      where owner_id=$1 and app='bridges'`,[owner]);
+    const {id}=(await db.query("select id from muffly_private.work where owner_id=$1",[owner])).rows[0];
+    const {note}=(await db.query("select muffly_private.read_outcome($1,$2) note",[owner,id])).rows[0];
+    assert.equal(note.detail.text,"Use cables");
+    const response=await db.query("select muffly_private.reply($1,$2,$3) applied",
+      [owner,id,{feedback:"Check the load"}]);
+    assert.equal(response.rows[0].applied,true);
     changed();
     await frame.getByText("Check the load").waitFor();
     assert.equal(await frame.locator("textarea").inputValue(), "New draft");

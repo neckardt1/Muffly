@@ -44,6 +44,17 @@ Notifications belong to one account. `target` names an app, null opens Home. An 
 
 `completed`, `deferred`, `unhelpful` and new outcome kinds are recorded. Only kinds in the screen's `wake_on` array create work. An open item remains available through transport failures. A registered MCP connection receives `muffly.work.ready` with empty subscription arguments. A callback carries a work ID, kind, reference and timestamp. It contains no private answers, images or URLs. The same work ID can be delivered again after an uncertain callback. The listener must renew before expiry. New subscriptions catch up open work. An existing database timer retries missed deliveries every 15 minutes with backoff when pg_cron is present.
 
+For an `experience.outcome` wake, use the verified owner UUID and the event’s `work_id`. The read returns the app, outcome kind, detail, reference, resolution time and reply. A missing or unrelated work ID returns null.
+
+```sql
+select muffly_private.read_outcome($1, $2);
+select muffly_private.reply($1, $2, '{"feedback":"Check the load"}'::jsonb);
+```
+
+One transaction merges the supplied top-level keys into the latest state for the app and resolves only that work ID. The usual private refresh signal updates open screens. Omit draft fields to preserve them. A first reply returns true. An exact retry returns false without overwriting newer work. A conflicting or unrelated reply raises `PT409`. Both helpers are private to the operator.
+
+To inspect the broader inbox or close an outcome without a reply, use the reference from the inbox.
+
 ```sql
 select w.id,w.kind,w.reference,w.created_at,o.app,o.kind as outcome,o.detail
 from muffly_private.work w left join muffly_private.outcomes o
@@ -53,6 +64,12 @@ select muffly_private.resolve($1,'experience.outcome',$2);
 ```
 
 Resolution takes the outcome reference. Editorial actions resolve their own stage against the exact catalog being decided. Callback acceptance never resolves private work.
+
+### Reply timing on December 26, 2026
+
+In three real iPhone tests with a single-call responder, Dot wrote the reply 13.3, 16.9 and 14.0 seconds after the event. The two runs with client logging measured 17.3 and 14.3 seconds round trip. Event transport took 0.8–1.7 seconds, the SQL write about 0.4–0.6 seconds and delivery back to the phone about 0.3 seconds. Most of the wait came between the agent waking and making the call, roughly 12–15 seconds even in an idle run. Three observations give a baseline for retesting, with no latency guarantee.
+
+Local actions can respond immediately. For decisions that need Dot, a saved “waiting for feedback” status lets people leave and return. For a conversation, the existing links to Dot chat and back to Muffly avoid a long in-app spinner.
 
 ## Interactive client
 
