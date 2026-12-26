@@ -25,6 +25,11 @@ struct SuggestionReview: View {
                                     } else { Image(systemName: "photo.badge.exclamationmark") }
                                     VStack(alignment: .leading, spacing: 4) {
                                         Text(item.frame.rating).font(.subheadline.bold())
+                                        if let winner = item.savedWinner {
+                                            Label(winner.rankScore > item.frame.rankScore ? "Higher score saved" : "Saved winner available",
+                                                  systemImage: "checkmark.circle")
+                                                .font(.caption).foregroundStyle(.secondary)
+                                        }
                                         Text(item.shot.original.name).font(.caption).foregroundStyle(.secondary)
                                         if let date = item.shot.date {
                                             Text(date, format: .dateTime.month().day().hour().minute())
@@ -88,6 +93,7 @@ private struct PickActions: View {
 private struct PickInspector: View {
     let model: ImportModel
     @State var selection: UUID
+    @State private var peeking = false
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -95,6 +101,8 @@ private struct PickInspector: View {
         VStack(spacing: 8) {
             if let index = items.firstIndex(where: { $0.id == selection }) {
                 let item = items[index]
+                let comparison = peeking ? item.savedWinner : nil
+                let imageURL = comparison?.preview ?? item.inspectorURL
                 HStack {
                     Button { move(-1) } label: { Image(systemName: "chevron.left").frame(width: 44, height: 44) }
                         .disabled(index == 0).accessibilityLabel("Previous photo")
@@ -105,17 +113,27 @@ private struct PickInspector: View {
                     Button("Done") { dismiss() }
                 }
                 .padding(.horizontal).tint(.white).disabled(model.deciding)
-                ZoomPhoto(url: item.inspectorURL, swipe: move)
+                ZoomPhoto(url: imageURL, swipe: { step in if comparison == nil { move(step) } })
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .id(item.id).accessibilityLabel(item.shot.original.name)
-                    .accessibilityHint("Pinch or double tap to zoom. Swipe between photos at normal size.")
+                    .id(imageURL).accessibilityLabel(comparison == nil ? item.shot.original.name : "Already saved winner")
+                    .accessibilityHint("Pinch or double tap to zoom.")
                 VStack(spacing: 8) {
-                    Text(item.shot.original.name + " · " + item.frame.rating).font(.subheadline)
+                    if comparison == nil {
+                        Text(item.shot.original.name + " · " + item.frame.rating).font(.subheadline)
+                    } else {
+                        Label("Already saved to Photos", systemImage: "checkmark.circle").font(.subheadline)
+                    }
+                    if item.savedWinner != nil {
+                        Button(comparison == nil ? "Peek saved winner" : "Back to suggestion") { peeking.toggle() }
+                            .buttonStyle(.bordered).tint(.white)
+                    }
                     if let error = model.reviewError { Text(error).foregroundStyle(.orange) }
-                    PickActions(model: model, item: item) { editing in
-                        if !editing, let next = item.nextAfterDecision(in: model.suggestions) {
-                            selection = next.id
-                        } else { dismiss() }
+                    if comparison == nil {
+                        PickActions(model: model, item: item) { editing in
+                            if !editing, let next = item.nextAfterDecision(in: model.suggestions) {
+                                selection = next.id
+                            } else { dismiss() }
+                        }
                     }
                 }
                 .padding(.horizontal).padding(.bottom, 8)
@@ -125,6 +143,7 @@ private struct PickInspector: View {
         }
         .background(Color.black.ignoresSafeArea())
         .preferredColorScheme(.dark)
+        .onChange(of: selection) { _, _ in peeking = false }
     }
 
     private func move(_ step: Int) {
