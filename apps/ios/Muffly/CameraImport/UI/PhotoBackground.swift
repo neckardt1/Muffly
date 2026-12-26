@@ -26,7 +26,7 @@ enum PhotoBackground {
                     await model.finishSavedWork()
                     guard processing === task else { return }
                     processing = nil
-                    if UIApplication.shared.isProtectedDataAvailable { cancel() }
+                    if UIApplication.shared.isProtectedDataAvailable && !model.reviewsPending { cancel() }
                     task.setTaskCompleted(success: model.error == nil)
                 }
             }

@@ -22,3 +22,8 @@ export async function nativeToken(project: string) {
   if (!token || typeof token !== "string") throw Error("Muffly session unavailable");
   return token;
 }
+
+export async function nativeExperience(project: string, action: "open" | "photoChoice", args: Record<string, string>) {
+  if (!bridge) throw Error("Native action unavailable");
+  return bridge.postMessage({ ...args, project, action });
+}

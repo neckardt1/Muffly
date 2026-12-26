@@ -19,6 +19,297 @@ struct ImportTests {
 
     private func clean() { try? FileManager.default.removeItem(at: root) }
 
+    @Test func directedImportWaitsTwiceAndOfflineKeepSurvivesReplacementAndLostReceipt() async throws {
+        defer { clean() }
+        let id = UUID()
+        let option = PhotoChoice(pick: 0, score: nil, auto: nil, job: id)
+        service.shortlist = true
+        service.choices = [option]
+        var selected = false, final = false
+        service.onStatus = { [service] job in
+            if job != id {
+                return selected ? PhotoStatus(stage: .ranked, choices: [option], shortlist: true, directed: true) :
+                    PhotoStatus(stage: .selecting, directed: true, waiting: "previews_ready")
+            }
+            if !final { return PhotoStatus(stage: .developing, pick: 0, directed: true, waiting: "edits_ready") }
+            return PhotoStatus(stage: .ready, pick: 0, result: "\(service.userID)/\(id)/result-1.jpg".lowercased(),
+                               verdict: EditVerdict(decision: .review, score: 8), directed: true, edition: 1)
+        }
+        defer { service.onStatus = nil }
+        let model = ImportModel(service: service, library: library, root: root)
+        defer { model.stop() }
+        model.read(.camera, source: Card())
+        try await until { model.progress.detail == "Waiting for Dot’s shortlist" && !model.copying }
+        #expect(model.copy.safeToUnplug && service.rawPaths.isEmpty && service.receipts.isEmpty)
+        selected = true
+        try await until { model.progress.detail == "Waiting for Dot’s final picks" }
+        #expect(service.rawPaths.count == 1 && service.receipts.isEmpty && model.suggestions.isEmpty)
+        final = true
+        try await until { !model.processing }
+        #expect(model.error == nil && service.receipts.isEmpty && service.events.contains("available"))
+        let item = try #require(model.suggestions.first)
+        let batch = try #require(item.batch)
+        let edit = try #require(item.edit)
+        #expect(item.directed && item.id == id)
+        let owner = service.userID
+        await #expect(throws: PhotoServiceError.self) {
+            _ = try await model.photoChoice(owner: UUID(), job: id, choice: "keep", batch: batch)
+        }
+        await #expect(throws: PhotoServiceError.self) {
+            _ = try await model.photoChoice(owner: owner, job: id, choice: "keep", batch: UUID())
+        }
+        let db = try history()
+        service.offline = true
+        library.denyPermission = true
+        #expect(try await model.photoChoice(owner: owner, job: id, choice: "keep", batch: batch) == "pending")
+        try await until { model.reviewError?.contains("queued") == true }
+        #expect(try await db.reviewRequest(id)?.state == .queued)
+        #expect(FileManager.default.fileExists(atPath: edit.path) && service.receipts.isEmpty)
+        // Neither the authoring screen nor its first ImportModel is needed now.
+        library.denyPermission = false
+        let relaunched = ImportModel(service: service, library: library, root: root)
+        await relaunched.resumeSaved()
+        #expect(library.saved == [edit] && service.receipts.isEmpty)
+        #expect(try await db.reviewRequest(id)?.state == .saved)
+        #expect(try await db.pendingReviews().count == 1)
+        service.offline = false
+        service.dropReceipt = true
+        await relaunched.resumeSaved()
+        #expect(service.receipts == [id] && library.saved.count == 1)
+        #expect(try await db.pendingReviews().count == 1)
+        service.dropReceipt = false
+        await relaunched.resumeSaved()
+        #expect(try await db.pendingReviews().isEmpty)
+        #expect(try await relaunched.photoChoice(owner: owner, job: id, choice: "keep", batch: batch) == "saved")
+        #expect(library.saved.count == 1 && service.rawPaths.count == 1)
+        #expect(service.events.count(where: { $0 == "download" }) == 1)
+        await #expect(throws: PhotoServiceError.self) {
+            _ = try await relaunched.photoChoice(owner: owner, job: id, choice: "dismiss", batch: batch)
+        }
+    }
+
+    private func offered(_ id: UUID, batch: UUID) async throws -> PhotoSuggestion {
+        let db = try history()
+        let parent = PhotoJob(shots: [Shot(original: file("review.DNG", 10), companion: nil)], batch: batch)
+        try await db.enqueue([parent])
+        let choice = PhotoChoice(pick: 0, score: nil, auto: nil, job: id)
+        var child = try #require(try await db.rank(parent, choices: [choice], shortlist: true, directed: true).first)
+        child.selection?.verdict = EditVerdict(decision: .review, score: 8)
+        let jpeg = try #require(Bundle.main.url(forResource: "Peaks", withExtension: "jpg"))
+        try await db.offer(child, jpeg: jpeg, preview: Data(contentsOf: jpeg))
+        try await db.remove(child)
+        return try #require(try await db.suggestions().first(where: { $0.id == id }))
+    }
+
+    @Test func offlinePreDeliveryIntentAndWebDismissReplayOnTheImportingPhone() async throws {
+        defer { clean() }
+        let owner = service.userID, batch = UUID(), keep = UUID(), dismiss = UUID()
+        let first = ImportModel(service: service, library: library, root: root)
+        service.offline = true
+        #expect(try await first.photoChoice(owner: owner, job: keep, choice: "keep", batch: batch) == "pending")
+        try await until { first.reviewError?.contains("queued") == true }
+        let db = try history()
+        #expect(try await db.reviewRequest(keep)?.state == .remote)
+        service.offline = false
+        let next = ImportModel(service: service, library: library, root: root)
+        await next.resumeSaved()
+        #expect(service.decisions[keep] == .keep && library.saved.isEmpty && service.receipts.isEmpty)
+        let firstEdit = try await offered(keep, batch: batch)
+        let secondEdit = try await offered(dismiss, batch: batch)
+        service.decisions[dismiss] = .dismiss
+        await next.resumeSaved()
+        #expect(library.saved == [firstEdit.edit] && service.receipts == [keep])
+        #expect(service.dismissals == [dismiss] && next.suggestions.isEmpty)
+        #expect(try await db.pendingReviews().isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: try #require(secondEdit.edit).path))
+        await next.resumeSaved()
+        #expect(library.saved.count == 1 && service.dismissals.count == 1)
+    }
+
+    @Test func staleDismissRetainsJPEGForWebKeepAndCrashDuringWriteDoesNotDuplicate() async throws {
+        defer { clean() }
+        let id = UUID(), batch = UUID(), uncertain = UUID()
+        let item = try await offered(id, batch: batch)
+        let db = try history()
+        let model = ImportModel(service: service, library: library, root: root)
+        await model.resumeSaved()
+        service.offline = true
+        await model.decide(item, keep: false)
+        try await until { model.reviewError?.contains("queued") == true }
+        #expect(FileManager.default.fileExists(atPath: try #require(item.edit).path))
+        #expect(model.suggestions.isEmpty)
+        service.decisions[id] = .keep
+        service.offline = false
+        await model.resumeSaved()
+        #expect(service.receipts == [id] && service.dismissals.isEmpty && library.saved == [item.edit])
+        _ = try await offered(uncertain, batch: batch)
+        try await db.request(uncertain, choice: .keep)
+        try await db.markWriting(uncertain, writing: true)
+        let relaunched = ImportModel(service: service, library: library, root: root)
+        await relaunched.resumeSaved()
+        #expect(library.saved.count == 1 && service.receipts.count == 1)
+        #expect(relaunched.suggestions.first?.pending?.state == .writing)
+        let other = try ImportHistory(root: root, owner: UUID())
+        #expect(try await other.pendingReviews().isEmpty)
+    }
+
+    @Test func preDeliveryDismissThenWebKeepDoesNotStopTheConsumer() async throws {
+        defer { clean() }
+        let id = UUID(), owner = service.userID
+        let option = PhotoChoice(pick: 0, score: nil, auto: nil, job: id)
+        service.shortlist = true
+        service.choices = [option]
+        service.onStatus = { [service] job in
+            if job != id { return PhotoStatus(stage: .ranked, choices: [option], shortlist: true, directed: true) }
+            return PhotoStatus(stage: .ready, pick: 0, result: "\(service.userID)/\(id)/result.jpg".lowercased(),
+                               verdict: EditVerdict(decision: .review, score: 8), directed: true)
+        }
+        defer { service.onStatus = nil; service.onDownload = nil }
+        let model = ImportModel(service: service, library: library, root: root)
+        defer { model.stop() }
+        service.onDownload = { [service] _ in
+            let batch = try #require(service.parts.values.first?.batch)
+            #expect(try await model.photoChoice(owner: owner, job: id, choice: "dismiss", batch: batch) == "pending")
+            try await until { service.decisions[id] == .dismiss }
+            service.decisions[id] = .keep
+        }
+        model.read(.camera, source: Card())
+        try await until { service.events.contains("available") && !model.processing && !model.reviewsPending }
+        #expect(model.error == nil && model.issues.isEmpty && library.saved.count == 1 && service.receipts == [id])
+        let relaunched = ImportModel(service: service, library: library, root: root)
+        await relaunched.resumeSaved()
+        #expect(relaunched.suggestions.isEmpty && library.saved.count == 1 && service.receipts == [id])
+    }
+
+    @Test func offlineDismissIsPendingUntilAcknowledgedAndThenCannotBeReversed() async throws {
+        defer { clean() }
+        let id = UUID(), batch = UUID(), owner = service.userID
+        let item = try await offered(id, batch: batch)
+        let edit = try #require(item.edit)
+        let db = try history()
+        #expect(try await !db.takeReviewAlert())
+        let model = ImportModel(service: service, library: library, root: root)
+        await model.resumeSaved()
+        #expect(model.suggestions.map(\.id) == [id])
+        service.offline = true
+        for _ in 0..<2 {
+            #expect(try await model.photoChoice(owner: owner, job: id, choice: "dismiss", batch: batch) == "pending")
+        }
+        try await until { model.reviewError?.contains("queued") == true }
+        #expect(FileManager.default.fileExists(atPath: edit.path))
+        service.offline = false
+        await model.resumeSaved()
+        try await until { !model.reviewsPending }
+        #expect(try await model.photoChoice(owner: owner, job: id, choice: "dismiss", batch: batch) == "dismissed")
+        #expect(!FileManager.default.fileExists(atPath: edit.path))
+        #expect(try await !db.receiveRemoteChoice(id, choice: .keep))
+        #expect(try await db.reviewRequest(id)?.receipt == "dismissed")
+        #expect(service.dismissals == [id] && library.saved.isEmpty)
+    }
+
+    @Test func interruptedAutomaticWriteRequiresCheckingPhotosBeforeAnotherAttempt() async throws {
+        defer { clean() }
+        let db = try history()
+        let restore = root.appendingPathComponent("restored")
+        let snapshot = try ImportHistory(root: restore, owner: service.userID)
+        service.steps.append(.ready) // A queued download reopens the same result before writing.
+        library.onSave = { url in
+            // Capture the durable state that survives if the process dies
+            // after PhotoKit commits but before the success checkpoint.
+            let writing = try #require(try await db.pending().first)
+            #expect(writing.issue?.message == PhotoJobIssue.interruptedSave.message && !writing.saved)
+            try await snapshot.enqueue([writing])
+            try FileManager.default.copyItem(at: url, to: snapshot.deliveryURL(writing.id))
+        }
+        let pipeline = CameraImport(service: service, destination: library, history: db, pollInterval: .zero)
+        _ = try await pipeline.run(source: Card()) { _ in }
+        library.onSave = nil
+        #expect(library.saved.count == 1)
+        #expect(try await db.pending().isEmpty)
+        let model = ImportModel(service: service, library: library, root: restore)
+        await model.resumeSaved()
+        await model.resumeSaved()
+        #expect(try await snapshot.retryPhotoSaves() == 0)
+        let issue = try #require(model.issues.first)
+        #expect(issue.issue.kind == .interrupted && issue.issue.message.contains("Check Photos"))
+        #expect(!model.isRunning && library.saved.count == 1)
+        #expect(FileManager.default.fileExists(atPath: snapshot.deliveryURL(issue.id).path))
+        service.steps = [.ready]
+        await model.verifyAutomaticSave(issue)
+        try await until { !model.processing }
+        #expect(try await snapshot.pending().isEmpty)
+        #expect(library.saved.count == 1 && service.events.last == "saved") // Legacy job.
+    }
+
+    @Test func verifiedAutomaticSaveSurvivesOfflineStopAndLostReply() async throws {
+        defer { clean() }
+        let db = try history()
+        let job = PhotoJob(shots: [Shot(original: file("pick.DNG", 10), companion: nil)], started: true,
+                           batch: UUID(), issue: .interruptedSave, directed: true)
+        try await db.enqueue([job], source: "Fixture")
+        service.offline = true
+        service.onStatus = { [service] id in
+            if service.offline { throw URLError(.notConnectedToInternet) }
+            if service.receipts.contains(id) { return PhotoStatus(stage: .saved) }
+            return PhotoStatus(stage: .ready, pick: 0, result: job.prefix(owner: service.userID) + "result.jpg")
+        }
+        defer { service.onStatus = nil }
+        let model = ImportModel(service: service, library: library, root: root)
+        await model.resumeSaved()
+        let issue = try #require(model.issues.first)
+        await model.verifyAutomaticSave(issue)
+        await model.verifyAutomaticSave(issue)
+        try await until { model.progress.stage == .offline }
+        model.stop()
+        try await until { !model.processing }
+        let saved = try #require(try await db.pending().first)
+        #expect(saved.saved && saved.verified == true && saved.issue == nil)
+        #expect(try await db.lastReceipt()?.saved == 1)
+        service.offline = false
+        service.dropReceipt = true
+        let next = ImportModel(service: service, library: library, root: root)
+        next.start(.camera, restored: true)
+        try await until { next.progress.stage == .offline && service.receipts == [job.id] }
+        next.stop()
+        try await until { !next.processing }
+        service.dropReceipt = false
+        next.start(.camera, restored: true)
+        try await until { !next.processing }
+        #expect(library.saved.isEmpty && service.events.count(where: { $0 == "verified" }) == 1)
+        #expect(!service.events.contains("download") && !service.events.contains("saved"))
+        #expect(try await db.pending().isEmpty)
+        #expect(try await db.lastReceipt()?.saved == 1)
+    }
+
+    @Test func verifyingInterruptedKeepNeverWritesPhotosAndReplaysOnlyTheReceipt() async throws {
+        defer { clean() }
+        let id = UUID(), batch = UUID()
+        _ = try await offered(id, batch: batch)
+        let db = try history()
+        try await db.request(id, choice: .keep)
+        try await db.markWriting(id, writing: true)
+        service.offline = true
+        let model = ImportModel(service: service, library: library, root: root)
+        await model.resumeSaved()
+        let item = try #require(model.suggestions.first)
+        await model.verifyInterruptedKeep(item)
+        await model.verifyInterruptedKeep(item)
+        try await until { model.reviewError?.contains("queued") == true }
+        #expect(model.suggestions.isEmpty && model.manualKeeps == 1)
+        #expect(try await db.reviewRequest(id)?.verified == true)
+        #expect(service.receipts.isEmpty && library.saved.isEmpty)
+        service.offline = false
+        service.dropReceipt = true
+        let next = ImportModel(service: service, library: library, root: root)
+        await next.resumeSaved()
+        #expect(service.events == ["verified"] && next.reviewsPending)
+        service.dropReceipt = false
+        await next.resumeSaved()
+        #expect(!next.reviewsPending && library.saved.isEmpty && service.receipts == [id])
+        #expect(try await next.photoChoice(owner: service.userID, job: id, choice: "keep", batch: batch) == "saved")
+        #expect(service.events == ["verified"])
+    }
+
     @Test func pairsOnlyRAWsAndBoundsTimeAndFrameCount() {
         let raw = file("DSC1.ARW", 10)
         let jpeg = file("dsc1.jpg", 10)
@@ -1498,12 +1789,14 @@ private final class Library: PhotoDestination {
     var fail = false
     var denyPermission = false
     var cancelAfterSave = false
+    var onSave: ((URL) async throws -> Void)?
 
     func prepare() async throws {
         if denyPermission { throw PhotoLibrary.AccessDenied() }
     }
     func save(_ jpeg: URL, capturedAt: Date?) async throws {
         if fail { throw SaveError.denied }
+        try await onSave?(jpeg)
         saved.append(jpeg)
         dates.append(capturedAt)
         if cancelAfterSave { withUnsafeCurrentTask { $0?.cancel() } }
@@ -1523,6 +1816,19 @@ private final class Server: PhotoService {
     var choices = [PhotoChoice]()
     var shortlist = false
     var verdicts = [UUID: EditVerdict]()
+    var decisions = [UUID: ReviewChoice]()
+    var dismissals = [UUID]()
+    func pendingChoices(_ jobs: Set<UUID>) async throws -> [UUID: ReviewChoice] {
+        if offline { throw URLError(.notConnectedToInternet) }
+        return decisions.filter { jobs.contains($0.key) }
+    }
+    func requestChoice(_ choice: ReviewChoice, job: UUID, batch: UUID) async throws -> String {
+        if offline { throw URLError(.notConnectedToInternet) }
+        if receipts.contains(job) && events.contains("verified") { return "saved" }
+        if choice == .dismiss && decisions[job] == .keep { throw PhotoServiceError.http(400) }
+        decisions[job] = choice
+        return "pending"
+    }
     var receipts = [UUID]()
     var cancelled = [UUID]()
     var receiptStage = PhotoStatus.Stage.saved
@@ -1651,7 +1957,11 @@ private final class Server: PhotoService {
     func action(job: UUID, action: PhotoAction) async throws -> PhotoStatus {
         events.append(action.rawValue)
         switch action {
-        case .saved:
+        case .available: return PhotoStatus(stage: .ready, choice: decisions[job])
+        case .dismissed:
+            dismissals.append(job)
+            return PhotoStatus(stage: .cancelled)
+        case .saved, .verified:
             receipts.append(job)
             try await onReceipt?()
             if dropReceipt { throw URLError(.networkConnectionLost) }

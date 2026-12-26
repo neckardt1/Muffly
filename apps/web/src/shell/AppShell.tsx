@@ -2,7 +2,7 @@ import { inMuffly } from "./muffly";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Link, NavLink, useLocation } from "react-router";
 import { isDotLink, type AccountProfile } from "./profile.ts";
-import { apps } from "./apps.ts";
+import { Notices, useRegistry } from "./registry";
 import { AppHomeBusy } from "./app-navigation";
 import { AppTileGrid, AppTileIcon } from "./AppTileGrid.tsx";
 
@@ -33,7 +33,10 @@ export function AppShell({ profile, children }: Props) {
   const panel = useRef<HTMLDivElement>(null);
   const location = useLocation();
   const appId = location.pathname.split("/")[1]?.toLowerCase();
-  const currentApp = apps.find(app => app.id === appId);
+  const { tiles, count, refresh } = useRegistry();
+  const currentApp = appId === "experience"
+    ? tiles.find(app => app.revision && app.id === new URLSearchParams(location.search).get("id"))
+    : tiles.find(app => !app.revision && app.id === appId);
   const [appBusy, setAppBusy] = useState(false);
   const previousEntry = useRef(location.key);
   const main = useRef<HTMLElement>(null);
@@ -96,11 +99,12 @@ export function AppShell({ profile, children }: Props) {
             aria-label={`${currentApp.name} home`} aria-disabled={appBusy || undefined}
             replace={!location.state?.appView && location.pathname === currentApp.path && !location.search && !location.hash}
             onClick={event => { if (appBusy) event.preventDefault(); else setOpen(false); }}>
-            <AppTileIcon id={currentApp.id} /><span className="app-home-name">{currentApp.name}</span>
+            <AppTileIcon app={currentApp} /><span className="app-home-name">{currentApp.name}</span>
           </Link>}
           <button ref={appsButton} type="button" className="chrome-button apps-toggle" aria-label="Apps" title="Apps" aria-expanded={open}
             aria-controls={open ? `${id}-apps` : undefined} aria-haspopup="dialog"
-            onClick={() => setOpen(!open)}><AppsIcon /><span>Apps</span><Chevron /></button>
+            onClick={() => { if (!open) refresh(); setOpen(!open); }}><AppsIcon /><span>Apps</span><Chevron />
+            {!!count && <sup className="app-badge">{count}</sup>}</button>
         </div>
         <NavLink to="/profile" className="chrome-button account-link" aria-label={profile?.display_name ? `Account: ${profile.display_name}` : "Account"}
           onClick={() => setOpen(false)}>
@@ -111,6 +115,7 @@ export function AppShell({ profile, children }: Props) {
           aria-label="Apps" tabIndex={-1} data-popover-open="true">
           <nav aria-label="Apps">
             <AppTileGrid onSelect={closeApps} />
+            <Notices />
             {profile?.dot_url && isDotLink(profile.dot_url) && <a className="all-apps-link"
               href={profile.dot_url} target="_blank" rel="noopener noreferrer" onClick={() => setOpen(false)}>Dot ↗</a>}
             <Link className="all-apps-link" to="/apps/" onClick={closeApps}>All apps
@@ -122,6 +127,7 @@ export function AppShell({ profile, children }: Props) {
         </div>}
       </div>
     </header>}
+    {!inMuffly && !open && appId !== "apps" && <Notices alert/>}
     <main ref={main} className="site-main" id="main-content" tabIndex={-1}><AppHomeBusy.Provider value={setAppBusy}>{children}</AppHomeBusy.Provider></main>
   </div>;
 }

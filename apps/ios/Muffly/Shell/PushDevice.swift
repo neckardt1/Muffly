@@ -32,13 +32,18 @@ final class PushDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCen
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification)
         async -> UNNotificationPresentationOptions {
-        guard let owner = notification.request.content.userInfo["reviewOwner"] as? String else { return [] }
+        let info = notification.request.content.userInfo
+        guard let owner = (info["reviewOwner"] ?? info["dotOwner"]) as? String else { return [] }
         return await MainActor.run { ImportModel.shared.account.userID?.uuidString == owner ? [.banner] : [] }
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
         let info = response.notification.request.content.userInfo
-        if let owner = info["reviewOwner"] as? String {
+        if let owner = info["dotOwner"] as? String, let notice = info["dotNotice"] as? String {
+            let target = info["target"] as? String
+            let custom = info["custom"] as? Bool ?? false
+            await PushDevice.shared.openNotice(owner: owner, notice: notice, target: target, custom: custom)
+        } else if let owner = info["reviewOwner"] as? String {
             await PushDevice.shared.openReview(owner: owner)
         } else if let kind = info["muffly"] as? String, ["habits", "photos"].contains(kind) {
             let owner = info["owner"] as? String
@@ -56,6 +61,7 @@ final class PushDevice {
     struct Destination: Equatable {
         let owner: UUID
         let link: MufflyLink
+        var notice: UUID? = nil
     }
     var destination: Destination?
 
@@ -85,6 +91,14 @@ final class PushDevice {
         // to finish. Awaiting background reconciliation before navigating can
         // unexpectedly redirect the user after they have moved to another app.
         destination = .init(owner: signedIn, link: .photos(.review))
+    }
+
+    func openNotice(owner: String, notice: String, target: String?, custom: Bool) {
+        let account = ImportModel.shared.account
+        account.restoreIfUnlocked()
+        guard let signedIn = account.userID, UUID(uuidString: owner) == signedIn,
+              let id = UUID(uuidString: notice) else { return }
+        destination = .init(owner: signedIn, link: ShellCatalog.Notice.destination(target, custom: custom), notice: id)
     }
 
     func openRemote(kind: String, owner: String?) {

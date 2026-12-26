@@ -141,6 +141,7 @@ final class CameraImport {
     }
 
     var refreshReview: (() async -> Void)?
+    var requestedReview: (() -> Void)?
     var copiedWork: (() -> Void)?
     private let processor = PhotoProcessor()
     private let service: PhotoService
@@ -150,6 +151,7 @@ final class CameraImport {
     private let retryDelay: Duration?
     private let recoverJobFailures: Bool
     private let capacity: (URL) -> Int64?
+    private var handoffs = [UUID: ContinuousClock.Instant]()
     private var stageIssues: [UUID: PhotoJobIssue] = [:]
     private var missingCards = Set<UUID>()
     private var previewProgress = [UUID: Int]()
@@ -189,6 +191,7 @@ final class CameraImport {
         self.update = update
         self.source = source
         state = ImportProgress()
+        handoffs.removeAll()
         stageIssues.removeAll()
         missingCards.removeAll()
         previewProgress.removeAll()
@@ -863,6 +866,11 @@ final class CameraImport {
 
     private func process(_ job: inout PhotoJob, recovery: inout Recovery?,
                          initial: PhotoStatus?, submitting: Bool) async throws -> Outcome {
+        // A batch on Dot's desk needs only one status check per interval.
+        // Another card must still be able to transfer, edit and finish.
+        if recovery == nil, let batch = job.batch, let due = handoffs[batch], due > .now {
+            return .submitted
+        }
         announce(.checking, job.selection == nil ? nil : job.shots.first?.original, detail: job.selection?.label)
         if recovery?.discards == true, job.copying == true, !job.started, job.part == nil {
             state.skipped += job.shots.count
@@ -908,6 +916,13 @@ final class CameraImport {
                     try await history.markPreviews(job, sent: sent)
                 }
             }
+            if let batch = job.batch, let waiting = status.waiting,
+               status.stage == .selecting || status.stage == .developing {
+                handoffs[batch] = .now.advanced(by: pollInterval * 10)
+                announce(.queued, detail: waiting == "edits_ready" ? "Waiting for Dot’s final picks" : "Waiting for Dot’s shortlist")
+                return .submitted
+            }
+            if let batch = job.batch { handoffs[batch] = nil }
             let index = status.pick
             let picked = index.flatMap { job.shots.indices.contains($0) ? job.shots[$0] : nil }
             var wait = true
@@ -940,7 +955,7 @@ final class CameraImport {
                     return .finished
                 }
                 let children = try await history.rank(job, choices: choices, shortlist: status.shortlist == true,
-                                                      singleAutoPerBurst: recoverJobFailures)
+                                                      singleAutoPerBurst: recoverJobFailures, directed: status.directed == true)
                 for child in children {
                     if let file = child.shots.first?.original { planRAW(child, file: file) }
                 }
@@ -972,7 +987,9 @@ final class CameraImport {
                 announce(.developing, picked?.original, detail: status.detail)
                 if submitting && job.shortlisted { return .submitted }
             case .ready:
-                guard let picked, let result = status.result, result == prefix + "result.jpg" else {
+                let edition = status.edition ?? 0
+                let file = edition == 0 ? "result.jpg" : "result-\(edition).jpg"
+                guard edition >= 0, let picked, let result = status.result, result == prefix + file else {
                     throw PhotoServiceError.invalidResponse
                 }
                 if !job.delivered {
@@ -1022,8 +1039,18 @@ final class CameraImport {
                 try await history.record(job.ids)
                 try Task.checkCancellation()
                 announce(.confirming, picked.original)
-                let receipt = try await service.action(job: job.id, action: .saved)
-                guard receipt.stage == .saved else { throw PhotoServiceError.invalidResponse }
+                if job.directed == true && !job.saved {
+                    let receipt = try await service.action(job: job.id, action: .available)
+                    guard [.ready, .saved, .cancelled].contains(receipt.stage) else { throw PhotoServiceError.invalidResponse }
+                    if let choice = receipt.choice, receipt.stage == .ready {
+                        try await history.receiveRemoteChoice(job.id, choice: choice)
+                    }
+                    if try await history.reviewRequest(job.id)?.state == .queued { requestedReview?() }
+                } else {
+                    let verified = job.directed == true && job.verified == true
+                    let receipt = try await service.action(job: job.id, action: verified ? .verified : .saved)
+                    guard receipt.stage == .saved else { throw PhotoServiceError.invalidResponse }
+                }
                 return .finished
             case .rejected, .saved:
                 if status.stage == .rejected { announce(.rejected) }
@@ -1086,8 +1113,16 @@ final class CameraImport {
             announce(.authorizingPhotos)
             try await destination.prepare()
             announce(.saving, file)
-            do { try await destination.save(output, capturedAt: shot.date) }
-            catch {
+            // An add-only library cannot tell us whether a write completed
+            // across process death. Only an explicit check can retry it.
+            var writing = job
+            writing.issue = .interruptedSave
+            try await history.store(writing)
+            do {
+                try Task.checkCancellation()
+                try await destination.save(output, capturedAt: shot.date)
+            } catch {
+                try await history.store(job) // Known failure. A normal retry is safe.
                 try Task.checkCancellation()
                 if recoverJobFailures { throw ImportFailure.photoSave(error.localizedDescription) }
                 throw error

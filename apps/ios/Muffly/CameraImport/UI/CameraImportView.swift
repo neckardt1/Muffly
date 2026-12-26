@@ -54,7 +54,7 @@ struct CameraImportView: View {
                     if !model.needsSignIn {
                         TimelineView(.periodic(from: .now, by: 2)) { _ in stages }
                         if model.lastReceipt == nil && !sample {
-                            Text("Copies RAWs to this iPhone; uploads small previews and only shortlisted RAWs for Codex edits.")
+                            Text("Copies RAWs to this iPhone; uploads small previews and only shortlisted RAWs for edits directed by Dot.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
@@ -316,7 +316,7 @@ struct CameraImportView: View {
     private var editDetail: String {
         let summary = model.queueCurrent && !work.outstanding.isEmpty
             ? "\(model.waitingEdits) waiting for RAW · \(model.blockedEdits) blocked. " : ""
-        return summary + "New cards join unfinished imports. The total grows with the shortlist. Only uploaded RAWs queue. After editing, Codex compares the finished batch before any JPEG downloads."
+        return summary + "New cards join unfinished imports. The total grows with the shortlist. Only uploaded RAWs queue. Dot compares finished edits before any JPEG downloads."
     }
 
     @ViewBuilder private var transferStages: some View {
@@ -329,7 +329,7 @@ struct CameraImportView: View {
             meter("Upload previews", sample ? state.previewsSent : work.previews, sample ? state.previewTotal : work.frames, "arrow.up.circle.fill", "",
                   rate: dataRate(state.rates.previews), color: uploadColor)
         }
-        expandable("Shortlist", detail: "Codex compares previews across one card import at a time. Only shortlisted RAWs upload.") {
+        expandable("Shortlist", detail: "Dot compares previews across each card import. Only shortlisted RAWs upload.") {
             meter("Shortlist", ranked, bursts, "server.rack", "bursts",
                   rate: countRate(state.rates.shortlists), color: serverColor)
         }
@@ -425,8 +425,8 @@ struct CameraImportView: View {
     }
 
     private var issues: some View {
-        let permission = model.issues.filter { $0.issue.kind != .processing }
-        let failed = model.issues.filter { $0.issue.kind == .processing }
+        let permission = model.issues.filter { $0.issue.needsAccess }
+        let failed = model.issues.filter { !$0.issue.needsAccess }
         return VStack(alignment: .leading, spacing: 12) {
             if !permission.isEmpty {
                 Text("\(permission.count) approved \(permission.count == 1 ? "edit" : "edits") awaiting Photos")
@@ -467,11 +467,15 @@ struct CameraImportView: View {
         VStack(alignment: .leading, spacing: 5) {
             Text(issue.name + (issue.shots > 1 ? " · \(issue.shots) shots" : ""))
                 .font(.subheadline.bold())
-            if issue.issue.kind == .processing {
+            if !issue.issue.needsAccess {
                 Text(issue.issue.message).font(.caption).foregroundStyle(.secondary)
             }
+            if issue.issue.kind == .interrupted {
+                Button("Already in Photos") { Task { await model.verifyAutomaticSave(issue) } }
+                    .disabled(model.stopped || model.isStopping)
+            }
             HStack {
-                if issue.issue.kind == .processing {
+                if !issue.issue.needsAccess {
                     Button("Retry") { model.resolveIssue(issue, recovery: .retry) }
                         .disabled(model.stopped || model.isStopping)
                 }

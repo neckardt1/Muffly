@@ -1,0 +1,89 @@
+import SwiftUI
+
+extension ShellCatalog.Entry {
+    var icon: String { module?.icon ?? "rectangle.on.rectangle.angled" }
+    var color: Color { module?.color ?? .indigo }
+}
+
+struct AppBadge: View {
+    let count: Int
+    var body: some View {
+        Text(count > 99 ? "99+" : String(count))
+            .font(.caption2.bold()).foregroundStyle(.white)
+            .padding(.horizontal, 4).frame(minWidth: 18, minHeight: 18)
+            .background(.red, in: Capsule()).fixedSize().offset(x: 9, y: -5)
+            .accessibilityLabel("\(count) updates")
+    }
+}
+
+struct ShellLauncher: View {
+    let catalog: ShellCatalog
+    let now: Date
+    let failed: Bool
+    let refresh: () async -> Void
+    let select: (MufflyLink) -> Void
+    let standard: () -> Void
+    let read: (UUID) -> Void
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 20) {
+                tiles(catalog.apps)
+                if !catalog.otherTools.isEmpty {
+                    Text("Other tools").font(.headline)
+                    tiles(catalog.otherTools)
+                }
+                if catalog.screen(catalog.home) != nil {
+                    Button("Standard Home", systemImage: "house", action: standard)
+                }
+                if failed {
+                    Button("Retry app updates", systemImage: "arrow.clockwise") { Task { await refresh() } }
+                }
+                ForEach(catalog.due(at: now)) { notice in
+                    Divider()
+                    HStack {
+                        Button {
+                            read(notice.id)
+                            select(catalog.destination(notice))
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(notice.title).font(.headline)
+                                Text(notice.body).font(.subheadline).foregroundStyle(.secondary)
+                            }
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                        Button("Mark as read", systemImage: "checkmark.circle") { read(notice.id) }
+                            .labelStyle(.iconOnly).frame(width: 44, height: 44)
+                    }
+                }
+            }
+            .padding(.horizontal).padding(.vertical, 32)
+        }
+        .onAppear { Task { await refresh() } }
+        .refreshable { await refresh() }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private func tiles(_ apps: [ShellCatalog.Entry]) -> some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 100))], spacing: 22) {
+            ForEach(apps) { app in
+                Button {
+                    select(app.link)
+                } label: {
+                    VStack {
+                        Image(systemName: app.icon).font(.title).foregroundStyle(.white)
+                            .frame(width: 56, height: 56).background(app.color, in: RoundedRectangle(cornerRadius: 14))
+                            .overlay(alignment: .topTrailing) {
+                                if app.badge > 0 { AppBadge(count: app.badge) }
+                            }
+                        Text(app.title).font(.subheadline).foregroundStyle(.primary)
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+}

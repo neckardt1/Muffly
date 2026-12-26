@@ -1,0 +1,325 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { PGlite } from "@electric-sql/pglite";
+import { chromium } from "playwright-core";
+import { bootstrap, rpc } from "./paired-habit-browser.mjs";
+
+// Install the site once. Publish and replace new interactions entirely through SQL.
+// Only sign-in, transport, JPEG bytes and the native device are simulated.
+export async function checkExperience(origin, remote) {
+  const browser = await chromium.launch(process.env.CHROME_BIN
+    ? { executablePath: process.env.CHROME_BIN } : { channel: "chrome" });
+  const db = new PGlite();
+  const [owner, other, batch, job] = Array.from({length: 4}, () => randomUUID());
+  const key = "sb-" + new URL(remote).hostname.split(".")[0] + "-auth-token";
+  const session = id => ({ access_token: "fixture-" + id, refresh_token: "fixture", token_type: "bearer",
+    expires_at: Math.floor(Date.now()/1000) + 3600, user: {id, aud: "authenticated"} });
+  const calls = [], external = [];
+  const gate = Promise.withResolvers();
+  let hold = false;
+  const page = await browser.newPage({viewport: {width: 390, height: 844}, serviceWorkers: "block"});
+  page.setDefaultTimeout(7500);
+  const imageBytes = Buffer.from(await page.evaluate(() => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 40; canvas.height = 30;
+    return canvas.toDataURL("image/jpeg").split(",")[1];
+  }),"base64");
+  const base = origin + "/Muffly";
+  const frame = page.frameLocator("iframe.experience");
+  const sql = async (who, name, args) => (await rpc(db, who, name, args))[0][name];
+  async function intercept(route) {
+    const req = route.request(), url = new URL(req.url());
+    if (url.origin === origin) return route.continue();
+    if (url.origin !== remote) {external.push(url.href); return route.abort();}
+    const headers = {"access-control-allow-origin": origin, "access-control-allow-methods": "GET,POST,OPTIONS",
+      "access-control-allow-headers": req.headers()["access-control-request-headers"] ?? "*"};
+    if (req.method() === "OPTIONS") return route.fulfill({status: 204, headers});
+    const actor = [owner, other].find(id => req.headers().authorization === "Bearer " + session(id).access_token);
+    assert.ok(actor);
+    if (url.pathname.endsWith("/account_profiles")) return route.fulfill({headers, json: []});
+    if (url.pathname.startsWith("/storage/")) {
+      assert.ok(url.pathname.endsWith("/photos/" + actor + "/" + job + "/review-1.jpg"));
+      return route.fulfill({headers, contentType: "image/jpeg", body: imageBytes});
+    }
+    const name = url.pathname.split("/").pop(), args = req.postDataJSON();
+    calls.push({name, args, actor});
+    assert.equal(args.p_owner ?? args.p_actor, actor);
+    const data = await sql(actor, name, args);
+    if (hold && name === "tasks_read") await gate.promise;
+    return route.fulfill({headers, json: data ?? null});
+  }
+  // Exercise the SDK private-channel protocol without contacting a live project.
+  async function realtime(target) {
+    const send = new Map();
+    await target.routeWebSocket("**/*", socket => {
+      socket.onMessage(raw => {
+        const [join, ref, topic, event, payload] = JSON.parse(raw);
+        const id = topic.split(":")[2];
+        if (event === "phx_join") {
+          assert.ok([owner, other].includes(id));
+          assert.equal(topic, "realtime:muffly:" + id);
+          assert.equal(payload.config.private, true);
+          assert.equal(payload.access_token, session(id).access_token);
+          const changed = () => socket.send(JSON.stringify([join, null, topic, "broadcast",
+            {type:"broadcast", event:"changed", payload:{}}]));
+          const subscription = {changed, disconnect: () => socket.close({code: 1012})};
+          send.set(id, subscription);
+          socket.onClose(() => { if (send.get(id) === subscription) send.delete(id); });
+        }
+        if (event === "phx_leave") send.delete(id);
+        socket.send(JSON.stringify([join, ref, topic, "phx_reply", {status:"ok",response:{}}]));
+      });
+    });
+    return async (id) => {
+      for (let i=0; i<100 && (!send.has(id) || send.size !== 1); i++) await target.waitForTimeout(20);
+      assert.deepEqual([...send.keys()], [id]);
+      return send.get(id);
+    };
+  }
+  const activate = () => page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  const switchTo = (id) => page.evaluate(({key, session}) => {
+    localStorage.setItem(key, JSON.stringify(session));
+    const channel = new BroadcastChannel(key);
+    channel.postMessage({event: "SIGNED_IN", session});
+    channel.close();
+  }, {key, session: session(id)});
+
+  try {
+    await bootstrap(db);
+    await db.exec(`create table auth.sessions(id uuid primary key,user_id uuid,oauth_client_id uuid,not_after timestamptz);
+      create schema storage; create table storage.objects(bucket_id text,name text)`);
+    for (const id of [owner, other]) {
+      await db.query("insert into auth.users(id) values ($1)", [id]);
+      await db.query("insert into auth.sessions(id,user_id) values ($1,$1)", [id]);
+    }
+    await db.query(`insert into tasks_private.items(list_id,created_by,request_id,title)
+       select id,owner_id,gen_random_uuid(),'Synthetic errand' from tasks_private.lists where owner_id=$1`, [owner]);
+    await db.query(`insert into flashcards_private.cards(owner_id,id,kind,front,back,due_at)
+      values($1,gen_random_uuid(),'fact','Question','Answer',now()-interval '1 day')`,[owner]);
+    const joined = await realtime(page);
+    await page.route("**/*", intercept);
+    await page.addInitScript(({key, session}) => {
+      if (window === window.top && !localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify(session));
+    }, {key, session: session(owner)});
+    await page.goto(base + "/apps/");
+    await page.getByRole("link", {name: "Tasks", exact:true}).waitFor();
+
+    const {changed: publish} = await joined(owner);
+    const html = `<h1>Design a bridge</h1><textarea></textarea>
+      <button id="answer">Submit</button><button id="doTask">Waiting</button>
+      <button id="study">Practice</button><output></output>
+      <script>
+      const output=document.querySelector("output"), text=document.querySelector("textarea");
+      muffly("state").then(s=>{text.value=s.solution?.text||"";text.dataset.ready=true});
+      window.addEventListener("mufflychange",async()=>{
+        const {feedback}=await muffly("state");
+        if(feedback) output.textContent=feedback;
+      });
+      answer.onclick=async()=>{
+        const solution={text:text.value,steps:[1,3,5]};
+        await muffly("save",{solution});
+        const request=crypto.randomUUID();
+        for(let i=0;i<2;i++) await muffly("outcome",{kind:"completed",detail:solution},request);
+        output.textContent="Submitted";
+      };
+      muffly("tasks.read").then(({tasks:[task]})=>{
+        doTask.textContent=task?.title??"Finished";
+        doTask.onclick=async()=>{await muffly("tasks.complete",task);doTask.textContent="Done"};
+      });
+      study.onclick=async()=>{
+        const round=await muffly("habits.start");
+        output.textContent=(await muffly("habits.read")).rounds.find(r=>r.id===round)?"Started":"Missing";
+      };
+      </script>`;
+    await db.query(`insert into muffly_private.apps(owner_id,id,title,home,html,capabilities,wake_on,badge,replaces)
+      values($1,'bridges','Bridges',true,$2,'{tasks.read,tasks.complete,habits.start,habits.read,open}','{completed}',3,'tasks')`, [owner,html]);
+    await db.query(`insert into muffly_private.notifications(owner_id,title,target,at)
+      values ($1,'Try a question','bridges',now()),($1,'Tomorrow','bridges',now()+interval '1 day')`, [owner]);
+    publish();
+    await page.getByText("Bridges",{exact:true}).waitFor();
+    assert.equal(await page.locator("main .app-tile").first().getAttribute("href"),"/Muffly/experience/?id=bridges");
+    assert.equal(await page.locator("main .app-badge").textContent(), "3");
+    assert.equal(await page.locator(".apps-toggle .app-badge").textContent(), "4");
+    assert.equal(await page.getByText("Tomorrow").count(),0);
+    await page.getByText("Other tools").waitFor();
+    assert.equal(await page.getByRole("link",{name:"Tasks",exact:true}).getAttribute("href"),"/Muffly/tasks/");
+    await page.getByText("Try a question").click();
+    await frame.getByText("Synthetic errand").click();
+    await frame.getByText("Done").waitFor();
+    assert.equal((await sql(owner, "tasks_read",{p_actor:owner})).tasks.length,0);
+    await frame.getByText("Practice").click();
+    await frame.getByText("Started").waitFor();
+    await frame.locator("textarea").fill("Use cables");
+    await frame.getByText("Submit").click();
+    await frame.getByText("Submitted").waitFor();
+    assert.equal((await db.query("select count(*)::int n from muffly_private.work")).rows[0].n,1);
+    assert.equal((await db.query("select count(*)::int n from muffly_private.notifications where read_at is not null")).rows[0].n,1);
+    assert.equal((await page.reload()).status(),200);
+    await frame.getByText("Finished").waitFor();
+    assert.equal(await frame.locator("textarea[data-ready]").inputValue(), "Use cables");
+    // Live feedback goes to the existing document and leaves unsaved working intact.
+    const {changed, disconnect} = await joined(owner);
+    await frame.locator("textarea").fill("New draft");
+    await db.query(`update muffly_private.state set value=value||'{"feedback":"Check the load"}'
+      where owner_id=$1 and app='bridges'`,[owner]);
+    changed();
+    await frame.getByText("Check the load").waitFor();
+    assert.equal(await frame.locator("textarea").inputValue(), "New draft");
+    // Drop the socket and make a same-revision change without sending an event.
+    // The SDK rejoin must refresh the frame even if the tab never lost focus.
+    await disconnect();
+    await db.query(`update muffly_private.state set value=value||'{"feedback":"Check the span"}'
+      where owner_id=$1 and app='bridges'`,[owner]);
+    await frame.getByText("Check the span").waitFor();
+    assert.notEqual((await joined(owner)).changed, changed);
+    assert.equal(await frame.locator("textarea").inputValue(), "New draft");
+    await page.context().setOffline(true);
+    assert.equal(await page.frames()[1].evaluate(async()=> (await muffly("state")).feedback), "Check the span");
+    await page.context().setOffline(false);
+    assert.equal(await page.locator("iframe").getAttribute("sandbox"),"allow-scripts");
+    const foreign = page.frames().find(f => f !== page.mainFrame());
+    assert.equal(await foreign.evaluate(async () => {
+      if (origin !== "null") return false;
+      try { parent.localStorage; return false; } catch {}
+      try { await fetch("https://blocked.invalid/"); return false; } catch {}
+      try { await muffly("open",{path:"//blocked.invalid/"}); return false; } catch {}
+      try { await muffly("photos.list"); return false; } catch {}
+      try { top.location.href="https://blocked.invalid/"; return false; } catch {}
+      return true;
+    }),true);
+    assert.equal(calls.some(c => c.name==="photo_reviews"),false);
+    await foreign.evaluate(() => {location.href="https://blocked.invalid/self";});
+    await page.getByRole("link",{name:"Home",exact:true}).click();
+    await frame.getByText("Design a bridge").waitFor();
+    await frame.getByText("Finished").waitFor();
+    await page.getByRole("button",{name:"Apps",exact:true}).click();
+    await page.getByText("Standard Home").click();
+    await page.getByRole("heading",{name:"Today"}).waitFor();
+    await page.getByRole("link",{name:"Home",exact:true}).click();
+    await frame.getByText("Finished").waitFor();
+
+    // Hold an actual read across an account change. The same slug has different work.
+    await db.query(`insert into muffly_private.apps(owner_id,id,title,home,html)
+      values($1,'bridges','Other',true,'<p>Other workspace</p>')`,[other]);
+    hold = true;
+    const requested = page.waitForRequest(r => r.url().endsWith("/rpc/tasks_read") && r.method() === "POST");
+    await frame.locator("button").first().evaluate(() => {
+      void muffly("tasks.read").then(()=>muffly("outcome",{kind:"late"}));
+    });
+    await requested;
+    await switchTo(other);
+    await frame.getByText("Other workspace").waitFor();
+    await joined(other);
+    gate.resolve(); hold = false;
+    assert.deepEqual(await page.frames()[1].evaluate(() => muffly("state")),{});
+    await switchTo(owner);
+    await frame.getByText("Design a bridge").waitFor();
+    assert.equal(calls.filter(c => c.name==="muffly_outcome").length,2);
+
+    const review = `<button>Keep</button><output></output><script>
+      (async()=>{
+        const [photo]=await muffly("photos.list");
+        const output=document.querySelector("output");
+        if(photo.status==="available"){
+          const image=await muffly("photos.image",{job:photo.job});
+          if(!image.startsWith("data:image/jpeg;base64,")) return;
+          const preview = new Image();
+          preview.src = image;
+          await preview.decode();
+          if(preview.naturalWidth !== 40) return;
+          document.body.append(preview);
+        }
+        document.querySelector("button").onclick=async()=>{
+          output.textContent=(await muffly("photos.choose",{job:photo.job,choice:"keep"})).status;
+        };
+        output.textContent=photo.status;
+      })()
+    </script>`;
+    await db.query("insert into photos.batches(owner_id,id,parts,phase,directed) values($1,$2,1,'ready',true)",[owner,batch]);
+    await db.query(`insert into photos.jobs(owner_id,batch_id,id,frame,formats,stage,direction,edition,verdict)
+      values($1,$2,$3,1,'{dng}','ready','{}',1,'{"decision":"review","score_tenths":85}')`,[owner,batch,job]);
+    await db.query(`update muffly_private.apps set title='A new view',html=$2,photo_batch=$3,
+        capabilities='{photos.list,photos.image,photos.choose,open}' where owner_id=$1`,[owner,review,batch]);
+    (await joined(owner)).changed();
+    await frame.getByText("available").waitFor();
+    assert.equal(await page.locator("iframe").getAttribute("title"), "A new view");
+    const invalid = await page.frames()[1].evaluate(async job => {
+      try { await muffly("photos.choose",{job,choice:"keep"}); return false; } catch {return true;}
+    },randomUUID());
+    assert.equal(invalid,true);
+    // Even a screen allowed to choose this photo cannot claim a PhotoKit receipt.
+    assert.equal(await page.frames()[1].evaluate(async job => {
+      try { await muffly("photo_action",{p_job:job,p_action:"saved"}); return false; } catch { return true; }
+    },job), true);
+    assert.equal(calls.some(c => c.name==="photo_action"),false);
+
+    // The same HTML runs in the embedded host. Only the main page owns the
+    // authenticated session and may route granted actions through the bridge.
+    const embedded = await browser.newPage();
+    const commands = [];
+    const nativeJoined = await realtime(embedded);
+    await embedded.route("**/*", intercept);
+    await embedded.exposeFunction("host", args => {
+      assert.equal(args.project,remote);
+      if (args.action==="identity") return {id: owner};
+      if (args.action==="token") return session(owner).access_token;
+      commands.push(args);
+      return args.action==="photoChoice" ? {status:"pending"} : {ok:true};
+    });
+    await embedded.addInitScript(() => {
+      if (window===window.top) window.webkit={messageHandlers:{muffly:{postMessage:window.host}}};
+    });
+    await embedded.goto(origin + "/#pages:/experience/?id=bridges");
+    const local = embedded.frameLocator("iframe.experience");
+    await local.getByText("available").waitFor();
+    await nativeJoined(owner);
+    await local.getByText("Keep").click();
+    await local.getByText("pending").waitFor();
+    await embedded.frames()[1].evaluate(()=>muffly("open",{path:"/photos/review/"}));
+    const revision=(await db.query("select revision from muffly_private.apps where owner_id=$1",[owner])).rows[0].revision;
+    assert.deepEqual(commands, [
+      {project:remote,action:"photoChoice",id:"bridges",revision,job,choice:"keep"},
+      {project:remote,action:"open",id:"bridges",revision,path:"/photos/review/"}
+    ]);
+    assert.equal(await embedded.evaluate(()=>Object.keys(localStorage).length),0);
+    await embedded.close();
+    // A local Keep stays visible even if an unconfirmed Dismiss exists remotely.
+    assert.equal(await sql(owner,"photo_choice",{p_owner:owner,p_job:job,p_batch:batch,p_choice:"dismiss"}),"pending");
+    const queueKey = ["photo-choice",remote,owner,batch,job].join(":");
+    await page.evaluate(key=>localStorage.setItem(key,"keep"),queueKey);
+    assert.equal(await page.frames()[1].evaluate(async()=> (await muffly("photos.list"))[0].choice), "keep");
+    await page.evaluate(key=>localStorage.removeItem(key),queueKey);
+    await page.context().setOffline(true);
+    await frame.getByText("Keep").click();
+    await frame.getByText("pending").waitFor();
+    assert.equal(await page.frames()[1].evaluate(async job => {
+      try { await muffly("photos.choose",{job,choice:"dismiss"}); return false; } catch { return true; }
+    },job),true);
+    assert.equal(calls.some(c => c.name==="photo_choice"),false);
+    // Offline Keep still syncs after its screen is removed.
+    await db.query("delete from muffly_private.apps where owner_id=$1",[owner]);
+    const sync = page.waitForResponse(r=> r.url().endsWith("/rpc/photo_choice") && r.request().method()==="POST");
+    await page.context().setOffline(false);
+    await sync;
+    await page.getByRole("heading",{name:"Today"}).waitFor();
+    const photos = () => sql(owner,"photo_reviews",{p_owner:owner,p_batch:batch});
+    assert.equal((await photos())[0].status,"pending");
+    assert.equal((await photos())[0].choice,"keep");
+    await sql(owner,"photo_action",{p_job:job,p_action:"saved"});
+    assert.equal((await photos())[0].status,"saved");
+    await db.query("update muffly_private.notifications set at=now(),alert=true where owner_id=$1 and read_at is null",[owner]);
+    await activate();
+    await page.locator(".app-alert").getByText("Tomorrow").waitFor();
+    await page.getByRole("button",{name:"Mark read: Tomorrow"}).click();
+    await page.locator(".app-alert").waitFor({state:"detached"});
+    await page.getByRole("link",{name:"All tasks"}).click();
+    await page.getByRole("button",{name:"Add task"}).waitFor();
+    await page.goto(base + "/experience/?id=bridges");
+    await page.getByText("Screen unavailable").waitFor();
+    assert.deepEqual(external,[]);
+  } finally {
+    gate.resolve();
+    await browser.close();
+    await db.close();
+  }
+}

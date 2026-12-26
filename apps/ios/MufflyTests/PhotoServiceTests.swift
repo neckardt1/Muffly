@@ -43,6 +43,9 @@ struct PhotoServiceTests {
         let status = try await client.beginBatch(job: job, formats: ["arw"], batch: batch, part: part)
         #expect(status.stage == .previews && status.missing == [0])
         #expect(try await client.reviewFocus([batch]) == [batch: [job]])
+        #expect(try await client.pendingChoices([job]) == [job: .keep])
+        #expect(try await client.requestChoice(.keep, job: job, batch: batch) == "pending")
+        #expect(try await client.action(job: job, action: .verified).stage == .saved)
         await #expect(throws: PhotoServiceError.self) { _ = try await client.reviewFocus([self.job]) }
     }
 
@@ -251,9 +254,14 @@ private final class PhotoProtocol: URLProtocol {
         default: return respond(403)
         }
         switch (request.httpMethod, request.url?.path) {
-        case ("POST", "/rest/v1/rpc/photo_begin_batch")
+        case ("POST", "/rest/v1/rpc/photo_begin_directed")
             where matches(["p_job": burst, "p_batch": keeper, "p_formats": ["arw"], "p_part": 1, "p_count": 3]):
             respond(200, #"{"stage":"previews","missing":[0]}"#)
+        case ("POST", "/rest/v1/rpc/photo_pending") where matches(["p_jobs": [burst]]):
+            respond(200, #"{"\#(burst)":"keep"}"#)
+        case ("POST", "/rest/v1/rpc/photo_choice")
+            where matches(["p_owner": owner, "p_job": burst, "p_batch": keeper, "p_choice": "keep"]):
+            respond(200, #""pending""#)
         case ("POST", "/rest/v1/rpc/photo_batch_focus")
             where matches(["p_batches": [keeper]]) || matches(["p_batches": [burst]]):
             respond(200, #"{"\#(keeper)":["\#(burst)"]}"#)
@@ -273,6 +281,8 @@ private final class PhotoProtocol: URLProtocol {
             respond(200, #"{"stage":"need_raw","missing":[],"pick":0,"raw":"\#(child)/raw/0.dng","choices":null}"#)
         case ("POST", "/rest/v1/rpc/photo_action") where matches(["p_job": keeper, "p_action": "saved"]):
             respond(200, #"{"stage":"saved","missing":[]}"#)
+        case ("POST", "/rest/v1/rpc/photo_action") where matches(["p_job": burst, "p_action": "verified"]):
+            respond(200, #"{"stage":"saved","missing":[],"choice":"keep"}"#)
         case ("POST", "/storage/v1/object/photos/\(object)/preview/1.jpg")
             where request.value(forHTTPHeaderField: "Content-Type") == "image/jpeg" && body() == jpeg:
             respond(200)

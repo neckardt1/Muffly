@@ -8,7 +8,7 @@ enum Module: String, CaseIterable {
 // through to a WebView with access to the signed-in account.
 enum MufflyLink: Equatable {
     case home, apps, module(Module), web(Module, String), book(String), bookManagement, nounly, dot
-    case practice(UUID?), photos(PhotoDestination), browser(URL)
+    case practice(UUID?), photos(PhotoDestination), browser(URL), experience(String)
 
     enum PhotoDestination: Equatable { case main, review, activity }
 
@@ -34,6 +34,7 @@ enum MufflyLink: Equatable {
         case .photos(.activity): "Import activity"
         case .photos(.main): "Photos"
         case .browser: "Browser"
+        case .experience: "app"
         }
     }
 
@@ -48,6 +49,8 @@ enum MufflyLink: Equatable {
         if let items = parts.queryItems {
             guard items.count == 1, let item = items.first, let value = item.value else { return nil }
             switch (path, item.name) {
+            case ("/experience", "id") where Self.validID(value):
+                self = .experience(value)
             case ("/tasks", "view") where ["inbox", "upcoming", "completed", "browse"].contains(value):
                 self = .web(.tasks, "/tasks/?view=" + value)
             case ("/tasks", "edit"):
@@ -93,6 +96,10 @@ enum MufflyLink: Equatable {
         }
     }
 
+    static func validID(_ value: String) -> Bool {
+        value.range(of: #"^[a-z][a-z0-9-]{0,62}\z"#, options: .regularExpression) != nil
+    }
+
     private static func day(_ text: String) -> Bool {
         guard text.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil else { return false }
         let formatter = DateFormatter()
@@ -117,7 +124,7 @@ enum MufflyLink: Equatable {
               }) else { return nil }
         let root = parts.path.split(separator: "/").first.map(String.init) ?? ""
         guard ["", "index.html", "apps", "tasks", "recall", "audiobooks", "nounly", "sites", "profile",
-               "settings", "photos", "alarm"].contains(root) else { return nil }
+               "settings", "photos", "alarm", "experience"].contains(root) else { return nil }
         return .browser(url)
     }
 
