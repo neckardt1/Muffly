@@ -18,6 +18,7 @@ struct CameraImportView: View {
     @State private var folderError: String?
     @State private var previewIndex = 0
     @State private var cameraDetails = false
+    @State private var expandedStage: String?
     @State private var photos = PHPhotoLibrary.authorizationStatus(for: .addOnly)
 
     private var state: ImportProgress { model.progress }
@@ -47,7 +48,7 @@ struct CameraImportView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
                     if !model.needsSignIn {
-                        stages
+                        TimelineView(.periodic(from: .now, by: 2)) { _ in stages }
                         if model.lastReceipt == nil && !sample {
                             Text("Copies RAWs to this iPhone; uploads small previews and only shortlisted RAWs for Codex edits.")
                                 .font(.caption).foregroundStyle(.secondary)
@@ -207,6 +208,9 @@ struct CameraImportView: View {
                     if let message = model.error {
                         notice(message)
                         if let hint = model.recoveryHint { Text(hint).font(.subheadline) }
+                    } else if model.waitingForWiFi {
+                        Text("Saved on this iPhone. Connect to Wi-Fi or enable cellular transfers to continue.")
+                            .foregroundStyle(.secondary)
                     } else if model.stopped {
                         Text("Resume whenever you’re ready. Work already on the server may finish while paused.")
                             .foregroundStyle(.secondary)
@@ -240,36 +244,106 @@ struct CameraImportView: View {
             HStack(spacing: 8) {
                 row("Camera", model.cameraStatus, "camera")
                 Button { cameraDetails = true } label: {
-                    Image(systemName: "questionmark.circle")
-                        .foregroundStyle(.secondary)
+                    Image(systemName: "questionmark.circle").foregroundStyle(.secondary)
                         .frame(width: 26, height: 28)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Camera connection details")
             }
-            meter("Originals", copy.copied, copy.total, "tray.and.arrow.down", "photos",
-                  empty: reading ? "Counting" : (copy.stage == .checking ? "No new RAWs" : "Waiting"))
+            expandable("Originals", detail: copy.timing.breakdown + "\n\(copy.knownShots) previously imported. Copied originals stay on this iPhone until processing.") {
+                meter("Originals", copy.copied, copy.total, "tray.and.arrow.down", "photos",
+                      empty: reading ? "Counting" : (copy.stage == .checking ? "No new RAWs" : "Waiting"),
+                      rate: dataRate(copy.rates.copy))
+            }
             row("Camera copy", copy.safeToUnplug && !sample ? "Safe to unplug" :
                 (reading ? "Keep connected" : (model.copyError != nil ? "Interrupted" : "Idle")), "cable.connector")
                 .foregroundStyle(copy.safeToUnplug && !sample ? Color.green : Color.primary)
-            row("Read speed", copy.timing.speed ?? "—", "speedometer")
             Divider()
-            meter("Previews", state.previewsSent, state.previewTotal, "arrow.up.circle", "uploaded")
-            meter("Shortlist", state.burstsDone, state.bursts, "rectangle.stack", "bursts")
-            row("RAW uploads", state.rawUploadsInFlight > 0 || state.rawUploadsQueued > 0 ?
-                "\(state.rawUploadsInFlight) active · \(state.rawUploadsQueued) queued" : "None active",
-                "arrow.up.doc")
-            meter("RAW edits", state.editsDone, state.edits, "slider.horizontal.3", "processed",
-                  empty: state.burstsDone < state.bursts ? "Awaiting shortlist" : nil)
+            expandable("Previews", detail: "\(bytes(state.usage.previewUploaded)) sent this run · \(bytes(state.plannedPreviewBytes)) known preview payload. Small JPEGs are stripped of metadata.") {
+                meter("Previews", state.previewsSent, state.previewTotal, "arrow.up.circle", "uploaded",
+                      rate: dataRate(state.rates.previews))
+            }
+            expandable("Shortlist", detail: "Codex ranks each burst independently from its uploaded previews. Only shortlisted originals are sent for editing.") {
+                meter("Shortlist", state.burstsDone, state.bursts, "rectangle.stack", "bursts",
+                      rate: countRate(state.rates.shortlists))
+            }
+            expandable("RAW uploads", detail: "\(bytes(state.usage.rawUploaded)) sent this run · \(bytes(state.plannedRAWBytes)) known shortlist RAW payload. Up to three transfers run at once.") {
+                row("RAW uploads", withRate(state.rawUploadsInFlight > 0 || state.rawUploadsQueued > 0 ?
+                    "\(state.rawUploadsInFlight) active · \(state.rawUploadsQueued) queued" : "None active",
+                    dataRate(state.rates.raws)), "arrow.up.doc")
+            }
+            expandable("RAW edits", detail: "Edits are developed on the server. JPEG download: \(bytes(state.usage.downloaded)) received this run" +
+                       (dataRate(state.rates.downloads).map { " · " + $0 } ?? "") + ". A finished pick can be reviewed while other jobs continue.") {
+                meter("RAW edits", state.editsDone, state.edits, "slider.horizontal.3", "processed",
+                      empty: state.burstsDone < state.bursts ? "Awaiting shortlist" : nil, rate: countRate(state.rates.edits))
+            }
             row("Background", reading ? "Keep Muffly open" :
-                (model.processing ? (model.canSwitchApps ? "Can switch apps" :
-                    (state.stage == .offline ? "Saved offline" : "Queuing uploads")) : "Idle"),
+                (model.waitingForUnlock ? "Unlock to renew access" :
+                    (model.processing ? (model.canSwitchApps ? "Can switch apps" : "Queuing transfers") : "Idle")),
                 "app.badge.checkmark")
             Divider()
-            row("Review", "\(automatic) \(model.previewOnly ? "picked" : "auto-saved") · \(optional) ready", "photo.stack")
+            expandable("Review", detail: "Automatic keepers are saved to Photos. Optional finished edits stay available for review even while the rest of the import runs.") {
+                row("Review", "\(automatic) \(model.previewOnly ? "picked" : "auto-saved") · \(optional) ready", "photo.stack")
+            }
+            if !sample {
+                Divider()
+                row("Network", model.changingPhotoNetwork ? "Applying preference" :
+                    (model.waitingForWiFi ? "Waiting for Wi-Fi" : (model.allowsCellularPhotos ? "Wi-Fi or cellular" : "Wi-Fi only")), "wifi")
+                Toggle("Allow cellular transfers", isOn: Binding(
+                    get: { model.allowsCellularPhotos }, set: { model.setAllowsCellularPhotos($0) }
+                ))
+                .font(.subheadline).disabled(model.changingPhotoNetwork)
+                expandable("Transfer data", detail: "Photo payload bytes measured this run, including observed partial transfers. Estimates exclude protocol overhead and can grow as the shortlist arrives. Downloads use an estimated 8 MB per pending edit until a measured average is available; rejected edits need no JPEG download.") {
+                    VStack(spacing: 5) {
+                        row("Sent", "\(bytes(state.usage.uploaded))", "arrow.up")
+                        row("Known upload", "\(bytes(state.plannedUploadBytes))\(state.burstsDone < state.bursts ? " +" : "")", "chart.bar")
+                        row("Received", "\(bytes(state.usage.downloaded))", "arrow.down")
+                        row("Est. download", state.edits == 0 && state.burstsDone < state.bursts ? "Awaiting shortlist" : "~" + bytes(state.estimatedDownloadBytes), "chart.bar")
+                    }
+                }
+            }
             if photosBlocked && !sample { notice("Add to Photos is off. Edits can continue; enable access to save approved photos.") }
         }
         .padding(16).background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private func expandable<Content: View>(_ id: String, detail: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                expandedStage = expandedStage == id ? nil : id
+            } label: {
+                HStack(spacing: 8) {
+                    content()
+                    Image(systemName: expandedStage == id ? "chevron.up" : "chevron.down")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Show stage details")
+            if expandedStage == id {
+                Text(detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func bytes(_ count: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: count, countStyle: .file)
+    }
+
+    private func dataRate(_ rate: RollingRate) -> String? {
+        guard let value = rate.perSecond() else { return nil }
+        return value >= 100_000 ? String(format: "~%.1f MB/s", value / 1_000_000) :
+            String(format: "~%.1f KB/s", value / 1_000)
+    }
+
+    private func countRate(_ rate: RollingRate) -> String? {
+        guard let value = rate.perSecond() else { return nil }
+        return String(format: "~%.1f/min", value * 60)
+    }
+
+    private func withRate(_ text: String, _ rate: String?) -> String {
+        rate.map { text + " · " + $0 } ?? text
     }
 
     @ViewBuilder private var receipt: some View {
@@ -354,9 +428,9 @@ struct CameraImportView: View {
     }
 
     private func meter(_ name: String, _ done: Int, _ total: Int, _ icon: String, _ unit: String,
-                       empty: String? = nil) -> some View {
+                       empty: String? = nil, rate: String? = nil) -> some View {
         VStack(spacing: 5) {
-            row(name, total > 0 ? "\(done) / \(total) \(unit)" : (empty ?? (complete ? "None" : "Waiting")), icon)
+            row(name, withRate(total > 0 ? "\(done) / \(total) \(unit)" : (empty ?? (complete ? "None" : "Waiting")), rate), icon)
             ProgressView(value: Double(max(0, min(done, total))), total: Double(max(1, total)))
                 .opacity(total > 0 ? 1 : 0.25)
                 .accessibilityLabel(name)

@@ -67,8 +67,8 @@ struct RankHistoryTests {
         let resumed = try ImportHistory(root: root, owner: owner)
         #expect(try await resumed.pending().isEmpty)
         let options = try await resumed.suggestions()
-        #expect(options.map(\.frame.parent) == [job.id, job.id, older.id, older.id])
-        #expect(options.map(\.frame.rank) == [1, 2, 1, 2])
+        #expect(options.map(\.frame.parent) == [job.id, older.id, job.id, older.id])
+        #expect(options.map(\.frame.rank) == [1, 1, 2, 2])
         let first = try #require(options.first)
         let last = try #require(options.last)
         let other = try ImportHistory(root: root, owner: UUID())
@@ -91,6 +91,49 @@ struct RankHistoryTests {
         #expect(try await db.suggestions().count == 2)
         #expect(!FileManager.default.fileExists(atPath: first.preview.path))
         #expect(!FileManager.default.fileExists(atPath: last.preview.path))
+    }
+
+    @Test func finalScoresAcrossBatchesKeepTheInspectorOnItsPhotoWhenBetterEditsArrive() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try ImportHistory(root: root, owner: owner)
+        func offer(_ score: Int, captured: Int) async throws -> UUID {
+            var job = burst(captured)
+            job.batch = UUID()
+            let id = UUID()
+            let choice = PhotoChoice(pick: 0, score: nil, auto: nil, job: id)
+            try await db.enqueue([job])
+            let children = try await db.rank(job, choices: [choice], shortlist: true)
+            var edit = try #require(children.first)
+            edit.selection?.verdict = EditVerdict(decision: .review, score: score)
+            let file = db.deliveryURL(id)
+            try Data([UInt8(score)]).write(to: file)
+            try await db.offer(edit, jpeg: file, preview: Data([0]))
+            try await db.remove(edit)
+            return id
+        }
+        let low = try await offer(5, captured: 600)
+        let tied = try await offer(8, captured: 300)
+        let selected = try await offer(8, captured: 400)
+        let before = try await db.suggestions()
+        #expect(before.map(\.id) == [selected, tied, low])
+        let current = try #require(before.first)
+        let highest = try await offer(9, captured: 100)
+        let tie = try await offer(8, captured: 300)
+        let equal = [tie, tied].sorted { $0.uuidString < $1.uuidString }
+        let arrivals = try await db.suggestions()
+        #expect(arrivals.map(\.id) == [highest, selected] + equal + [low])
+        #expect(PhotoSuggestion.neighbor(selected, 0, in: arrivals)?.inspectorURL == current.inspectorURL)
+        #expect(PhotoSuggestion.neighbor(selected, -1, in: arrivals)?.id == highest)
+        try await db.decide(current.id, keep: true)
+        let remaining = try await db.suggestions()
+        #expect(current.nextAfterDecision(in: remaining)?.id == equal[0])
+        let last = try #require(remaining.last)
+        try await db.decide(last.id, keep: false)
+        let restored = try ImportHistory(root: root, owner: owner)
+        let later = try await restored.suggestions()
+        #expect(later.map(\.id) == [highest] + equal)
+        #expect(last.nextAfterDecision(in: later)?.id == equal[1])
+        #expect(try await restored.pending().isEmpty)
     }
 
     @Test func earlierUneditedChoicesNeverTriggerAFinishedEditAlert() async throws {

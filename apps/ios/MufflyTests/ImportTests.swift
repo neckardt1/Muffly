@@ -589,16 +589,18 @@ struct ImportTests {
         var releaseSlowRank = false
         service.shortlist = true
         service.onKeep = { [service] parent, pick in
-            let choice = parent == service.jobs.first ? fast[pick] : later[pick]
+            let choice = service.formatsByJob[parent]?.count == fast.count ? fast[pick] : later[pick]
             return PhotoStatus(stage: .needRaw, pick: 0, raw: "\(service.userID)/\(choice.job)/raw/0.arw".lowercased())
         }
         service.onStatus = { [service] id in
-            if id == service.jobs.first { return PhotoStatus(stage: .ranked, choices: fast, shortlist: true) }
-            if service.jobs.count > 1, id == service.jobs[1] {
+            if service.formatsByJob[id]?.count == fast.count {
+                return PhotoStatus(stage: .ranked, choices: fast, shortlist: true)
+            }
+            if service.formatsByJob[id] == ["arw", "arw"] {
                 return service.rawPaths.count >= 3 ? PhotoStatus(stage: .ranked, choices: later, shortlist: true) :
                     PhotoStatus(stage: .selecting)
             }
-            if service.jobs.count > 2, id == service.jobs[2] {
+            if service.jobs.contains(id) {
                 return PhotoStatus(stage: releaseSlowRank ? .rejected : .selecting)
             }
             guard service.rawCompleted.contains(id) else {
@@ -659,7 +661,9 @@ struct ImportTests {
             PhotoStatus(stage: .needRaw, pick: 0, raw: "\(service.userID)/\(choices[pick].job)/raw/0.arw".lowercased())
         }
         service.onStatus = { [service] id in
-            if id == service.jobs.first { return PhotoStatus(stage: .ranked, choices: choices, shortlist: true) }
+            if service.formatsByJob[id]?.count == choices.count {
+                return PhotoStatus(stage: .ranked, choices: choices, shortlist: true)
+            }
             if service.jobs.contains(id) { return PhotoStatus(stage: .rejected) }
             return service.rawCompleted.contains(id) ? PhotoStatus(stage: .rejected) :
                 PhotoStatus(stage: .needRaw, pick: 0, raw: "\(service.userID)/\(id)/raw/0.arw".lowercased())
@@ -682,6 +686,201 @@ struct ImportTests {
         #expect(service.rawPaths.count(where: { $0.contains(accepted.uuidString.lowercased()) }) == 1)
         #expect(service.rawPaths.count == 5 && service.peakRawUploads == 3)
         #expect(try await history().pending().isEmpty)
+    }
+
+    @Test func firstBurstIsReviewableDuringAnUnrelatedSlowPreviewUpload() async throws {
+        defer { clean() }
+        let model = ImportModel(service: service, library: library, root: root)
+        defer { model.stop() }
+        let card = Card()
+        card.files += [file("fast.ARW", 100), file("fast.JPG", 100)]
+        let pick = PhotoChoice(pick: 0, score: nil, auto: nil, job: UUID())
+        var releaseSlow = false
+        service.shortlist = true
+        service.onPreview = { [service] id, _ in
+            if service.formatsByJob[id]?.count != 1 {
+                while !releaseSlow { try await Task.sleep(for: .milliseconds(10)) }
+            }
+        }
+        service.onKeep = { [service] _, _ in
+            PhotoStatus(stage: .needRaw, pick: 0, raw: "\(service.userID)/\(pick.job)/raw/0.arw".lowercased())
+        }
+        service.onStatus = { [service] id in
+            if service.formatsByJob[id]?.count == 1 { return PhotoStatus(stage: .ranked, choices: [pick], shortlist: true) }
+            if id == pick.job {
+                return PhotoStatus(stage: .ready, pick: 0, result: "\(service.userID)/\(id)/result.jpg".lowercased(),
+                                   verdict: EditVerdict(decision: .review, score: 8))
+            }
+            return PhotoStatus(stage: .rejected)
+        }
+        defer { releaseSlow = true; service.onPreview = nil; service.onStatus = nil; service.onKeep = nil }
+        model.read(.camera, source: card)
+        try await until { !model.suggestions.isEmpty && service.previewActive > 0 }
+        #expect(!releaseSlow && model.processing && model.canDecide)
+        #expect(service.rawPaths.count == 1 && service.jobs.count == 2)
+        let edit = try #require(model.suggestions.first)
+        await model.decide(edit, keep: true)
+        #expect(library.dates.count == 1 && service.previewActive > 0)
+        releaseSlow = true
+        try await until { !model.processing }
+        #expect(model.error == nil && service.jobs.count == 2 && service.previews.count == 3)
+        #expect(try await history().pending().isEmpty)
+    }
+
+    @Test func resumedSlowTransferDoesNotGateReadyEditAndNoGlobalBarrierIsCalled() async throws {
+        defer { clean() }
+        let db = try history()
+        let card = Card()
+        card.files += [file("fast.ARW", 100), file("fast.JPG", 100)]
+        let capture = CameraImport(service: service, destination: nil, history: db)
+        _ = try await capture.run(source: card, copyOnly: true) { _ in }
+        let parents = try await db.pending()
+        var blocked = try #require(parents.first(where: { $0.shots.count == 2 }))
+        blocked.started = true
+        try await db.store(blocked)
+        let fast = try #require(parents.first(where: { $0.shots.count == 1 }))
+        let pick = PhotoChoice(pick: 0, score: nil, auto: nil, job: UUID())
+        var child = try #require(try await db.rank(fast, choices: [pick], shortlist: true).first)
+        child.started = true
+        try await db.store(child)
+        let blockedID = blocked.id, childID = child.id
+        var release = false
+        service.shortlist = true
+        service.refuseGlobalResume = true
+        service.onPreview = { id, _ in
+            if id == blockedID { while !release { try await Task.sleep(for: .milliseconds(10)) } }
+        }
+        service.onStatus = { [service] id in
+            if id == childID {
+                return PhotoStatus(stage: .ready, pick: 0, result: "\(service.userID)/\(id)/result.jpg".lowercased(),
+                                   verdict: EditVerdict(decision: .review, score: 8))
+            }
+            return release ? PhotoStatus(stage: .rejected) : PhotoStatus(stage: .previews, missing: [0, 1])
+        }
+        defer { release = true; service.onStatus = nil; service.onPreview = nil }
+        let model = ImportModel(service: service, library: library, root: root)
+        defer { model.stop() }
+        await model.resumeSaved()
+        try await until { !model.suggestions.isEmpty && service.previewActive > 0 }
+        #expect(service.resumeCalls == 0 && model.processing && service.rawPaths.isEmpty)
+        #expect(model.suggestions.first?.id == childID)
+        release = true
+        try await until { !model.processing }
+        #expect(model.error == nil)
+        #expect(try await db.pending().isEmpty)
+    }
+
+    @Test func transientStatusFailureDoesNotDelayAnotherReadyEdit() async throws {
+        defer { clean() }
+        let card = Card()
+        card.files += [file("fast.ARW", 100), file("fast.JPG", 100)]
+        let pick = PhotoChoice(pick: 1, score: nil, auto: nil, job: UUID())
+        var releaseBlocked = false
+        var failures = 0
+        service.shortlist = true
+        service.onKeep = { [service] _, _ in
+            PhotoStatus(stage: .needRaw, pick: 0, raw: "\(service.userID)/\(pick.job)/raw/0.dng".lowercased())
+        }
+        service.onStatus = { [service] id in
+            if service.formatsByJob[id]?.count == 1 {
+                if releaseBlocked { return PhotoStatus(stage: .rejected) }
+                failures += 1
+                throw URLError(.timedOut)
+            }
+            if id == pick.job {
+                return PhotoStatus(stage: .ready, pick: 0, result: "\(service.userID)/\(id)/result.jpg".lowercased(),
+                                   verdict: EditVerdict(decision: .review, score: 8))
+            }
+            return PhotoStatus(stage: .ranked, choices: [pick], shortlist: true)
+        }
+        service.onReceipt = { releaseBlocked = true }
+        defer { releaseBlocked = true; service.onStatus = nil; service.onReceipt = nil; service.onKeep = nil }
+        let db = try history()
+        let pipeline = CameraImport(service: service, destination: library, history: db,
+                                    pollInterval: .milliseconds(10), retryDelay: .milliseconds(50))
+        let result = try await pipeline.run(source: card) { _ in }
+        #expect(failures > 0 && service.receipts == [pick.job] && result.suggestionsAdded == 1)
+        #expect(try await db.pending().isEmpty)
+    }
+
+    @Test func completedBurstProcessesDuringSlowUSBCopyAndReconnectDoesNotResurrectIt() async throws {
+        defer { clean() }
+        let model = ImportModel(service: service, library: library, root: root)
+        defer { model.stop() }
+        // A JPEG stand-in in a fake ARW slot simulates a readable embedded
+        // preview in this scheduling test. Real RAW decoding is tested separately.
+        let sample = try #require(Bundle.main.url(forResource: "Sailboat", withExtension: "jpg"))
+        let size = try #require(try sample.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+        let fast = CameraFile(id: "fast-reader", name: "fast.ARW", folder: "100MSDCF",
+                              byteCount: Int64(size), capturedAt: Date(timeIntervalSince1970: 100))
+        let slow = file("slow.ARW", 20)
+        let first = Card()
+        first.files = [fast, slow, file("slow.JPG", 20)]
+        first.fixture[fast.name] = sample
+        var slowReading = false
+        first.beforeRead = { file in
+            if file.name == slow.name {
+                slowReading = true
+                while !Task.isCancelled { try await Task.sleep(for: .milliseconds(10)) }
+                try Task.checkCancellation()
+            }
+        }
+        let pick = PhotoChoice(pick: 0, score: nil, auto: nil, job: UUID())
+        service.shortlist = true
+        service.onKeep = { [service] _, _ in
+            PhotoStatus(stage: .needRaw, pick: 0, raw: "\(service.userID)/\(pick.job)/raw/0.arw".lowercased())
+        }
+        service.onStatus = { [service] id in
+            if id == service.jobs.first { return PhotoStatus(stage: .ranked, choices: [pick], shortlist: true) }
+            if id == pick.job {
+                return PhotoStatus(stage: .ready, pick: 0, result: "\(service.userID)/\(id)/result.jpg".lowercased(),
+                                   verdict: EditVerdict(decision: .review, score: 8))
+            }
+            return PhotoStatus(stage: .rejected)
+        }
+        defer { service.onStatus = nil; service.onKeep = nil }
+        model.read(.camera, source: first)
+        try await until { slowReading && !model.suggestions.isEmpty }
+        #expect(model.copying && !model.copy.safeToUnplug && first.downloads == ["fast.ARW"])
+        #expect(service.jobs.count == 1 && service.rawPaths.count == 1)
+        model.cameraRemoved()
+        try await until { !model.copying }
+        let second = Card()
+        second.files = first.files
+        second.fixture = first.fixture
+        model.read(.camera, source: second)
+        try await until { !model.isRunning }
+        #expect(model.copy.safeToUnplug && second.downloads == ["slow.ARW"])
+        #expect(service.jobs.count == 2 && service.rawPaths.count == 1)
+        #expect(try await history().pending().isEmpty)
+        #expect(model.error == nil && model.suggestions.count == 1)
+    }
+
+    @Test func cellularOptInIsPrivateToTheSignedInAccountAndDefaultsOff() async throws {
+        defer { clean() }
+        let model = ImportModel(service: service, library: library, root: root)
+        #expect(!model.allowsCellularPhotos)
+        model.setAllowsCellularPhotos(true)
+        try await until { !model.changingPhotoNetwork }
+        let restored = ImportModel(service: service, library: library, root: root)
+        #expect(restored.allowsCellularPhotos)
+        let stranger = ImportModel(service: Server(), library: library, root: root)
+        #expect(!stranger.allowsCellularPhotos)
+        model.setAllowsCellularPhotos(false)
+        try await until { !model.changingPhotoNetwork }
+        #expect(!ImportModel(service: service, library: library, root: root).allowsCellularPhotos)
+    }
+
+    @Test func rollingRateUsesMeasuredSixtySecondWindowAndExpiresWhenIdle() {
+        var rate = RollingRate()
+        #expect(rate.perSecond(at: 0) == nil)
+        rate.observe(0, at: 0)
+        rate.observe(60_000_000, at: 30)
+        rate.observe(120_000_000, at: 60)
+        #expect(rate.perSecond(at: 60) == 2_000_000)
+        rate.observe(180_000_000, at: 90)
+        #expect(rate.perSecond(at: 90) == 2_000_000)
+        #expect(rate.perSecond(at: 151) == nil)
     }
 
     @Test func savedFolderReconnectsWhileFirstBurstIsStillSelecting() async throws {
@@ -951,6 +1150,8 @@ private final class Card: CameraSource {
     var disconnects = 0
     var truncate: String?
     var onRead: (() -> Void)?
+    var beforeRead: ((CameraFile) async throws -> Void)?
+    var fixture: [String: URL] = [:]
 
     func connect(skippingMetadataFor _: Set<String>) async throws -> CameraCatalog {
         CameraCatalog(name: "Test card", files: files)
@@ -972,9 +1173,15 @@ private final class Card: CameraSource {
         defer { busy = false }
         reads.append(file.name)
         onRead?()
+        try await beforeRead?(file)
+        try Task.checkCancellation()
         await Task.yield()
         downloads.append(file.name)
         let url = directory.appendingPathComponent(file.name)
+        if let sample = fixture[file.name] {
+            try FileManager.default.copyItem(at: sample, to: url)
+            return url
+        }
         try Data(repeating: file.name == "winner.DNG" ? 42 : 21, count: file.name == truncate ? 90 : 123).write(to: url)
         return url
     }
@@ -1010,6 +1217,7 @@ private final class Server: PhotoService {
     let userID = UUID()
     var steps: [Step] = [.selecting, .needRaw, .received, .developing, .ready]
     var jobs = [UUID]()
+    var formatsByJob = [UUID: [String]]()
     var choices = [PhotoChoice]()
     var shortlist = false
     var verdicts = [UUID: EditVerdict]()
@@ -1029,15 +1237,26 @@ private final class Server: PhotoService {
     var dropReceipt = false
     var brokenJPEG = false
     var onBegin: (() -> Void)?
-    var onStatus: ((UUID) -> PhotoStatus)?
+    var onStatus: ((UUID) throws -> PhotoStatus)?
     var onKeep: ((UUID, Int) -> PhotoStatus)?
     var onRaw: ((UUID) async throws -> Void)?
+    var onPreview: ((UUID, Int) async throws -> Void)?
+    var previewActive = 0
+    var resumeCalls = 0
+    var refuseGlobalResume = false
+    var usage = PhotoTransferUsage()
     var onDownload: ((String) async throws -> Void)?
     var onReceipt: (() async throws -> Void)?
+
+    func resumeTransfers() async throws {
+        resumeCalls += 1
+        if refuseGlobalResume { throw URLError(.timedOut) }
+    }
 
     func begin(job: UUID, formats: [String]) async throws -> PhotoStatus {
         onBegin?()
         jobs.append(job)
+        formatsByJob[job] = formats
         events.append("begin")
         if offline { throw URLError(.notConnectedToInternet) }
         self.formats = formats
@@ -1056,7 +1275,7 @@ private final class Server: PhotoService {
 
     func status(job: UUID) async throws -> PhotoStatus {
         events.append("status")
-        if let onStatus { return onStatus(job) }
+        if let onStatus { return try onStatus(job) }
         let prefix = "\(userID)/\(job)/".lowercased()
         guard !steps.isEmpty else { throw PhotoServiceError.invalidResponse }
         switch steps.removeFirst() {
@@ -1079,6 +1298,10 @@ private final class Server: PhotoService {
         events.append("preview\(index)")
         previews.append(index)
         #expect(data.starts(with: [0xff, 0xd8]) && data.count <= 2_097_152)
+        previewActive += 1
+        defer { previewActive -= 1 }
+        try await onPreview?(job, index)
+        usage.previewUploaded += Int64(data.count)
         if index == 0, dropPreview { throw URLError(.networkConnectionLost) }
     }
 
@@ -1088,10 +1311,11 @@ private final class Server: PhotoService {
         rawActive += 1
         peakRawUploads = max(peakRawUploads, rawActive)
         defer { rawActive -= 1 }
-        if choices.isEmpty && onKeep == nil { #expect(try Data(contentsOf: url) == Data(repeating: 42, count: 123)) }
+        if choices.isEmpty && onKeep == nil && !shortlist { #expect(try Data(contentsOf: url) == Data(repeating: 42, count: 123)) }
         let id = try #require(UUID(uuidString: String(path.split(separator: "/")[1])))
         try await onRaw?(id)
         if dropRaw { throw URLError(.timedOut) }
+        usage.rawUploaded += Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
         rawCompleted.insert(id)
     }
 
@@ -1101,6 +1325,10 @@ private final class Server: PhotoService {
         if brokenJPEG { try Data("bad".utf8).write(to: to); return }
         let sample = try #require(Bundle.main.url(forResource: shortlist ? "Peaks" : "Sailboat", withExtension: "jpg"))
         try FileManager.default.copyItem(at: sample, to: to)
+        let size = Int64((try? to.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        usage.downloaded += size
+        usage.completedJPEGBytes += size
+        usage.completedJPEGs += 1
     }
 
     func action(job: UUID, action: PhotoAction) async throws -> PhotoStatus {
