@@ -78,8 +78,19 @@ final class FolderSource: CameraSource {
             }
             let folder = url.deletingLastPathComponent().path
             let stamp = info.contentModificationDate
-            let relative = url.pathComponents.dropFirst(root.pathComponents.count - 1).joined(separator: "/")
-            let id = "folder|\(relative)|\(size)|\(stamp?.timeIntervalSince1970 ?? 0)"
+            let parts = url.pathComponents
+            let defaultStart = root.pathComponents.count - 1
+            let dcim = parts.lastIndex { $0.caseInsensitiveCompare("DCIM") == .orderedSame }
+            let start = dcim ?? defaultStart
+            // Preserve any previously recorded identity from a different selected
+            // ancestor (DCIM, 100MSDCF, or card root). New selections use DCIM.
+            let offsets = dcim.map { Array(min(defaultStart, max(0, $0 - 1))..<(parts.count - 1)) } ?? [defaultStart]
+            let candidates = offsets.map { offset in
+                "folder|\(parts.dropFirst(offset).joined(separator: "/"))|\(size)|\(stamp?.timeIntervalSince1970 ?? 0)"
+            }
+            let relative = parts.dropFirst(start).joined(separator: "/")
+            let id = candidates.first(where: known.contains) ??
+                "folder|\(relative)|\(size)|\(stamp?.timeIntervalSince1970 ?? 0)"
             // A copy time shared by an entire folder would falsely collapse it into one burst.
             let capture = autoreleasepool { () -> Date? in
                 // Keep known filenames for pairing, without reopening each RAW over USB.

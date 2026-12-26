@@ -14,7 +14,7 @@ struct ImportTests {
 
     private func importer(retry: Duration? = nil) throws -> CameraImport {
         try CameraImport(service: service, destination: library, history: history(),
-                         pollInterval: .zero, retryDelay: retry)
+                         pollInterval: .zero, retryDelay: retry, recoverJobFailures: false)
     }
 
     private func clean() { try? FileManager.default.removeItem(at: root) }
@@ -671,6 +671,126 @@ struct ImportTests {
         #expect(try await db.pending().isEmpty)
     }
 
+    @Test func oneFailedBurstDoesNotStopOtherEditsAndCanBeRetried() async throws {
+        defer { clean() }
+        let model = ImportModel(service: service, library: library, root: root)
+        defer { model.stop() }
+        let card = Card()
+        card.files += [file("later.ARW", 100), file("later.JPG", 100)]
+        service.onStatus = { [service] id in
+            if id == service.jobs.first { return PhotoStatus(stage: .failed, detail: "Unsupported RAW") }
+            return PhotoStatus(stage: .ready, pick: 0, result: "\(service.userID)/\(id)/result.jpg".lowercased())
+        }
+        defer { service.onStatus = nil }
+        model.read(.camera, source: card)
+        try await until { !model.isRunning }
+        #expect(model.error == nil && model.issues.count == 1)
+        #expect(library.dates.count == 1 && service.receipts.count == 1)
+        let issue = try #require(model.issues.first)
+        #expect(issue.issue.kind == .processing)
+        let db = try history()
+        #expect(try await db.issues().map(\.id) == [issue.id])
+        #expect(try await db.lastReceipt()?.copied == 3)
+        #expect(try await db.lastReceipt()?.saved == 1)
+        #expect(try await db.lastReceipt()?.issues == 1)
+
+        model.resolveIssue(issue, recovery: .retry)
+        try await until { !model.processing }
+        #expect(model.issues.isEmpty && model.error == nil)
+        #expect(library.dates.count == 1)
+        #expect(try await db.pending().isEmpty)
+        #expect(try await db.lastReceipt()?.issues == 0)
+    }
+
+    @Test func photosPermissionDoesNotBlockOptionalReviewAndCachedSaveNeedsNoDownload() async throws {
+        defer { clean() }
+        let model = ImportModel(service: service, library: library, root: root)
+        defer { model.stop() }
+        let card = Card()
+        let approved = PhotoChoice(pick: 0, score: nil, auto: nil, job: UUID())
+        let review = PhotoChoice(pick: 1, score: nil, auto: nil, job: UUID())
+        service.shortlist = true
+        service.choices = [approved, review]
+        library.denyPermission = true
+        service.onStatus = { [service] id in
+            if id == service.jobs.first {
+                return PhotoStatus(stage: .ranked, choices: [approved, review], shortlist: true)
+            }
+            return PhotoStatus(stage: .ready, pick: 0,
+                               result: "\(service.userID)/\(id)/result.jpg".lowercased(),
+                               verdict: EditVerdict(decision: id == approved.job ? .save : .review, score: 9))
+        }
+        defer { service.onStatus = nil }
+        model.read(.camera, source: card)
+        try await until { !model.isRunning }
+        let issue = try #require(model.issues.first)
+        #expect(issue.id == approved.job && issue.issue.kind == .photos)
+        #expect(model.suggestions.map(\.id) == [review.job])
+        #expect(library.dates.isEmpty && service.receipts == [review.job])
+        let db = try history()
+        #expect(FileManager.default.fileExists(atPath: db.deliveryURL(approved.job).path))
+        #expect(try await db.takeReviewAlert()) // An unresolved save must not delay review.
+        let downloads = service.events.count(where: { $0 == "download" })
+        library.denyPermission = false
+        model.resolveIssue(issue, recovery: .retry)
+        try await until { !model.processing }
+        #expect(model.issues.isEmpty)
+        #expect(library.dates.count == 1 && service.receipts == [review.job, approved.job])
+        #expect(service.events.count(where: { $0 == "download" }) == downloads)
+        #expect(!FileManager.default.fileExists(atPath: db.deliveryURL(approved.job).path))
+        #expect(try await db.lastReceipt()?.saved == 1)
+        #expect(try await db.lastReceipt()?.suggestions == 1)
+
+        let relaunched = ImportModel(service: service, library: library, root: root)
+        await relaunched.resumeSaved()
+        #expect(!relaunched.processing && relaunched.lastReceipt?.copied == 2)
+        #expect(relaunched.lastReceipt?.saved == 1 && relaunched.suggestions.count == 1)
+        #expect(relaunched.workingBytes > 0)
+    }
+
+    @Test func capacityBlocksOnlyBeforeAnImpossibleCopyAndLeavesCardAlone() async throws {
+        defer { clean() }
+        let card = Card()
+        let db = try history()
+        let tooSmall = CameraImport(service: service, destination: library, history: db, capacity: { _ in 10 })
+        await #expect(throws: ImportFailure.self) {
+            try await tooSmall.run(source: card, copyOnly: true) { _ in }
+        }
+        #expect(card.downloads.isEmpty && service.events.isEmpty)
+        #expect(try await db.pending().isEmpty)
+        let enough = CameraImport(service: service, destination: library, history: db,
+                                  capacity: { _ in 10_000 })
+        let result = try await enough.run(source: card, copyOnly: true) { _ in }
+        #expect(result.safeToUnplug && card.downloads.count == 2)
+        #expect(try await db.lastReceipt()?.copied == 2)
+    }
+
+    @Test func explicitPauseSurvivesRelaunchAndResumeDoesNotReupload() async throws {
+        defer { clean() }
+        let model = ImportModel(service: service, library: library, root: root)
+        let card = Card()
+        var release = false
+        service.onStatus = { _ in PhotoStatus(stage: release ? .rejected : .selecting) }
+        defer { service.onStatus = nil }
+        model.read(.camera, source: card)
+        try await until { model.progress.stage == .selecting }
+        model.stop()
+        try await until { !model.isRunning }
+        #expect(model.stopped)
+        model.cameraRemoved()
+        model.read(.camera, source: card)
+        #expect(!model.copying && !model.processing)
+        let next = ImportModel(service: service, library: library, root: root)
+        await next.resumeSaved()
+        #expect(next.stopped && !next.processing)
+        #expect(next.lastReceipt?.copied == 2)
+        release = true
+        next.start(.camera, restored: true)
+        try await until { !next.processing }
+        #expect(!next.stopped && service.jobs.count == 1 && service.previews == [0, 1])
+        #expect(try await history().pending().isEmpty)
+    }
+
     @Test func refusesUnrelatedStoragePathsAndBrokenResults() async throws {
         defer { clean() }
         service.steps = [.wrongPath, .ready]
@@ -735,9 +855,12 @@ private final class Library: PhotoDestination {
     var dates = [Date?]()
     var saved = [URL]()
     var fail = false
+    var denyPermission = false
     var cancelAfterSave = false
 
-    func prepare() async throws {}
+    func prepare() async throws {
+        if denyPermission { throw PhotoLibrary.AccessDenied() }
+    }
     func save(_ jpeg: URL, capturedAt: Date?) async throws {
         if fail { throw SaveError.denied }
         saved.append(jpeg)

@@ -14,13 +14,56 @@ struct PhotoSuggestion: Identifiable, Sendable {
     let preview: URL
     let edit: URL?
     let onPhone: Bool
+    let batch: UUID?
     var id: UUID { frame.choice.job }
     var inspectorURL: URL { edit ?? preview }
+
+    struct Group: Identifiable {
+        let id: UUID
+        let items: [PhotoSuggestion]
+        var captured: Date? { items.compactMap { $0.shot.date }.max() }
+    }
+
+    static func grouped(_ items: [Self]) -> [Group] {
+        Dictionary(grouping: items) { $0.batch ?? $0.frame.parent }.map { id, photos in
+            Group(id: id, items: photos.sorted {
+                ($0.frame.verdict?.score ?? $0.frame.choice.score ?? 0) >
+                    ($1.frame.verdict?.score ?? $1.frame.choice.score ?? 0)
+            })
+        }.sorted { first, second in
+            if first.captured == second.captured { return first.id.uuidString < second.id.uuidString }
+            return (first.captured ?? .distantPast) > (second.captured ?? .distantPast)
+        }
+    }
 
     static func neighbor(_ id: UUID, _ step: Int, in items: [Self]) -> Self? {
         guard let index = items.firstIndex(where: { $0.id == id }), items.indices.contains(index + step) else { return nil }
         return items[index + step]
     }
+}
+
+struct PhotoJobIssue: Codable, Sendable {
+    enum Kind: String, Codable, Sendable { case processing, photos, foreground }
+    let kind: Kind
+    let message: String
+}
+
+struct PhotoIssue: Identifiable, Sendable {
+    let id: UUID
+    let name: String
+    let shots: Int
+    let issue: PhotoJobIssue
+}
+
+struct ImportReceipt: Sendable {
+    let source: String
+    let date: Date
+    let planned: Int
+    let copied: Int
+    let saved: Int
+    let suggestions: Int
+    let issues: Int
+    let pending: Int
 }
 
 /// Preserve frame order even if a reconnect returns the catalog in a different order.
@@ -33,6 +76,7 @@ struct PhotoJob: Codable, Sendable {
     // A partially copied batch survives a crash, but cannot be submitted.
     var copying: Bool?
     var batch: UUID?
+    var issue: PhotoJobIssue?
     var shortlisted: Bool { selection != nil && selection?.choice.auto == nil }
     var delivered: Bool { saved || selection?.verdict?.decision == .review }
 
@@ -66,6 +110,9 @@ actor ImportHistory {
             CREATE TABLE IF NOT EXISTS pending (id TEXT PRIMARY KEY, manifest BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS suggestions (id TEXT PRIMARY KEY, captured REAL NOT NULL, manifest BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS review_alerts (id TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS import_batches (id TEXT PRIMARY KEY, started REAL NOT NULL, source TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS import_facts (job TEXT NOT NULL, kind TEXT NOT NULL, batch TEXT NOT NULL,
+                count INTEGER NOT NULL, PRIMARY KEY(job, kind));
             """
         guard sqlite3_open(folder.appendingPathComponent("imports.sqlite").path, &handle) == SQLITE_OK,
               let handle, sqlite3_exec(handle, schema, nil, nil, nil) == SQLITE_OK else {
@@ -103,14 +150,13 @@ actor ImportHistory {
     }
 
     func suggestions() throws -> [PhotoSuggestion] {
-        try jobs("SELECT manifest FROM suggestions ORDER BY captured DESC, rowid").map { job in
+        let items = try jobs("SELECT manifest FROM suggestions ORDER BY captured DESC, rowid").map { job in
             guard let frame = job.selection, let shot = job.shots.first else { throw HistoryError() }
             let edit = frame.verdict == nil ? nil : editURL(job.id)
             return PhotoSuggestion(frame: frame, shot: shot, preview: previewURL(job.id), edit: edit,
-                                   onPhone: edit != nil || staged(job, 0) != nil)
-        }.sorted {
-            ($0.frame.verdict?.score ?? 0) > ($1.frame.verdict?.score ?? 0)
+                                   onPhone: edit != nil || staged(job, 0) != nil, batch: job.batch)
         }
+        return PhotoSuggestion.grouped(items).flatMap(\.items)
     }
 
     // Ranked children still refer to the parent's original slot. The SQLite
@@ -165,11 +211,82 @@ actor ImportHistory {
         return jobs
     }
 
-    func enqueue(_ jobs: [PhotoJob]) throws {
+    func enqueue(_ jobs: [PhotoJob], source: String? = nil, copied: Bool = false) throws {
         guard !jobs.isEmpty else { return }
         try transaction {
-            for job in jobs { try store(job) }
+            for job in jobs {
+                try store(job)
+                if let source, let batch = job.batch, job.selection == nil {
+                    try query("INSERT OR IGNORE INTO import_batches VALUES (?, ?, ?)",
+                              [batch.uuidString, String(Date().timeIntervalSince1970), source])
+                    try fact(job, kind: "planned", count: job.shots.count)
+                }
+                if copied && job.selection == nil { try fact(job, kind: "copied", count: job.shots.count) }
+            }
         }
+    }
+
+    private func fact(_ job: PhotoJob, kind: String, count: Int) throws {
+        guard let batch = job.batch else { return }
+        try query("INSERT OR IGNORE INTO import_facts VALUES (?, ?, ?, ?)",
+                  [job.id.uuidString, kind, batch.uuidString, String(count)])
+    }
+
+    func issues() throws -> [PhotoIssue] {
+        try pending().compactMap { job in
+            guard let issue = job.issue else { return nil }
+            return PhotoIssue(id: job.id, name: job.shots.first?.original.name ?? "Photo",
+                              shots: job.shots.count, issue: issue)
+        }
+    }
+
+    func lastReceipt() throws -> ImportReceipt? {
+        var batch: UUID?
+        var date = Date()
+        var source = ""
+        try query("SELECT id, started, source FROM import_batches ORDER BY rowid DESC LIMIT 1") { row in
+            batch = UUID(uuidString: String(cString: sqlite3_column_text(row, 0)))
+            date = Date(timeIntervalSince1970: sqlite3_column_double(row, 1))
+            source = String(cString: sqlite3_column_text(row, 2))
+        }
+        guard let batch else { return nil }
+        var facts: [String: Int] = [:]
+        try query("SELECT kind, SUM(count) FROM import_facts WHERE batch=? GROUP BY kind", [batch.uuidString]) { row in
+            facts[String(cString: sqlite3_column_text(row, 0))] = Int(sqlite3_column_int64(row, 1))
+        }
+        let pending = try pending().filter { $0.batch == batch }
+        var copied = facts["copied", default: 0]
+        var completedCopies = Set<String>()
+        try query("SELECT job FROM import_facts WHERE batch=? AND kind='copied'", [batch.uuidString]) { row in
+            completedCopies.insert(String(cString: sqlite3_column_text(row, 0)))
+        }
+        for job in pending where job.copying == true && job.selection == nil &&
+            !completedCopies.contains(job.id.uuidString) {
+            copied += job.shots.indices.count(where: { staged(job, $0) != nil })
+        }
+        let suggestions = try jobs("SELECT manifest FROM suggestions").filter { $0.batch == batch }
+        return ImportReceipt(source: source, date: date, planned: facts["planned", default: 0],
+                             copied: copied,
+                             saved: facts["saved", default: 0] + pending.count(where: \.saved),
+                             suggestions: suggestions.count, issues: pending.count(where: { $0.issue != nil }),
+                             pending: pending.count(where: { $0.issue == nil }))
+    }
+
+    func workingBytes() -> Int64 {
+        guard let items = FileManager.default.enumerator(at: directory,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey]) else { return 0 }
+        return items.compactMap { item -> Int64? in
+            guard let url = item as? URL, !url.lastPathComponent.hasPrefix("imports.sqlite"),
+                  let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  values.isRegularFile == true else { return nil }
+            return Int64(values.fileSize ?? 0)
+        }.reduce(0, +)
+    }
+
+    // Cache a validated server result before awaiting permission to save to Photos.
+    // The pending job retains ownership until it is acknowledged or skipped.
+    nonisolated func deliveryURL(_ id: UUID) -> URL {
+        directory.appendingPathComponent(id.uuidString.lowercased() + "-delivery.jpg")
     }
 
     /// Replace a burst atomically. Only legacy rankings can create unedited options.
@@ -248,6 +365,7 @@ actor ImportHistory {
             if keep && !job.delivered {
                 try query("INSERT OR IGNORE INTO pending SELECT id, manifest FROM suggestions WHERE id=?", key)
             } else {
+                if keep { try fact(job, kind: "saved", count: 1) }
                 dismissed = job
             }
             try query("DELETE FROM suggestions WHERE id=?", key)
@@ -265,7 +383,7 @@ actor ImportHistory {
         try transaction {
             let alerts = try jobs("SELECT manifest FROM suggestions JOIN review_alerts USING(id)")
             guard !alerts.isEmpty else { return }
-            let busy = Set(try pending().map(\.batch))
+            let busy = Set(try pending().filter { $0.issue == nil && $0.copying != true }.map(\.batch))
             for job in alerts where !busy.contains(job.batch) {
                 try query("DELETE FROM review_alerts WHERE id=?", [job.id.uuidString.lowercased()])
                 if FileManager.default.fileExists(atPath: editURL(job.id).path) { ready = true }
@@ -291,8 +409,12 @@ actor ImportHistory {
     }
 
     func remove(_ job: PhotoJob) throws {
-        try deletePending(job)
+        try transaction {
+            if job.saved { try fact(job, kind: "saved", count: 1) }
+            try deletePending(job)
+        }
         release(job)
+        try? FileManager.default.removeItem(at: deliveryURL(job.id))
     }
 
     private func deletePending(_ job: PhotoJob) throws {

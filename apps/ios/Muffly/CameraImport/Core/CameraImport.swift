@@ -29,6 +29,7 @@ struct ImportProgress {
     var picked = 0
     var pending = 0
     var skipped = 0
+    var failed = 0
     var current: Data?
     var selected: RankedFrame?
     var jobID: UUID?
@@ -53,19 +54,27 @@ struct PickPreview {
 }
 
 enum ImportFailure: LocalizedError {
-    case needsCard(String), worker(String)
+    case needsCard(String), worker(String), photoSave(String), storage(Int64, Int64)
 
     var errorDescription: String? {
         switch self {
         case .needsCard(let file): "Reconnect the original card to read \(file)."
-        case .worker(let detail): detail
+        case .worker(let detail), .photoSave(let detail): detail
+        case .storage(let required, let available):
+            "Not enough iPhone storage for this copy. Need " +
+            ByteCountFormatter.string(fromByteCount: required, countStyle: .file) + ", have " +
+            ByteCountFormatter.string(fromByteCount: available, countStyle: .file) +
+            ". Free space or choose a smaller folder. Your camera originals are untouched."
         }
     }
 }
 
 @MainActor
 final class CameraImport {
-    enum Recovery { case retry, cancel }
+    enum Recovery {
+        case retry, cancel, skip
+        var discards: Bool { self != .retry }
+    }
 
     // Only the one queue consumer reads this flag. IDs and files live in SQLite.
     var addedWork = false
@@ -76,18 +85,32 @@ final class CameraImport {
     private let history: ImportHistory
     private let pollInterval: Duration
     private let retryDelay: Duration?
+    private let recoverJobFailures: Bool
+    private let capacity: (URL) -> Int64?
+    private var stageIssues: [UUID: PhotoJobIssue] = [:]
+    private var missingCards = Set<UUID>()
     private var state = ImportProgress()
     private var update: (ImportProgress) -> Void = { _ in }
     private var source: CameraSource?
     private var available = Set<String>()
 
     init(service: PhotoService, destination: (any PhotoDestination)?, history: ImportHistory,
-         pollInterval: Duration = .seconds(3), retryDelay: Duration? = .seconds(8)) {
+         pollInterval: Duration = .seconds(3), retryDelay: Duration? = .seconds(8),
+         recoverJobFailures: Bool = true,
+         capacity: @escaping (URL) -> Int64? = { url in
+             #if os(iOS)
+             try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage
+             #else
+             (try? url.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity).map(Int64.init)
+             #endif
+         }) {
         self.service = service
         self.destination = destination
         self.history = history
         self.pollInterval = pollInterval
         self.retryDelay = retryDelay
+        self.recoverJobFailures = recoverJobFailures
+        self.capacity = capacity
     }
 
     /// Passing no source drains work that can finish without the camera, including pending receipts.
@@ -97,6 +120,8 @@ final class CameraImport {
         self.update = update
         self.source = source
         state = ImportProgress()
+        stageIssues.removeAll()
+        missingCards.removeAll()
         defer {
             self.source?.disconnect()
             self.source = nil
@@ -107,8 +132,12 @@ final class CameraImport {
         var jobs = copyOnly ? [] : try await history.pending()
         if source == nil {
             let first = jobs.first
-            jobs.removeAll { $0.copying == true && !(recovery == .cancel && $0.id == recoveryJob) }
-            if jobs.isEmpty, let first {
+            jobs.removeAll { job in
+                let target = recovery != nil && job.id == recoveryJob
+                return (job.copying == true && !(target && recovery?.discards == true)) ||
+                    (job.issue != nil && !target && recovery == nil)
+            }
+            if jobs.isEmpty, let first, first.copying == true && !recoverJobFailures {
                 state.jobID = first.id
                 announce(.checking)
                 throw ImportFailure.needsCard(first.shots[0].original.name)
@@ -122,6 +151,14 @@ final class CameraImport {
             }
             let target = jobs.remove(at: index)
             jobs.insert(target, at: 0)
+        }
+        if recoverJobFailures && !copyOnly {
+            let target = recovery == nil ? nil : jobs.first?.id
+            jobs.removeAll { $0.issue != nil && $0.id != target }
+            if recovery == .retry, let first = jobs.first, first.issue != nil {
+                jobs[0].issue = nil
+                try await history.store(jobs[0])
+            }
         }
         if let source {
             let known = try await history.catalogState().known
@@ -141,12 +178,13 @@ final class CameraImport {
             try Task.checkCancellation()
             jobs += files.jobs
             if copyOnly {
+                try await checkSpace(jobs)
                 let batch = UUID()
                 for i in jobs.indices {
                     jobs[i].copying = true
                     if jobs[i].batch == nil { jobs[i].batch = batch }
                 }
-                try await history.enqueue(jobs)
+                try await history.enqueue(jobs, source: catalog.name)
             } else {
                 try await history.enqueue(files.jobs)
             }
@@ -160,16 +198,20 @@ final class CameraImport {
         state.pending = jobs.count
         // Nothing on the network may hold the camera open. Validate the entire
         // manifest (including later bursts) before promising it can go away.
-        if recovery != .cancel {
+        if recovery?.discards != true {
             let start = ProcessInfo.processInfo.systemUptime
             try await stage(jobs)
             try Task.checkCancellation()
+            for i in jobs.indices {
+                if let issue = stageIssues[jobs[i].id] { jobs[i].issue = issue }
+                if missingCards.contains(jobs[i].id) { jobs[i].copying = true }
+            }
             self.source?.disconnect()
             self.source = nil
             available.removeAll()
             if copyOnly {
-                for i in jobs.indices { jobs[i].copying = nil }
-                try await history.enqueue(jobs)
+                for i in jobs.indices where !missingCards.contains(jobs[i].id) { jobs[i].copying = nil }
+                try await history.enqueue(jobs, copied: true)
             }
             state.timing.elapsed = ProcessInfo.processInfo.systemUptime - start
             state.safeToUnplug = state.total > 0 && state.copied == state.total
@@ -177,6 +219,12 @@ final class CameraImport {
             state.selected = nil
             if state.safeToUnplug || copyOnly { announce(.checking) }
             if copyOnly { return state }
+            if recoverJobFailures {
+                try await history.enqueue(jobs.filter { $0.issue != nil || $0.copying == true })
+                state.failed += jobs.filter { $0.issue != nil }.reduce(0) { $0 + $1.shots.count }
+                jobs.removeAll { $0.issue != nil || $0.copying == true }
+                state.pending = jobs.count
+            }
         }
 
         count(jobs)
@@ -186,6 +234,8 @@ final class CameraImport {
         if state.safeToUnplug {
             // Give iOS every burst's previews before waiting for a single ranking.
             initial = try await submit(&jobs)
+            jobs.removeAll { $0.issue != nil || $0.copying == true }
+            state.pending = jobs.count
         }
         // Submit all shortlisted originals before waiting on slow edits. A restart
         // simply reopens each persisted child and checks which uploads made it.
@@ -196,14 +246,16 @@ final class CameraImport {
             if addedWork {
                 addedWork = false
                 let known = Set((jobs + submitted).map(\.id))
-                var extra = try await history.pending().filter { $0.copying != true && !known.contains($0.id) }
+                var extra = try await history.pending().filter { $0.copying != true && $0.issue == nil && !known.contains($0.id) }
                 if !extra.isEmpty {
                     state.canBackground = false
                     count(extra)
                     state.total += extra.reduce(0) { $0 + $1.shots.count }
                     state.pending += extra.count
                     initial.merge(try await submit(&extra)) { _, new in new }
+                    extra.removeAll { $0.issue != nil || $0.copying == true }
                     jobs.append(contentsOf: extra.reversed())
+                    state.pending = jobs.count + submitted.count
                     submitting = true
                 }
                 if jobs.isEmpty && submitted.isEmpty { continue }
@@ -221,20 +273,40 @@ final class CameraImport {
             state.jobID = job.id
             let directory = history.directory.appendingPathComponent(job.id.uuidString.lowercased())
             var status = initial.removeValue(forKey: job.id)
-            let outcome: Outcome
-            while true {
+            let requested = choice
+            var outcome: Outcome?
+            while outcome == nil {
                 try Task.checkCancellation()
                 do {
                     outcome = try await process(&job, recovery: &choice, initial: status, submitting: submitting)
-                    break
                 } catch {
+                    try Task.checkCancellation()
                     status = nil
-                    try await retry(error)
+                    if recoverJobFailures, let issue = jobIssue(error) {
+                        job.issue = issue
+                        try await history.store(job)
+                        state.failed += job.shots.count
+                        outcome = .blocked
+                    } else if recoverJobFailures, case ImportFailure.needsCard = error {
+                        job.copying = true
+                        try await history.store(job)
+                        outcome = .blocked
+                    } else {
+                        try await retry(error)
+                    }
                 }
             }
+            guard let outcome else { continue }
             switch outcome {
             case .submitted:
                 submitted.append(job)
+                continue
+            case .blocked:
+                // Keep the manifest and files for Retry or Skip. Other jobs continue.
+                if job.selection == nil { state.burstsDone += 1 } else { state.editsDone += 1 }
+                state.pending = jobs.count + submitted.count
+                choice = nil
+                await refreshReview?()
                 continue
             case .children(let children):
                 state.burstsDone += 1
@@ -242,6 +314,7 @@ final class CameraImport {
                 jobs.append(contentsOf: children.reversed())
                 state.reviewed += job.shots.count - children.count
             case .finished:
+                if requested == .skip { try await history.record(job.ids) }
                 try await history.remove(job)
                 if job.selection == nil { state.burstsDone += 1 } else { state.editsDone += 1 }
                 state.reviewed += job.shots.count
@@ -274,6 +347,30 @@ final class CameraImport {
         -> (jobs: [PhotoJob], known: Int, ids: Set<String>) {
         let selection = Shot.selection(files, excluding: known)
         return (Shot.bursts(selection.shots).map { PhotoJob(shots: $0) }, selection.known, Set(files.map(\.id)))
+    }
+
+    private func checkSpace(_ jobs: [PhotoJob]) async throws {
+        guard let available = capacity(history.directory) else { return }
+        var required: Int64 = 0
+        for job in jobs {
+            for i in job.shots.indices where await history.staged(job, i) == nil {
+                required += max(0, job.shots[i].original.byteCount)
+            }
+        }
+        if required > available { throw ImportFailure.storage(required, available) }
+    }
+
+    private func jobIssue(_ error: Error) -> PhotoJobIssue? {
+        let kind: PhotoJobIssue.Kind
+        switch error {
+        case is PhotoLibrary.AccessDenied: kind = .photos
+        case is PhotoLibrary.NeedsForeground: kind = .foreground
+        case ImportFailure.worker, ImportFailure.photoSave, PhotoServiceError.invalidRAW,
+             PhotoServiceError.invalidPreview, PhotoServiceError.http(413), is PhotoProcessor.ProcessingError:
+            kind = .processing
+        default: return nil
+        }
+        return PhotoJobIssue(kind: kind, message: error.localizedDescription)
     }
 
     private func retry(_ error: Error) async throws {
@@ -316,11 +413,25 @@ final class CameraImport {
         for i in jobs.indices where jobs[i].selection == nil && !jobs[i].saved {
             state.jobID = jobs[i].id
             announce(.checking, detail: "Preparing burst \(i + 1) of \(jobs.count)")
-            let status = try await open(&jobs[i])
-            if status.stage == .previews && !status.missing.isEmpty {
-                files += try previews(jobs[i], missing: status.missing)
-            } else {
-                known[jobs[i].id] = status
+            do {
+                let status = try await open(&jobs[i])
+                if status.stage == .previews && !status.missing.isEmpty {
+                    files += try previews(jobs[i], missing: status.missing)
+                } else {
+                    known[jobs[i].id] = status
+                }
+            } catch {
+                try Task.checkCancellation()
+                if recoverJobFailures, let issue = jobIssue(error) {
+                    jobs[i].issue = issue
+                    try await history.store(jobs[i])
+                    state.failed += jobs[i].shots.count
+                    state.previewTotal -= jobs[i].shots.count
+                    state.burstsDone += 1
+                } else if recoverJobFailures, case ImportFailure.needsCard = error {
+                    jobs[i].copying = true
+                    try await history.store(jobs[i])
+                } else { throw error }
             }
         }
         state.jobID = nil
@@ -354,19 +465,19 @@ final class CameraImport {
         }
     }
 
-    private enum Outcome { case children([PhotoJob]), submitted, finished }
+    private enum Outcome { case children([PhotoJob]), submitted, blocked, finished }
 
     private func process(_ job: inout PhotoJob, recovery: inout Recovery?,
                          initial: PhotoStatus?, submitting: Bool) async throws -> Outcome {
         announce(.checking, job.selection == nil ? nil : job.shots.first?.original, detail: job.selection?.label)
-        if recovery == .cancel, job.copying == true, !job.started {
+        if recovery?.discards == true, job.copying == true, !job.started {
             state.skipped += job.shots.count
             return .finished
         }
         var status: PhotoStatus
         if let initial { status = initial }
         else { status = try await open(&job) }
-        if recovery == .cancel, !job.delivered {
+        if recovery?.discards == true, !job.delivered {
             // Ranking may have finished while the phone was offline. That parent is already terminal.
             if status.stage == .ranked {
                 state.skipped += job.shots.count
@@ -478,15 +589,22 @@ final class CameraImport {
         state.selected = delivered.selection
         let scratch = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: scratch) }
-        let output = scratch.appendingPathComponent("Muffly.jpg")
+        let downloaded = scratch.appendingPathComponent("Muffly.jpg")
         let file = shot.original
-        if let destination, verdict?.decision != .review {
-            announce(.authorizingPhotos)
-            try await destination.prepare()
+        let durable = recoverJobFailures && verdict?.decision != .review ? history.deliveryURL(job.id) : nil
+        let output = durable ?? downloaded
+        if FileManager.default.fileExists(atPath: output.path) {
+            do { try await processor.validateJPEG(output) }
+            catch PhotoProcessor.ProcessingError.invalidResult {
+                try FileManager.default.removeItem(at: output)
+            }
         }
-        announce(.downloading, file)
-        try await service.download(path: result, to: output)
-        try await processor.validateJPEG(output)
+        if !FileManager.default.fileExists(atPath: output.path) {
+            announce(.downloading, file)
+            try await service.download(path: result, to: downloaded)
+            try await processor.validateJPEG(downloaded)
+            if let durable { try FileManager.default.moveItem(at: downloaded, to: durable) }
+        }
         if verdict?.decision == .review {
             let preview = try await processor.preview(output)
             try Task.checkCancellation()
@@ -499,8 +617,15 @@ final class CameraImport {
         let thumbnail = state.previews.count < 12 ? try? await processor.preview(output) : nil
         try Task.checkCancellation()
         if let destination {
+            announce(.authorizingPhotos)
+            try await destination.prepare()
             announce(.saving, file)
-            try await destination.save(output, capturedAt: shot.date)
+            do { try await destination.save(output, capturedAt: shot.date) }
+            catch {
+                try Task.checkCancellation()
+                if recoverJobFailures { throw ImportFailure.photoSave(error.localizedDescription) }
+                throw error
+            }
         }
         // Checkpoint immediately, even if Stop was tapped while PhotoKit was writing.
         delivered.saved = true
@@ -553,6 +678,11 @@ final class CameraImport {
     private func stage(_ jobs: [PhotoJob]) async throws {
         try await withThrowingTaskGroup(of: PreviewResult.self) { group in
             for job in jobs where !job.delivered {
+                if recoverJobFailures && source == nil && !job.started {
+                    var incomplete = false
+                    for i in job.shots.indices where await history.staged(job, i) == nil { incomplete = true }
+                    if incomplete { missingCards.insert(job.id); continue }
+                }
                 let directory = history.directory.appendingPathComponent(job.id.uuidString.lowercased())
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
                 for i in job.shots.indices {
@@ -580,7 +710,8 @@ final class CameraImport {
                     // Any fallback also needs the camera. Join only after the read.
                     try await finishPreviews(&group)
                     let output = previewURL(job, i)
-                    guard job.selection == nil, !FileManager.default.fileExists(atPath: output.path) else { continue }
+                    guard job.selection == nil, stageIssues[job.id] == nil,
+                          !FileManager.default.fileExists(atPath: output.path) else { continue }
                     let companion = shot.companion.flatMap { available.contains($0.id) ? $0 : nil }
                     let work = Preview(job: job.id, shot: shot, original: original, output: output, companion: companion)
                     group.addTask { [processor] in await work.encode(original, on: processor) }
@@ -623,7 +754,9 @@ final class CameraImport {
                 state.jobID = work.job
                 state.selected = nil
                 announce(.reading, work.shot.original)
-                throw error
+                if recoverJobFailures, error is PhotoProcessor.ProcessingError, let issue = jobIssue(error) {
+                    stageIssues[work.job] = issue
+                } else { throw error }
             }
         }
         guard let work = missing else { return }
@@ -632,6 +765,10 @@ final class CameraImport {
         state.selected = nil
         let file = work.companion ?? work.shot.original
         announce(.reading, file)
+        if recoverJobFailures && source == nil {
+            missingCards.insert(work.job)
+            return
+        }
         let camera = try camera(for: file)
         let scratch = try temporaryDirectory()
         var handedOff = false

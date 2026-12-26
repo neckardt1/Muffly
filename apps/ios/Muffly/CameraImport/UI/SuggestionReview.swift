@@ -13,32 +13,40 @@ struct SuggestionReview: View {
                        "Tap to inspect. Keep saves the edit to Photos. Dismiss removes the local copy.")
                     .font(.subheadline).foregroundStyle(.secondary)
                 if let error = model.reviewError { Text(error).foregroundStyle(.orange) }
-                ForEach(model.suggestions) { item in
-                    VStack(alignment: .leading, spacing: 10) {
-                        Button { inspecting = item } label: {
-                            HStack(spacing: 14) {
-                                if let image = UIImage(contentsOfFile: item.preview.path) {
-                                    Image(uiImage: image).resizable().scaledToFill()
-                                        .frame(width: 112, height: 84).clipped()
-                                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                                } else { Image(systemName: "photo.badge.exclamationmark") }
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(item.frame.rating).font(.subheadline.bold())
-                                    Text(item.shot.original.name).font(.caption).foregroundStyle(.secondary)
-                                    if let date = item.shot.date {
-                                        Text(date, format: .dateTime.month().day().hour().minute())
-                                            .font(.caption).foregroundStyle(.secondary)
-                                    }
+                ForEach(PhotoSuggestion.grouped(model.suggestions)) { group in
+                    Section {
+                        ForEach(group.items) { item in
+                            VStack(alignment: .leading, spacing: 10) {
+                                Button { inspecting = item } label: {
+                                    HStack(spacing: 14) {
+                                        if let image = UIImage(contentsOfFile: item.preview.path) {
+                                            Image(uiImage: image).resizable().scaledToFill()
+                                                .frame(width: 112, height: 84).clipped()
+                                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                                        } else { Image(systemName: "photo.badge.exclamationmark") }
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Text(item.frame.rating).font(.subheadline.bold())
+                                            Text(item.shot.original.name).font(.caption).foregroundStyle(.secondary)
+                                            if let date = item.shot.date {
+                                                Text(date, format: .dateTime.month().day().hour().minute())
+                                                    .font(.caption).foregroundStyle(.secondary)
+                                            }
+                                        }
+                                        Spacer(minLength: 0)
+                                        Image(systemName: "arrow.up.left.and.arrow.down.right").font(.caption)
+                                    }.contentShape(Rectangle())
                                 }
-                                Spacer(minLength: 0)
-                                Image(systemName: "arrow.up.left.and.arrow.down.right").font(.caption)
-                            }.contentShape(Rectangle())
+                                .buttonStyle(.plain)
+                                .accessibilityHint("View full screen and zoom")
+                                PickActions(model: model, item: item) {
+                                    if model.suggestions.isEmpty || $0 { dismiss() }
+                                }
+                            }
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityHint("View full screen and zoom")
-                        PickActions(model: model, item: item) {
-                            if model.suggestions.isEmpty || $0 { dismiss() }
-                        }
+                    } header: {
+                        if let date = group.captured {
+                            Text(date, format: .dateTime.month().day().hour().minute())
+                        } else { Text("Earlier photos") }
                     }
                 }
             }

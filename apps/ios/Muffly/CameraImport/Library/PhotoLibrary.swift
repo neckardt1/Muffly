@@ -9,13 +9,21 @@ struct PhotoLibrary: PhotoDestination {
         }
     }
 
+    struct NeedsForeground: LocalizedError {
+        var errorDescription: String? { "Open Muffly to allow automatic saves to Photos." }
+    }
+
+    @MainActor static var canRetry: Bool {
+        let status = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+        return status == .authorized || status == .limited ||
+            (status == .notDetermined && UIApplication.shared.applicationState == .active)
+    }
+
     @MainActor func prepare() async throws {
         // Permission prompts require the foreground. A background wake can
-        // finish an authorized save, or wait here for first-time consent.
-        while PHPhotoLibrary.authorizationStatus(for: .addOnly) == .notDetermined &&
-                UIApplication.shared.applicationState != .active {
-            try await Task.sleep(for: .seconds(1))
-        }
+        // finish an authorized save, or defer just this save for first-time consent.
+        if PHPhotoLibrary.authorizationStatus(for: .addOnly) == .notDetermined &&
+                UIApplication.shared.applicationState != .active { throw NeedsForeground() }
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         guard status == .authorized || status == .limited else { throw AccessDenied() }
     }

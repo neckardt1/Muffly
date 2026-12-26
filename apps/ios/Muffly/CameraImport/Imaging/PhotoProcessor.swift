@@ -60,7 +60,7 @@ actor PhotoProcessor {
         return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 
-    private enum ProcessingError: LocalizedError {
+    enum ProcessingError: LocalizedError {
         case unreadable(URL), missingPreview(URL), encoding(URL), invalidResult
 
         var errorDescription: String? {
