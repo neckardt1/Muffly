@@ -131,15 +131,21 @@ struct ImportTests {
         // automatic keeper, the third needs review and the fourth never uploads.
         service.verdicts = [options[2].job: EditVerdict(decision: .review, score: 9),
                             options[1].job: EditVerdict(decision: .save, score: 7)]
-        service.steps = [.ranked, .rejected, .childReady, .childReady]
+        // Child completion order is independent once RAW transfers overlap.
+        service.onStatus = { [service] id in
+            if id == service.jobs.first { return PhotoStatus(stage: .ranked, choices: options, shortlist: true) }
+            if id == options[0].job { return PhotoStatus(stage: .rejected) }
+            return PhotoStatus(stage: .ready, pick: 0, result: "\(service.userID)/\(id)/result.jpg".lowercased(),
+                               verdict: service.verdicts[id])
+        }
+        defer { service.onStatus = nil }
         let db = try history()
         let result = try await importer().run(source: card) { _ in }
         #expect(result.safeToUnplug && result.copied == 4 && result.reviewed == 4)
         #expect(result.picked == 1 && result.suggestionsAdded == 1)
         #expect(service.rawPaths.count == 3 && service.previews.count == 4)
         #expect(service.events.filter { $0.hasPrefix("keep") } == ["keep0", "keep1", "keep2"])
-        #expect(service.events.prefix(while: { $0 != "download" }).filter { $0 == "raw" }.count == 3)
-        #expect(service.receipts == [options[1].job, options[2].job])
+        #expect(Set(service.receipts) == Set([options[1].job, options[2].job]))
         #expect(library.dates == [card.files[2].capturedAt])
         #expect(result.previews.first?.selection?.verdict?.decision == .save)
         #expect(try await db.takeReviewAlert())
@@ -569,6 +575,115 @@ struct ImportTests {
         #expect(service.jobs.count == 2 && service.receipts == [pick.job])
     }
 
+    @Test func threeRawSlotsRefillWhileAnotherBurstRanksAndAnEarlyEditIsReviewed() async throws {
+        defer { clean() }
+        let model = ImportModel(service: service, library: library, root: root)
+        defer { model.stop() }
+        let card = Card()
+        for i in 0..<4 { card.files += [file("fast\(i).ARW", 100 + Double(i) * 0.2), file("fast\(i).JPG", 100 + Double(i) * 0.2)] }
+        for i in 0..<2 { card.files += [file("later\(i).ARW", 70 + Double(i) * 0.2), file("later\(i).JPG", 70 + Double(i) * 0.2)] }
+        let fast = (0..<4).map { PhotoChoice(pick: $0, score: nil, auto: nil, job: UUID()) }
+        let later = (0..<2).map { PhotoChoice(pick: $0, score: nil, auto: nil, job: UUID()) }
+        let first = fast[0].job
+        var releaseOthers = false
+        var releaseSlowRank = false
+        service.shortlist = true
+        service.onKeep = { [service] parent, pick in
+            let choice = parent == service.jobs.first ? fast[pick] : later[pick]
+            return PhotoStatus(stage: .needRaw, pick: 0, raw: "\(service.userID)/\(choice.job)/raw/0.arw".lowercased())
+        }
+        service.onStatus = { [service] id in
+            if id == service.jobs.first { return PhotoStatus(stage: .ranked, choices: fast, shortlist: true) }
+            if service.jobs.count > 1, id == service.jobs[1] {
+                return service.rawPaths.count >= 3 ? PhotoStatus(stage: .ranked, choices: later, shortlist: true) :
+                    PhotoStatus(stage: .selecting)
+            }
+            if service.jobs.count > 2, id == service.jobs[2] {
+                return PhotoStatus(stage: releaseSlowRank ? .rejected : .selecting)
+            }
+            guard service.rawCompleted.contains(id) else {
+                return PhotoStatus(stage: .needRaw, pick: 0, raw: "\(service.userID)/\(id)/raw/0.arw".lowercased())
+            }
+            if id == first {
+                return PhotoStatus(stage: .ready, pick: 0, result: "\(service.userID)/\(id)/result.jpg".lowercased(),
+                                   verdict: EditVerdict(decision: .review, score: 8))
+            }
+            return PhotoStatus(stage: .rejected)
+        }
+        service.onRaw = { id in
+            if id == first {
+                try await Task.sleep(for: .milliseconds(50))
+            } else {
+                while !releaseOthers { try await Task.sleep(for: .milliseconds(10)) }
+            }
+        }
+        service.onDownload = { _ in try await Task.sleep(for: .milliseconds(100)) }
+        defer {
+            releaseOthers = true
+            releaseSlowRank = true
+            service.onStatus = nil
+            service.onKeep = nil
+            service.onRaw = nil
+            service.onDownload = nil
+        }
+        model.read(.camera, source: card)
+        try await until { service.peakRawUploads == 3 && service.rawPaths.count >= 4 }
+        try await until { !model.suggestions.isEmpty && model.progress.burstsDone >= 2 }
+        let suggestion = try #require(model.suggestions.first)
+        #expect(suggestion.id == first && model.canDecide && model.canSwitchApps)
+        #expect(service.rawActive == 3 && service.peakRawUploads == 3)
+        #expect(model.processing && !releaseSlowRank)
+        let stranger = try ImportHistory(root: root, owner: UUID())
+        #expect(try await stranger.suggestions().isEmpty)
+        await model.decide(suggestion, keep: true)
+        #expect(library.dates.count == 1 && model.processing && service.rawActive == 3)
+        releaseOthers = true
+        releaseSlowRank = true
+        try await until { !model.processing }
+        #expect(model.error == nil && service.rawPaths.count == 6 && Set(service.rawPaths).count == 6)
+        #expect(service.peakRawUploads == 3 && service.rawActive == 0)
+        #expect(try await history().pending().isEmpty)
+    }
+
+    @Test func cancellingConcurrentRawTransfersAndResumingRechecksAcceptedSlots() async throws {
+        defer { clean() }
+        let model = ImportModel(service: service, library: library, root: root)
+        defer { model.stop() }
+        let card = Card()
+        for i in 0..<3 { card.files += [file("parallel\(i).ARW", 100), file("parallel\(i).JPG", 100)] }
+        let choices = (0..<3).map { PhotoChoice(pick: $0, score: nil, auto: nil, job: UUID()) }
+        let accepted = choices[0].job
+        var release = false
+        service.shortlist = true
+        service.onKeep = { [service] _, pick in
+            PhotoStatus(stage: .needRaw, pick: 0, raw: "\(service.userID)/\(choices[pick].job)/raw/0.arw".lowercased())
+        }
+        service.onStatus = { [service] id in
+            if id == service.jobs.first { return PhotoStatus(stage: .ranked, choices: choices, shortlist: true) }
+            if service.jobs.contains(id) { return PhotoStatus(stage: .rejected) }
+            return service.rawCompleted.contains(id) ? PhotoStatus(stage: .rejected) :
+                PhotoStatus(stage: .needRaw, pick: 0, raw: "\(service.userID)/\(id)/raw/0.arw".lowercased())
+        }
+        service.onRaw = { _ in while !release { try await Task.sleep(for: .milliseconds(10)) } }
+        defer { release = true; service.onStatus = nil; service.onKeep = nil; service.onRaw = nil }
+        model.read(.camera, source: card)
+        try await until { service.rawActive == 3 && model.progress.burstsDone == 2 }
+        // Simulate Storage accepting a file even though its local completion
+        // is interrupted. The resumed consumer must ask status, not resend it.
+        service.rawCompleted.insert(accepted)
+        model.stop()
+        try await until { !model.processing && service.rawActive == 0 }
+        #expect(model.stopped)
+        #expect(try await history().pending().count == 3)
+        release = true
+        model.start(.camera, restored: true)
+        try await until { !model.processing }
+        #expect(model.error == nil && !model.stopped)
+        #expect(service.rawPaths.count(where: { $0.contains(accepted.uuidString.lowercased()) }) == 1)
+        #expect(service.rawPaths.count == 5 && service.peakRawUploads == 3)
+        #expect(try await history().pending().isEmpty)
+    }
+
     @Test func savedFolderReconnectsWhileFirstBurstIsStillSelecting() async throws {
         defer { clean() }
         let suite = "Replug.\(UUID())"
@@ -598,10 +713,10 @@ struct ImportTests {
         let monitor = Task { await model.watchFolder() }
         defer { monitor.cancel() }
         try await until { folder.availability == .missing && !model.copy.safeToUnplug }
-        #expect(model.processing && model.cameraStatus == "Card not found in Files")
+        #expect(model.processing && model.cameraStatus == "Saved folder not found")
         try await mount(2)
         try await until { model.progress.previewsSent == 2 }
-        #expect(model.processing && model.cameraStatus == "DCIM accessible in Files")
+        #expect(model.processing && model.cameraStatus == "DCIM accessible")
         #expect(model.copy.safeToUnplug && model.copy.copied == 1 && model.copy.knownShots == 1)
         #expect(service.jobs.count == 2 && service.previews == [0, 0])
         service.onStatus = { _ in PhotoStatus(stage: .rejected) }
@@ -905,6 +1020,9 @@ private final class Server: PhotoService {
     var formats = [String]()
     var previews = [Int]()
     var rawPaths = [String]()
+    var rawActive = 0
+    var peakRawUploads = 0
+    var rawCompleted = Set<UUID>()
     var offline = false
     var dropPreview = false
     var dropRaw = false
@@ -912,6 +1030,9 @@ private final class Server: PhotoService {
     var brokenJPEG = false
     var onBegin: (() -> Void)?
     var onStatus: ((UUID) -> PhotoStatus)?
+    var onKeep: ((UUID, Int) -> PhotoStatus)?
+    var onRaw: ((UUID) async throws -> Void)?
+    var onDownload: ((String) async throws -> Void)?
     var onReceipt: (() async throws -> Void)?
 
     func begin(job: UUID, formats: [String]) async throws -> PhotoStatus {
@@ -925,6 +1046,7 @@ private final class Server: PhotoService {
 
     func keep(job: UUID, pick: Int) async throws -> PhotoStatus {
         events.append("keep\(pick)")
+        if let onKeep { return onKeep(job, pick) }
         guard job == jobs.first, formats.indices.contains(pick),
               let choice = choices.first(where: { $0.pick == pick }) else { throw PhotoServiceError.invalidResponse }
         if offline { throw URLError(.notConnectedToInternet) }
@@ -963,12 +1085,19 @@ private final class Server: PhotoService {
     func uploadRAW(_ url: URL, path: String) async throws {
         events.append("raw")
         rawPaths.append(path)
-        if choices.isEmpty { #expect(try Data(contentsOf: url) == Data(repeating: 42, count: 123)) }
+        rawActive += 1
+        peakRawUploads = max(peakRawUploads, rawActive)
+        defer { rawActive -= 1 }
+        if choices.isEmpty && onKeep == nil { #expect(try Data(contentsOf: url) == Data(repeating: 42, count: 123)) }
+        let id = try #require(UUID(uuidString: String(path.split(separator: "/")[1])))
+        try await onRaw?(id)
         if dropRaw { throw URLError(.timedOut) }
+        rawCompleted.insert(id)
     }
 
     func download(path: String, to: URL) async throws {
         events.append("download")
+        try await onDownload?(path)
         if brokenJPEG { try Data("bad".utf8).write(to: to); return }
         let sample = try #require(Bundle.main.url(forResource: shortlist ? "Peaks" : "Sailboat", withExtension: "jpg"))
         try FileManager.default.copyItem(at: sample, to: to)

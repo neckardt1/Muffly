@@ -38,6 +38,7 @@ final class CameraFolder {
     private(set) var saveFailed = false
     private(set) var availability: Availability = .unchecked
     private(set) var checkingSince: Date?
+    private(set) var failureDetail: String?
     private(set) var lastChecked: Date?
     private(set) var checkCount = 0
     var name: String? { saved?.name }
@@ -78,6 +79,7 @@ final class CameraFolder {
         lastChecked = nil
         checkCount = 0
         availability = .unchecked
+        failureDetail = nil
     }
 
     /// Probe the folder itself, never its contents. A missing drive is normal between shoots.
@@ -91,6 +93,7 @@ final class CameraFolder {
         do {
             let result = try await Self.resolve(saved)
             guard generation == version, !Task.isCancelled else { return nil }
+            failureDetail = nil
             recordCheck(.available)
             if let refreshed = result.refreshed { store(refreshed) }
             guard !consumed else { return nil }
@@ -98,6 +101,8 @@ final class CameraFolder {
             return result.url
         } catch {
             guard generation == version, !Task.isCancelled else { return nil }
+            let detail = error as NSError
+            failureDetail = detail.localizedDescription + " (" + detail.domain + " " + String(detail.code) + ")"
             recordCheck(.failure(error))
             consumed = false
             return nil
