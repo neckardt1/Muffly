@@ -1,5 +1,5 @@
 with next as (
- select owner_id,id from photos.jobs j
+ select owner_id,id,stage in ('selecting','developing') as retry from photos.jobs j
  where (until_at is null or until_at<now()) and (
    (stage='previews' and cardinality(photos.missing(j))=0)
    or (stage='need_raw' and exists(select 1 from storage.objects where bucket_id='photos'
@@ -11,7 +11,8 @@ with next as (
  update photos.jobs j set ticket=gen_random_uuid(),until_at=now()+interval '30 minutes',
    stage=case stage when 'previews' then 'selecting' when 'need_raw' then 'developing' else stage end
  from next n where n.owner_id=j.owner_id and n.id=j.id
- returning j.ticket,j.stage,photos.prefix(j) as prefix,photos.raw_path(j) as raw,
+ returning j.ticket,j.stage,n.retry,extract(epoch from now()-j.created)::integer as age_s,
+           photos.prefix(j) as prefix,photos.raw_path(j) as raw,
            j.choices is not null as ranked,cardinality(j.formats) as count,
            coalesce((select p.shortlist from photos.jobs p
                      where p.owner_id=j.owner_id and p.id=j.source_job),j.shortlist) as shortlist

@@ -67,8 +67,15 @@ test("private bursts require previews, restrict RAWs to the pick and isolate wor
   assert.deepEqual((await rpc(a,"begin",formats)).missing,[1]);
   assert.equal(await claim(),undefined);
   await put(a,"preview/1.jpg");
+  const queueSQL=execFileSync("python3",["-B","-c","import report; print(report.QUEUE)"],
+    {cwd:new URL("../photos/",import.meta.url),encoding:"utf8"});
+  const queue=async ()=>(await db.query(queueSQL)).rows[0].json_build_object;
+  assert.equal((await queue())["ready for shortlist"],1);
   const first=await claim();
   assert.equal(first.stage,"selecting");
+  assert.equal(first.retry,false);
+  assert.ok(first.age_s>=0);
+  assert.equal((await queue())["active shortlist"],1);
   assert.equal(await claim(),undefined);
   const read="select name from storage.objects";
   assert.equal((await worker(first.ticket,read)).length,2);
@@ -199,7 +206,14 @@ develop.ask=ask
 with tempfile.TemporaryDirectory() as folder:
     worker.process(job,Path(folder))
 `],{cwd:new URL("../photos/",import.meta.url),input:JSON.stringify([job,decision,delivered]),encoding:"utf8"});
+    const progress=sql.split(";")[0];
+    assert.match(progress,/until_at=now\(\)\+interval '30 minutes'/);
+    await db.query("update photos.jobs set until_at=now()+interval '5 seconds' where ticket=$1",[job.ticket]);
+    await db.exec(progress);
+    assert.equal((await db.query("select until_at>now()+interval '29 minutes' as fresh from photos.jobs where ticket=$1",[job.ticket])).rows[0].fresh,true);
+    assert.equal(await claim(),undefined);
     await db.exec(sql);
+    assert.equal((await db.query(progress)).rows.length,0,"The completed ticket cannot renew");
   };
   const cleanJob = async () => {
     const clean=await claim();
@@ -228,8 +242,20 @@ with tempfile.TemporaryDirectory() as folder:
     id=candidates[pick].job;
     assert.equal(child.raw,a+"/"+id+"/raw/0."+frames[pick]);
     await put(a,"raw/0."+frames[pick]);
-    const edit=await claim();
+    assert.equal((await queue())["ready for edit"],1);
+    let edit=await claim();
     assert.equal(edit.stage,"developing");
+    assert.equal(edit.retry,false);
+    if(pick===0) {
+      const stale=edit.ticket;
+      await db.query("update photos.jobs set until_at=now()-interval '1 second' where ticket=$1",[stale]);
+      assert.equal((await queue())["awaiting reclaim"],1);
+      edit=await claim();
+      assert.equal(edit.retry,true);
+      assert.notEqual(edit.ticket,stale);
+      assert.deepEqual(await worker(stale,read),[]);
+      assert.equal(await claim(),undefined);
+    }
     await worker(edit.ticket,insert,[edit.prefix+"result.jpg"]);
     await processJob(edit,decision,pick===2);
     const result=await rpc(a,"status");
@@ -276,11 +302,11 @@ for score,rounded,tenths in [(1,1,10),(8,8,80),(8.2,8,82),(8.5,9,85),(8.7,9,87),
 `],{cwd:new URL("../photos/",import.meta.url)});
 });
 
-test("two isolated jobs overlap preview reads and proof reviews but serialize RAW renders", () => {
+test("bounded jobs overlap preview reads and proof reviews but serialize RAW renders", () => {
   execFileSync("python3",["-B","-c",`
-import json, threading
+import json, threading, io, contextlib
 from pathlib import Path
-import worker, develop
+import worker, develop, report
 
 jobs = iter(['a','b','c','d','lost','bad'])
 active, folders, updates, uploads, reviews, renders = set(), set(), [], [], [], []
@@ -289,7 +315,7 @@ proofs = threading.Barrier(2,timeout=5)
 
 def db(sql):
     if sql == worker.CLAIM:
-        assert len(active) < 2
+        assert len(active) < worker.MAX_JOBS
         ticket = next(jobs,None)
         if not ticket: return ''
         active.add(ticket)
@@ -318,6 +344,9 @@ def run(cmd,**kwargs):
     folder = Path(cmd[0])
     if cmd[1]=='darktable-cli':
         assert develop.render_slot.locked()
+        assert ('--hq' in cmd)==(cmd[4]!='result.jpg')
+        if '--hq' in cmd: assert cmd[cmd.index('--hq')+1]=='false'
+        assert 'plugins/imageio/format/jpeg/quality=95' in cmd
         ticket = (folder/cmd[2]).read_text()[0]
         renders.append(ticket)
         (folder/cmd[4]).write_text(ticket*256)
@@ -335,10 +364,94 @@ def ask(folder,pictures,*args):
 
 worker.db, worker.storage = db, storage
 develop.sandbox, develop.subprocess.run, develop.ask = lambda folder: [str(folder)], run, ask
-worker.drain()
+logs = io.StringIO()
+with contextlib.redirect_stdout(logs):
+    worker.drain()
+events = [json.loads(line[6:]) for line in logs.getvalue().splitlines()]
+assert len({e['attempt'] for e in events})==6
+assert sum(e['phase']=='darktable_export' for e in events)==2
+assert sum(e['phase']=='jpeg_upload' and e['bytes']==256 for e in events)==2
+assert all('wait_ms' in e for e in events if e['phase'].startswith(('darktable','codex')))
+assert all('ticket' not in e and 'prefix' not in e and 'path' not in e for e in events)
+summary = io.StringIO()
+with contextlib.redirect_stdout(summary):
+    report.summarize(logs.getvalue().splitlines(),5)
+assert '2 edits finished' in summary.getvalue() and 'darktable_export' in summary.getvalue()
 assert not active and sorted(reviews)==list('abcd')
 assert sorted(renders)==list('ccdd') and sorted(uploads)==list('cd')
 assert len(folders)==4 and not any(path.exists() for path in folders)
 assert sorted(updates)==[('a','ranked'),('b','ranked'),('bad','failed'),('c','ready'),('d','ready')]
 `],{cwd:new URL("../photos/",import.meta.url),timeout:20000});
+});
+
+test("three job slots cap Codex overlap and keep private material out of timing events", () => {
+  execFileSync("python3",["-B","-c",`
+import contextlib, io, json, subprocess, threading
+from concurrent.futures import ThreadPoolExecutor
+import worker, develop, metrics, report
+
+assert worker.MAX_JOBS==3
+ready=threading.Barrier(worker.MAX_JOBS)
+lock=threading.Lock()
+active=peak=0
+second=threading.Event()
+def ask(*args):
+    global active,peak
+    with lock:
+        active+=1
+        peak=max(peak,active)
+        if active==2: second.set()
+    try:
+        assert second.wait(timeout=3)
+        if args[0]==0: raise subprocess.CalledProcessError(1,'private-command',stderr="private-message rate_limit_exceeded")
+        return {"private-answer":True}
+    finally:
+        with lock:
+            active-=1
+
+def work(index):
+    try:
+        with metrics.attempt('edit',20,index==1):
+            ready.wait(timeout=3)
+            develop.decide('codex_final',index,['private-path'],'private-prompt',{})
+    except subprocess.CalledProcessError:
+        assert index==0
+
+develop.ask=ask
+output=io.StringIO()
+with contextlib.redirect_stdout(output), ThreadPoolExecutor(max_workers=worker.MAX_JOBS) as pool:
+    list(pool.map(work,range(worker.MAX_JOBS)))
+assert peak==2 and active==0
+events=[json.loads(line[6:]) for line in output.getvalue().splitlines()]
+assert len(events)==9 and 'private' not in output.getvalue()
+assert sum('error' in e for e in events if e['phase']=='codex_final')==1
+assert sum(e.get('retry',False) for e in events)==1
+assert max(e['concurrent'] for e in events if e['phase']=='edit')==3
+assert max(e['concurrent'] for e in events if e['phase']=='codex_final')==2
+summary=io.StringIO()
+with contextlib.redirect_stdout(summary):
+    report.summarize(output.getvalue().splitlines(),15)
+assert "rate_limit" in summary.getvalue() and 'private' not in summary.getvalue()
+
+# A partly full pool must recheck for new work even when two long jobs remain.
+sent=iter(['a','b','','c'])
+more=threading.Event()
+seen=[]
+def db(sql):
+    assert sql==worker.CLAIM
+    return next(sent,'')
+def handle(row):
+    seen.append(row)
+    if row=='c': more.set()
+    assert more.wait(timeout=3)
+original=worker.wait
+def wait(active,timeout,return_when):
+    if len(active)==2 and not more.is_set():
+        assert timeout==10
+        return set(),active
+    return original(active,timeout=timeout,return_when=return_when)
+worker.db,worker.run_job,worker.wait=db,handle,wait
+worker.drain()
+assert sorted(seen)==list('abc')
+`],{cwd:new URL("../photos/",import.meta.url),timeout:15000});
 });

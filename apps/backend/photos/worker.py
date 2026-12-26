@@ -9,7 +9,9 @@ import urllib.request
 from uuid import uuid4
 
 from develop import select, develop, judge
+from metrics import attempt, failure, timed
 
+MAX_JOBS = 3
 CONFIG = json.loads((Path(__file__).resolve().parents[1]/'supabase/functions/_shared/public-config.json').read_text())
 
 
@@ -42,11 +44,17 @@ def process(job, folder):
     def update(values, finish=False):
         if finish:
             values += ',ticket=null,until_at=null'
-        if not db(f"update photos.jobs set {values} where ticket='{ticket}' returning 1") and not finish:
+        if not db(f"update photos.jobs set {values} where ticket='{ticket}' and until_at>now() returning 1"):
             raise InterruptedError('Job cancelled')
 
     def progress(label):
-        update(f"detail='{label}'")
+        # Renew the current claim only at a stage boundary. A cancelled,
+        # expired or reassigned ticket can never extend its lease.
+        update(f"detail='{label}',until_at=now()+interval '30 minutes'")
+
+    def download_file(path, target, phase):
+        with timed(phase) as event:
+            event['bytes'] = target.write_bytes(storage(job,path))
 
     def paths():
         result = db(f"""select coalesce(json_agg(name),'[]') from storage.objects
@@ -57,9 +65,9 @@ def process(job, folder):
         if job['stage']=='selecting':
             progress('Shortlisting frames for editing' if job.get('shortlist') else 'Comparing previews')
             def download(i):
-                (folder/f'input-{i}.jpg').write_bytes(storage(job,prefix+f'preview/{i}.jpg'))
-            with ThreadPoolExecutor(max_workers=2) as previews:
-                list(previews.map(download,range(job['count'])))
+                return (folder/f'input-{i}.jpg').write_bytes(storage(job,prefix+f'preview/{i}.jpg'))
+            with timed('preview_download', count=job['count']) as event, ThreadPoolExecutor(max_workers=2) as previews:
+                event['bytes'] = sum(previews.map(download,range(job['count'])))
             if job['ranked']:
                 choices = select(folder,job['count'],ranked=True,shortlist=job.get('shortlist'))
                 for choice in choices:
@@ -76,16 +84,17 @@ def process(job, folder):
             if dest not in paths():
                 progress('Reading RAW')
                 raw = Path(job['raw']).name
-                (folder/raw).write_bytes(storage(job,job['raw']))
+                download_file(job['raw'], folder/raw, 'raw_download')
                 jpeg = develop(folder,raw,progress)
                 progress('Uploading JPEG')
-                storage(job,dest,'POST',jpeg.read_bytes())
+                with timed('jpeg_upload', bytes=jpeg.stat().st_size):
+                    storage(job,dest,'POST',jpeg.read_bytes())
             if job.get('shortlist'):
                 progress('Choosing from the finished edit')
                 # If a previous upload lost its response, use that exact export.
                 jpeg = folder/'result.jpg'
                 if not jpeg.exists():
-                    jpeg.write_bytes(storage(job,dest))
+                    download_file(dest, jpeg, 'jpeg_recovery')
                 verdict = judge(folder)
                 stage = 'rejected' if verdict['decision']=='reject' else 'ready'
                 update(f"stage='{stage}',verdict='{json.dumps(verdict)}',detail=null",True)
@@ -99,43 +108,51 @@ def process(job, folder):
                     raise RuntimeError('Cleanup incomplete')
             update('cleaned=true',True)
     except InterruptedError:
-        return
+        return 'cancelled'
     except Exception as error:
-        print(job['stage'],type(error).__name__,getattr(error,'code',''),flush=True)
         if job['stage'] in ('selecting','developing'):
-            update("stage='failed',detail='Photo processing failed. Retry or cancel.'",True)
+            try:
+                update("stage='failed',detail='Photo processing failed. Retry or cancel.'",True)
+            except InterruptedError:
+                return 'cancelled'
         # Retry failed cleanup after lease expiry without losing the saved state.
+        return failure(error)
 
 
 def run_job(row):
-    with TemporaryDirectory(prefix='photo-') as folder:
-        process(json.loads(row),Path(folder))
+    job = json.loads(row)
+    kind = {'selecting':'shortlist', 'developing':'edit'}.get(job['stage'], 'cleanup')
+    with attempt(kind, job.get('age_s'), job.get('retry',False)) as event:
+        with TemporaryDirectory(prefix='photo-') as folder:
+            error = process(job,Path(folder))
+            if error:
+                event['error'] = error
 
 
 def drain():
-    # Claim only when a slot is free. While one job runs, keep checking at the timer cadence.
+    # Only claimed work occupies a slot. Keep polling while any slot is free.
     active = set()
-    with ThreadPoolExecutor(max_workers=2) as jobs:
+    with ThreadPoolExecutor(max_workers=MAX_JOBS) as jobs:
         while True:
-            if len(active)<2 and (row := db(CLAIM)):
+            if len(active)<MAX_JOBS and (row := db(CLAIM)):
                 active.add(jobs.submit(run_job,row))
                 continue
             if not active:
                 return
-            done,active = wait(active,timeout=10 if len(active)==1 else None,return_when=FIRST_COMPLETED)
+            done,active = wait(active,timeout=10 if len(active)<MAX_JOBS else None,return_when=FIRST_COMPLETED)
             for job in done:
                 job.result()
 
 
-def main():
+def configure_database():
     cfg_path = Path.home()/'db-release-state'
     cfg = json.loads((cfg_path/'config.json').read_text())
     os.environ.update(PGHOST=cfg['host'],PGPORT=str(cfg['port']),PGDATABASE=cfg['database'],
         PGUSER=cfg['user'],PGPASSFILE=cfg['passfile'],PGSSLMODE='verify-full',
         PGSSLROOTCERT=str(cfg_path/'root.crt'))
-    drain()
 
 
 if __name__ == '__main__':
     os.umask(0o077)
-    main()
+    configure_database()
+    drain()

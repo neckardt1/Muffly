@@ -6,11 +6,19 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
-from threading import Lock
+from threading import BoundedSemaphore, Lock
+
+from metrics import timed
 
 
 # One full-size darktable pipeline already uses both VPS cores and over 1 GiB.
 render_slot = Lock()
+model_slots = BoundedSemaphore(2)
+
+
+def decide(phase, *args):
+    with timed(phase, model_slots):
+        return ask(*args)
 
 
 def sandbox(folder, vision=False):
@@ -55,7 +63,7 @@ def select(folder, count, ranked=False, shortlist=False):
             capture_output=True,check=True,timeout=20)
         pictures.append(dest)
     if shortlist:
-        picks = ask(folder,pictures,
+        picks = decide('codex_shortlist',folder,pictures,
             f'Which frames (0 through {count-1} in order) are worth a RAW edit and a second look? '
             'Include promising maybes, candid or funny moments. Skip obvious misses and redundant copies. '
             'Return only frame numbers. An empty list is fine.',
@@ -67,7 +75,7 @@ def select(folder, count, ranked=False, shortlist=False):
     if ranked:
         fields = dict(pick=dict(type='integer',enum=list(range(count))),
                       score=dict(type='integer',enum=list(range(1,11))),auto=dict(type='boolean'))
-        answer = ask(folder,pictures,
+        answer = decide('codex_shortlist',folder,pictures,
             f'Rank distinct keepers from this burst, best first. Frames are numbered 0 through {count-1} in order. '
             'A genuinely funny or candid moment can be as valuable as a flattering portrait. '
             'Keep the best of each distinct moment or vibe, avoiding near duplicates and accidental unflattering shots. '
@@ -77,7 +85,7 @@ def select(folder, count, ranked=False, shortlist=False):
                 required=list(fields),additionalProperties=False))})
         return validate_choices(answer['choices'],count)
 
-    answer = ask(folder,pictures,
+    answer = decide('codex_shortlist',folder,pictures,
         f'Choose one keeper from these {count} burst frames in attachment order, numbered 0 through {count-1}. '
         'Prefer expressive moments, sharp subject and eyes, good composition, natural exposure. '
         'Return -1 only if every frame is unusable. A single usable frame is a keeper.',
@@ -94,7 +102,7 @@ def judge(folder):
         '-limit','area','24MP','-limit','disk','128MiB','jpeg:result.jpg[0]','-auto-orient',
         '-thumbnail','1600x1600>','-strip','finished.jpg'],check=True,capture_output=True,timeout=45)
     options = ['save','review','reject']
-    verdict = ask(folder,['finished.jpg'],
+    verdict = decide('codex_final',folder,['finished.jpg'],
         'Judge this finished edit. Save confident keepers, leave worthwhile personal calls for review, '
         'and reject misses. Consider the moment as well as image quality. '
         'Score the finished edit from 1.0 to 10.0 in tenths, such as 8.7. Use a consistent scale '
@@ -144,8 +152,10 @@ def sidecar(ev, vibrance):
 
 def render(folder, raw, name, settings, full=False):
     (folder/'edit.xmp').write_text(sidecar(*settings))
-    size = [] if full else ['--width','1120','--height','1120']
-    with render_slot:
+    # Downsample early only for the 1120px working proofs. Full export keeps
+    # the original full-resolution pipeline and JPEG quality.
+    size = [] if full else ['--width','1120','--height','1120','--hq','false']
+    with timed('darktable_export' if full else 'darktable_proof', render_slot):
         subprocess.run(sandbox(folder)+['darktable-cli',raw,'edit.xmp',name,*size,'--core',
             '--disable-opencl','--library',':memory:','--conf','plugins/imageio/format/jpeg/quality=95'],
             check=True,capture_output=True,timeout=180)
@@ -161,7 +171,7 @@ def develop(folder, raw, progress):
         proof = f'proof-{step}.jpg'
         render(folder,raw,proof,settings)
         progress(f'Inspecting proof {step+1}')
-        answer = ask(folder,[proof],
+        answer = decide(f'codex_proof_{step+1}',folder,[proof],
             f'You are developing this RAW in darktable. The rendered proof uses {settings[0]} EV '
             f'and vibrance {settings[1]}. Choose ABSOLUTE exposure EV (-2 to 3) and vibrance (0 to 40) '
             'for a natural polished JPEG. Preserve highlights, skin tones, mood and detail. '
