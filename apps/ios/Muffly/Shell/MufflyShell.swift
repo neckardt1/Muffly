@@ -54,8 +54,9 @@ struct MufflyShell: View {
     @State private var replayingIntro = false
     private var account: PhotoAccount { camera.account }
     @State private var practice: PracticeStore?
-    @State private var offlineShelf: BookShelf?
-    @State private var listener: ListeningPlayer?
+    private let listening = ListeningSession.shared
+    private var offlineShelf: BookShelf? { listening.shelf?.api.active == true ? listening.shelf : nil }
+    private var listener: ListeningPlayer? { offlineShelf == nil ? nil : listening.player }
     @State private var camera = ImportModel.shared
     @State private var cameraOpened = false
     @State private var photoCommand: CameraImportView.Command?
@@ -241,9 +242,7 @@ struct MufflyShell: View {
             bookManagementOpened = false
             if screen == .practice { center(.habits) }
             if screen == .bookManagement { center(.books) }
-            listener?.close()
-            listener = nil
-            if offlineShelf?.api.owner != account.userID { offlineShelf = nil }
+            listening.discardInactive()
             pages.removeAll()
             data = CommandData()
             unavailable = false
@@ -260,10 +259,9 @@ struct MufflyShell: View {
             }
         }
         .task(id: phase == .active ? account.userID : nil) {
-            guard phase == .active, let owner = account.userID else { return }
-            let shelf = library(owner)
+            guard phase == .active, let shelf = listening.library(account) else { return }
             while !Task.isCancelled && shelf.api.active {
-                await shelf.refresh()
+                await shelf.refresh(periodic: true)
                 if !Task.isCancelled { shelf.startBulk() }
                 try? await Task.sleep(for: .seconds(30))
             }
@@ -558,8 +556,7 @@ struct MufflyShell: View {
         case .books:
             if let shelf = offlineShelf {
                 ContinueBooks(shelf: shelf) { book in
-                    let player = listener ?? ListeningPlayer(shelf: shelf)
-                    listener = player
+                    guard shelf.api.active, let player = listening.listen(account) else { return }
                     player.resume(book)
                     enterWork(.books)
                 }
@@ -818,20 +815,11 @@ struct MufflyShell: View {
         Task { await session.open(selected, new: id == nil) }
     }
 
-    private func library(_ owner: UUID) -> BookShelf {
-        if let shelf = offlineShelf, shelf.api.owner == owner { return shelf }
-        let shelf = BookShelf(api: AccountAPI(account: account, owner: owner))
-        offlineShelf = shelf
-        return shelf
-    }
-
     private func listen(_ slug: String? = nil) {
-        guard let owner = account.userID else {
+        guard let player = listening.listen(account) else {
             navigate(slug.map(MufflyLink.book) ?? .module(.books))
             return
         }
-        let player = listener ?? ListeningPlayer(shelf: library(owner))
-        listener = player
         enterWork(.books)
         if let slug { player.select(slug) } else { player.browsing = true }
     }
