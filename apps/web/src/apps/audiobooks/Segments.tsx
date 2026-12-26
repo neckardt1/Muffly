@@ -3,16 +3,17 @@ import { chapters } from "./chapters";
 import { ChapterNav } from "./ChapterNav";
 import { useEffect, useRef, useState } from "react";
 import { pairs, bulkAllowed, downloaded, segmentAudio, type Book } from "./library";
-import { clock, bookProgress } from "./Audiobooks";
+import { clock, bookProgress, type Transport } from "./Audiobooks";
 
-const status = { queued:"Preparing more", ready:"2h buffer ready", complete:"Complete",
+const status = { queued:"Preparing more", ready:"Narration available", complete:"Complete",
   credits:"Generation paused · add OpenRouter credit", paused:"Generation paused" };
 
 type Props = { auto:boolean; user:string; book:Book; resume:number; speed:number; rate:(n:number)=>void;
   catchUp:(position:number, seek:(time:number)=>void)=>React.ReactNode;
+  transport:(state:Transport)=>void; latestPosition:()=>Promise<number>;
   save:(position:number,played:boolean,flush?:boolean)=>void; jump?:{seconds:number} };
 
-export function Segments({ auto,user, book, resume, speed, rate, save, jump, catchUp }:Props) {
+export function Segments({ auto,user, book, resume, speed, rate, save, jump, catchUp, transport, latestPosition }:Props) {
   const edition = book.edition!;
   const trial = edition.trial;
   const [busy,setBusy] = useState(false);
@@ -32,8 +33,15 @@ export function Segments({ auto,user, book, resume, speed, rate, save, jump, cat
   let total = 0;
   const starts = parts.map(part => { const start = total; total += part.seconds; return start; });
   const locate = (time:number) => Math.max(0,starts.findLastIndex(start => start <= time));
-  const [target,setTarget] = useState({index:locate(resume),time:resume,play:auto});
+  const partial = edition.status!=="complete";
+  const [target,setTarget] = useState<{index:number;time:number;play:boolean;log?:boolean;blob?:Blob}>(
+    {index:locate(resume),time:resume,play:auto && !(partial && resume>=total)});
   const [position,setPosition] = useState(resume);
+  const [frontier,setFrontier] = useState(auto && partial && resume>=total);
+  const [moving,setMoving] = useState(false);
+  const moveId = useRef(0);
+  const [undo,setUndo] = useState<number>();
+  const [resolving,setResolving] = useState(false);
   const [cached,setCached] = useState(new Set<number>());
 
   const [playing,setPlaying] = useState(false);
@@ -56,35 +64,81 @@ export function Segments({ auto,user, book, resume, speed, rate, save, jump, cat
   latest.current = {speed,save};
 
   function checkpoint(el:HTMLAudioElement,flush=true) {
-    if (!el.duration || el.seeking) return;
+    if (!el.duration || el.seeking || !part) return;
     const time = offset + (el.ended ? part.seconds : Math.min(el.currentTime,part.seconds));
     latest.current.save(time,el.currentTime-playingFrom.current >= 0.5,flush);
     last.current = Date.now();
     playingFrom.current = el.currentTime;
   }
 
-  function seek(time:number, play=playing, log=true) {
+  async function seek(time:number, play=playing || frontier, log=true, remember=false) {
+    if (!parts.length) return false;
     const next = Math.min(total,Math.max(0,time));
     const i = locate(next);
-    if (!navigator.onLine && !cached.has(i)) { setError("Download this section online first."); return; }
+    const id = ++moveId.current;
+    setMoving(false);
     const el = audio.current!;
-    if (i === index && el.duration) {
-      el.currentTime = next-offset;
-      playingFrom.current = el.currentTime;
-    } else {
-      switching.current = true;
-      setTarget({index:i,time:next,play});
+    const previous = position;
+    setError("");
+    if (!navigator.onLine && !cached.has(i)) {
+      setError("This section isn’t saved offline. Your place is unchanged.");
+      return false;
     }
-    setPosition(next);
-    if (log) save(next,false);
+    if (next >= total) {
+      // The end of a generated prefix is a waiting point, never an instruction
+      // to restart. Seeking there cannot advance the renderer's heard target.
+      switching.current = true;
+      el.pause();
+      setPosition(next);
+      setPlaying(false);
+      setFrontier(play && partial);
+      if (log) save(next,false);
+      setUndo(remember?previous:undefined);
+      setTarget({index:i,time:next,play:false});
+      return true;
+    }
+    if (i === index && available && el.duration) {
+      el.currentTime = Math.min(el.duration, next-offset);
+      playingFrom.current = el.currentTime;
+      setPosition(next);
+      setFrontier(false);
+      if (log) save(next,false);
+      setUndo(remember?previous:undefined);
+      if (play && el.paused) void el.play().catch(()=>setError("Tap Play to continue."));
+      return true;
+    }
+    // Fetch the intended file BEFORE changing the active position or media.
+    // A missing/slow/offline destination can't erase the last playable place.
+    setMoving(true);
+    try {
+      const blob = await segmentAudio(user,book,i);
+      if (!mounted.current || id!==moveId.current) return false;
+      if (!el.paused && !el.ended) checkpoint(el);
+      switching.current = true;
+      setFrontier(false);
+      setUndo(remember?previous:undefined);
+      setTarget({index:i,time:next,play,log,blob});
+      return true;
+    } catch {
+      if (mounted.current && id===moveId.current) setError("Section unavailable. Your place is unchanged.");
+      return false;
+    } finally { if (mounted.current && id===moveId.current) setMoving(false); }
   }
 
   useEffect(() => {
-    if (jump && part) seek(jump.seconds);
+    if (jump && part) void seek(jump.seconds);
   },[jump]);
   useEffect(() => {
-    if (part && audio.current?.paused && Math.abs(resume-position)>0.5) seek(resume,false,false);
+    if (part && available && !playing && !moving && !resolving && !frontier &&
+        audio.current?.paused && Math.abs(resume-position)>0.5) void seek(resume,false,false);
   },[resume]);
+  useEffect(() => {
+    if (!frontier) return;
+    if (position < total) {
+      setFrontier(false);
+      setTarget({index:locate(position),time:position,play:true});
+    } else if (!partial) setFrontier(false);
+  },[frontier,total,partial]);
   useEffect(() => {
     const el = audio.current!;
     if (el) el.playbackRate = speed/100;
@@ -94,10 +148,9 @@ export function Segments({ auto,user, book, resume, speed, rate, save, jump, cat
     if (!part) return;
     const el = audio.current!;
     let active = true, url = "";
-    switching.current = false;
+    switching.current = true;
     setAvailable(false);
     setWaiting(false);
-    setError("");
     setPlaying(false);
     // Other chapters may still be available when the resume file is missing.
     if (!navigator.onLine) void downloaded(user,book).then(setCached).catch(()=>{});
@@ -106,22 +159,32 @@ export function Segments({ auto,user, book, resume, speed, rate, save, jump, cat
     document.addEventListener("visibilitychange",background);
     window.addEventListener("pagehide",hide);
     void (async()=>{
-      if (!target.play && !bulkAllowed(user)) {
+      if (target.time>=total && total>0) return;
+      if (!target.blob && !target.play && !bulkAllowed(user)) {
         const local = await downloaded(user,book);
         if (!active) return;
         setCached(local);
         if (!local.has(index)) { setWaiting(true); return; }
       }
-      const blob = await segmentAudio(user,book,index,!target.play && bulkAllowed(user));
+      const blob = target.blob ?? await segmentAudio(user,book,index,!target.play && bulkAllowed(user));
       if (!active) return;
       url = URL.createObjectURL(blob);
-      el.src = url;
       el.onloadedmetadata = () => {
         el.playbackRate = latest.current.speed/100;
         playingFrom.current = el.currentTime = Math.max(0,Math.min(el.duration,target.time-offset));
+        const reached = offset + playingFrom.current;
+        setPosition(reached);
+        switching.current=false;
         setAvailable(true);
+        setWaiting(false);
+        setError("");
+        if (target.log) latest.current.save(reached,false);
         if (target.play) void el.play().catch(()=>setError("Tap Play to continue."));
       };
+      el.onerror = () => {
+        if (active) {setAvailable(false);setWaiting(true);setError("Audio couldn’t be decoded. Your place is unchanged.");}
+      };
+      el.src = url;
       setCached(await downloaded(user,book));
     })().catch(()=>{ if (active) {setWaiting(true);setError("Part unavailable. Check connection or storage.");} });
     return () => {
@@ -129,6 +192,7 @@ export function Segments({ auto,user, book, resume, speed, rate, save, jump, cat
       document.removeEventListener("visibilitychange",background);
       window.removeEventListener("pagehide",hide);
       el.onloadedmetadata = null;
+      el.onerror = null;
       if (!switching.current && !el.paused && !el.ended) checkpoint(el);
       el.pause();
       el.removeAttribute("src");
@@ -137,10 +201,12 @@ export function Segments({ auto,user, book, resume, speed, rate, save, jump, cat
   },[target,!!part]);
 
   useEffect(() => {
-    const retry = () => { if (!available && part) setTarget(t => ({...t})); };
+    const retry = () => {
+      if (!available && part && position<total) setTarget({index:locate(position),time:position,play:target.play && !frontier});
+    };
     window.addEventListener("online",retry);
     return () => window.removeEventListener("online",retry);
-  },[available,part]);
+  },[available,part,position,total,target.play,frontier]);
   // Only existing segments in this playing edition; this never requests narration.
   const minute = Math.floor(position/60);
   useEffect(() => {
@@ -157,12 +223,64 @@ export function Segments({ auto,user, book, resume, speed, rate, save, jump, cat
   useEffect(()=>{
     const saved = (event:Event) => {
       const item = (event as CustomEvent).detail;
-      if (item.user===user && item.slug===book.slug) setCached(old=>new Set(old).add(item.index));
+      if (item.user===user && item.slug===book.slug) {
+        setCached(old=>{
+          if (item.index<0 && !item.size) return new Set<number>();
+          const next=new Set(old);
+          if (item.size) next.add(item.index); else next.delete(item.index);
+          return next;
+        });
+      }
     };
     window.addEventListener("audio-saved",saved);
     return ()=>window.removeEventListener("audio-saved",saved);
   },[book.slug,user]);
 
+  async function toggle() {
+    if (frontier) { setFrontier(false); return; }
+    if (moving || resolving || (!available && !waiting && target.play && part)) {
+      ++moveId.current;
+      setMoving(false);
+      setResolving(false);
+      audio.current?.pause();
+      if (!available) setTarget({index:locate(position),time:position,play:false});
+      return;
+    }
+    if (playing) {
+      audio.current!.pause();
+      return;
+    }
+    if (partial && position>=total) {
+      setError("");
+      setFrontier(true);
+      window.dispatchEvent(new Event("focus"));
+      return;
+    }
+    if (!partial && total>0 && position>=total) {
+      await seek(0,true);
+      return;
+    }
+    if (waiting) {
+      setTarget({index:locate(position),time:position,play:true});
+      return;
+    }
+    // Current-device bookmark stays authoritative once an explicit seek has
+    // landed. A fresh server bookmark is useful before resuming a paused device.
+    if (navigator.onLine && available) {
+      const id=++moveId.current;
+      setResolving(true);
+      const latest=await latestPosition();
+      if (!mounted.current || id!==moveId.current) return;
+      setResolving(false);
+      if (Math.abs(latest-position)>0.5) { await seek(latest,true,false); return; }
+    }
+    if (index!==locate(position) || audio.current?.ended) { await seek(position,true,false); return; }
+    if (available) void audio.current!.play().catch(()=>setError("Tap Play to continue."));
+    else setTarget({...target,time:position,play:true});
+  }
+
+  const active = playing || frontier || moving || resolving || (!available && !waiting && target.play && !!part);
+  useEffect(()=>{transport({toggle,active});});
   const list = chapters(parts);
   const current = list.findLast(c=>c.start<=position) ?? list[0];
   async function downloadRange(from:number,to:number) {
@@ -177,30 +295,47 @@ export function Segments({ auto,user, book, resume, speed, rate, save, jump, cat
     finally { setSaving(false); }
   }
 
+  let offline=0;
+  for (let i=locate(position); i<parts.length && cached.has(i); i++) {
+    offline=Math.max(0,starts[i]+parts[i].seconds-position);
+  }
   return <>
     <small>{bookProgress(book,position,speed).text}</small>
-    <small>{clock(total)} ready · {status[edition.status]}</small>
+    <small>{clock(offline*100/speed)} offline ahead · {clock(Math.max(0,total-position)*100/speed)} generated ahead</small>
+    <small>{status[edition.status]}</small>
+    {frontier && <p role="status">Waiting for more narration · Will continue when ready</p>}
+    {!part && partial && <button className="primary" onClick={toggle}>{frontier?"Pause waiting":"Continue when ready"}</button>}
+    <audio ref={audio}
+      onPlay={()=>{setPlaying(true);last.current=Date.now();}}
+      onPause={e=>{setPlaying(false);if (part && !switching.current && !e.currentTarget.ended) checkpoint(e.currentTarget);}}
+      onTimeUpdate={e=>{
+        const el=e.currentTarget;
+        if (!part || !el.duration || !available || switching.current) return;
+        setPosition(offset+Math.min(el.currentTime,part.seconds));
+        if (!el.paused && Date.now()-last.current>10000) checkpoint(el,false);
+      }}
+      onEnded={e=>{
+        if (!part || switching.current) return;
+        checkpoint(e.currentTarget);
+        setPosition(offset+part.seconds);
+        if (moving) { setPlaying(false); return; }
+        if (parts[index+1]) {
+          void seek(starts[index+1],true,false);
+        }
+        else {
+          setPlaying(false);
+          setPosition(total);
+          setFrontier(partial);
+        }
+      }}/>
     {part && <>
-      <audio ref={audio} key={index}
-        onPlay={()=>{setPlaying(true);last.current=Date.now();}}
-        onPause={e=>{setPlaying(false);if (!switching.current && !e.currentTarget.ended) checkpoint(e.currentTarget);}}
-        onTimeUpdate={e=>{
-          const el=e.currentTarget;
-          if (!el.duration) return;
-          setPosition(offset+Math.min(el.currentTime,part.seconds));
-          if (!el.paused && Date.now()-last.current>10000) checkpoint(el,false);
-        }}
-        onEnded={e=>{
-          checkpoint(e.currentTarget);
-          if (parts[index+1]) seek(starts[index+1],true,false);
-          else setPlaying(false);
-        }}/>
       <ChapterNav time={position} seek={seek} list={list}
         saved={c=>starts.every((t,i)=>t>=c.end || t+parts[i].seconds<=c.start || cached.has(i))}>
       <div className="transport">
         <button aria-label="Back 15 seconds" onClick={()=>seek(position-15)}>−15</button>
-        <button className="primary" disabled={!available && !waiting} onClick={()=>waiting ? setTarget({...target,time:position,play:true}) : playing ? audio.current!.pause() :
-          void audio.current!.play().catch(()=>setError("Unable to play."))}>{playing?"Pause":"Play"}</button>
+        <button className="primary" onClick={()=>void toggle()}>
+          {frontier?"Pause waiting":active?"Pause":!partial && position>=total?"Replay":"Play"}
+        </button>
         <button aria-label="Forward 30 seconds" onClick={()=>seek(position+30)}>+30</button>
       </div>
       <div className="transport">
@@ -208,7 +343,8 @@ export function Segments({ auto,user, book, resume, speed, rate, save, jump, cat
         <strong>{(speed/100).toFixed(2)}×</strong>
         <button aria-label="Faster" disabled={speed>=300} onClick={()=>rate(speed+5)}>+</button>
       </div>
-      {catchUp(position,seek)}
+      {catchUp(position,time=>void seek(time,playing || frontier,true,true))}
+      {undo!==undefined && <button onClick={()=>void seek(undo)}>Undo catch-up</button>}
       <details>
         <summary>{saving?"Downloading…":"Download now"}</summary>
         <small>Uses your current connection. Only saves existing audio.</small>
@@ -235,6 +371,7 @@ export function Segments({ auto,user, book, resume, speed, rate, save, jump, cat
       {part?.model && (revealed===index ? <p>{part.model}</p> :
         <button onClick={()=>reveal(index)}>Reveal current section’s model</button>)}
     </details>}
-    {error && <button onClick={()=>setTarget({...target,time:position})}>{error} Retry</button>}
+    {error && <p role="status">{error}</p>}
+    {error && waiting && <button onClick={()=>setTarget({index:locate(position),time:position,play:false})}>Retry</button>}
   </>;
 }

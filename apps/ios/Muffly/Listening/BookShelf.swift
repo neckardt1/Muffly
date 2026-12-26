@@ -22,6 +22,7 @@ final class BookShelf {
     var message: String?
     private let network = AudioNetwork()
     private(set) var wifi = false
+    private(set) var online = true
     private(set) var cellular: Bool
     var canSave: Bool { automatic && (wifi || cellular) }
     var priority: (slug: String, index: Int)?
@@ -37,6 +38,7 @@ final class BookShelf {
     private var transfers: [URL: Task<URL, Error>] = [:]
     private(set) var offlineStatus = ""
     private(set) var automatic: Bool
+    private(set) var excluded: Set<String>
     private(set) var savedCounts: [String: Int] = [:]
     private var bytes: [String: Int64] = [:]
 
@@ -54,6 +56,20 @@ final class BookShelf {
     func duration(_ seconds: Double, for book: Book) {
         logs[book.slug, default: ListeningLog()].fileDuration = seconds
         persist(book)
+    }
+
+    func offlineAhead(_ book: Book, position: Double) -> Double {
+        if book.edition == nil {
+            return cached(book, 0) ? max(0,(logs[book.slug]?.fileDuration ?? 0)-position) : 0
+        }
+        return book.offlineAhead(at: position) { sizes[book.slug]?[$0] != nil }
+    }
+
+    func includeInAutoSave(_ book: Book, _ include: Bool) {
+        if include { excluded.remove(book.slug) } else { excluded.insert(book.slug) }
+        UserDefaults.standard.set(Array(excluded), forKey: "Listening.excluded." + api.id)
+        stopBulk()
+        if include { startBulk() }
     }
 
     func storage(_ slug: String? = nil) -> String {
@@ -100,12 +116,17 @@ final class BookShelf {
         rates = ListeningRates(choices: UserDefaults.standard.dictionary(forKey: "Listening.rates." + api.id) as? [String:Int] ?? [:],
                                fallback: UserDefaults.standard.integer(forKey: "Listening.speed." + api.id))
         cellular = UserDefaults.standard.bool(forKey: "Listening.cellular." + api.id)
+        excluded = Set(UserDefaults.standard.stringArray(forKey: "Listening.excluded." + api.id) ?? [])
         automatic = UserDefaults.standard.object(forKey: "Listening.auto." + api.id) as? Bool ?? true
         root = URL.applicationSupportDirectory.appending(path: "Listening/" + api.id)
         books = (try? JSONDecoder().decode([Book].self, from: Data(contentsOf: root.appending(path: "library.json")))) ?? []
         network.monitor.pathUpdateHandler = { [weak self] path in
             let local = path.status == .satisfied && (path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet))
-            Task { @MainActor [weak self] in self?.wifi = local }
+            let connected = path.status == .satisfied
+            Task { @MainActor [weak self] in
+                self?.wifi = local
+                self?.online = connected
+            }
         }
         network.monitor.start(queue: DispatchQueue(label: "Muffly.AudioNetwork"))
         indexing = Task { await indexFiles() }
@@ -203,7 +224,7 @@ final class BookShelf {
     func stopBulk() { bulk?.cancel() }
 
     private func saveReadyAudio() async {
-        let editions = books.filter { $0.edition != nil }
+        let editions = books.filter { $0.edition != nil && !excluded.contains($0.slug) }
         let total = editions.reduce(0) { $0 + $1.count }
         var missing = editions.flatMap { book in
             (0..<book.count).filter { sizes[book.slug]?[$0] == nil }.map { (book, $0) }
@@ -326,10 +347,10 @@ final class BookShelf {
     func removeDownloads(_ book: Book) {
         if book.edition != nil {
             stopBulk()
-            autoSave(false)
+            includeInAutoSave(book, false)
             for (file, task) in transfers where file.deletingLastPathComponent().path == folder(book).path { task.cancel() }
             savedCounts[book.slug] = 0
-            offlineStatus = "Auto-save paused"
+            offlineStatus = "Auto-save off for this book"
         }
         sizes[book.slug] = nil
         updateSize(book.slug)
@@ -350,7 +371,15 @@ final class BookShelf {
 
     private var syncedAt = [String: Date]()
     private var resync = Set<String>()
-    func sync(_ book: Book) async {
+    func sync(_ book: Book, fresh: Bool = false) async {
+        // An explicit resume waits for an in-flight sync rather than taking its
+        // stale cache as a successful refresh. The caller has its own deadline.
+        if fresh {
+            while syncing.contains(book.slug) && !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(30))
+            }
+            if Task.isCancelled { return }
+        }
         guard syncing.insert(book.slug).inserted else { resync.insert(book.slug); return }
         defer {
             syncing.remove(book.slug)
@@ -359,7 +388,7 @@ final class BookShelf {
             }
         }
         let batch = logs[book.slug]?.pending ?? []
-        if batch.isEmpty, let last = syncedAt[book.slug], Date().timeIntervalSince(last) < 20 { return }
+        if !fresh, batch.isEmpty, let last = syncedAt[book.slug], Date().timeIntervalSince(last) < 20 { return }
         let entries: [[String: Any]] = batch.map { ["at_ms": $0.at_ms, "seconds": $0.seconds] }
         do {
             let history = try await api.rpc("audiobook_sync", ["p_user": api.id, "p_slug": book.slug, "p_entries": entries])
@@ -372,6 +401,6 @@ final class BookShelf {
             logs[book.slug, default: ListeningLog()].acknowledge(batch, with: saved)
             syncedAt[book.slug] = Date()
             persist(book)
-        } catch { message = "Listening log offline. Changes will retry." }
+        } catch { if !Task.isCancelled { message = "Listening log offline. Changes will retry." } }
     }
 }

@@ -142,8 +142,8 @@ export async function checkMuffly(origin, remote) {
     await page.getByText("Listen log").click();
     await page.context().setOffline(true);
     await slider.click({position:{x:240,y:22}});
-    await page.waitForFunction(()=>document.querySelector(".books audio[src]")?.currentTime > 10);
-    assert.ok(Number(await slider.inputValue()) > 90);
+    await page.waitForFunction(()=>Number(document.querySelector('.books input[type="range"]')?.value)>90 &&
+      document.querySelector(".books audio[src]")?.currentTime > 10);
     await page.getByRole("button",{name:"Next ›"}).click();
     await page.getByRole("heading",{name:"Tides"}).waitFor();
     assert.equal(await slider.getAttribute("max"),"204");
@@ -249,6 +249,7 @@ export async function checkMuffly(origin, remote) {
     await page.getByRole("button",{name:/‹ Library/}).click();
     await bar.getByText("Pause").click();
     await bar.getByText("Resume").click();
+    await page.waitForFunction(()=>!window.sameMedia.paused);
     await page.locator(".book").filter({hasText:"Cellular edition"}).click();
     assert.ok(await page.evaluate(()=>!window.sameMedia.paused));
     await page.getByRole("button",{name:"Play Cellular edition"}).click();
@@ -277,6 +278,86 @@ export async function checkMuffly(origin, remote) {
     assert.equal(await page.getByText(/elevenlabs/).count(),0);
     await page.getByText("Reveal current section’s model").click();
     await page.getByText("elevenlabs/eleven-v4").waitFor();
+
+    // Start with a stale on-device position and a newer server bookmark near
+    // the progressive frontier. Continue must not play the stale beginning.
+    await open("/sites/");
+    const end=sample.segments.reduce((n,p)=>n+p.seconds,0);
+    rows.audiobook_sync=[{listener:owner,label:"You",seconds:end-0.8,at_ms:Date.now()}];
+    await page.evaluate(({remote,owner,book})=>{
+      const key="books:"+remote+":"+owner+":"+book;
+      for (const k of Object.keys(localStorage)) if(k.startsWith(key+":queued:")) localStorage.removeItem(k);
+      localStorage.setItem(key,JSON.stringify([{listener:owner,label:"You",seconds:5,at_ms:1,played:true}]));
+    },{remote,owner,book});
+    await open("/audiobooks/?book="+book);
+    await page.getByRole("button",{name:"Play",exact:true}).click();
+    await page.getByText("Waiting for more narration · Will continue when ready",{exact:true}).waitFor();
+    assert.ok(rows.audiobook_sync.some(e=>e.seconds>=end-0.1));
+    assert.ok(!rows.audiobook_sync.some(e=>e.seconds===0));
+
+    async function appendCached(title) {
+      const i=sample.segments.length;
+      sample.segments.push({title,seconds:180,paths:["frontier"+i]});
+      await page.evaluate(async ({remote,owner,book,i})=>{
+        const wave=new Uint8Array(44+180*8000).fill(128), view=new DataView(wave.buffer);
+        const write=(offset,str)=>wave.set([...str].map(c=>c.charCodeAt(0)),offset);
+        for (const [offset,str] of [[0,"RIFF"],[8,"WAVEfmt "],[36,"data"]]) write(offset,str);
+        for (const [offset,n] of [[4,wave.length-8],[16,16],[24,8000],[28,8000],[40,wave.length-44]]) view.setUint32(offset,n,true);
+        for (const [offset,n] of [[20,1],[22,1],[32,1],[34,8]]) view.setUint16(offset,n,true);
+        const cache=await caches.open("books:"+remote+":"+owner);
+        await cache.put("/offline-audio/"+book+"/"+i,new Response(wave,{headers:{"Content-Type":"audio/wav"}}));
+      },{remote,owner,book,i});
+      await page.evaluate(()=>window.dispatchEvent(new Event("focus")));
+    }
+    await appendCached("Afterword");
+    await page.getByRole("heading",{name:"Afterword",exact:true}).waitFor();
+    await page.waitForFunction(()=>{
+      const el=document.querySelector(".books audio[src]");
+      return el && !el.paused && el.currentTime<5;
+    });
+    await page.evaluate(()=>{const el=document.querySelector(".books audio[src]");el.currentTime=179.8;});
+    await page.getByText("Waiting for more narration · Will continue when ready",{exact:true}).waitFor();
+    await page.getByRole("button",{name:"Pause waiting",exact:true}).click();
+    await appendCached("Epilogue");
+    await page.getByRole("heading",{name:"Epilogue",exact:true}).waitFor();
+    assert.ok(await page.locator(".books audio").evaluate(el=>el.paused));
+    await page.getByRole("button",{name:"Play",exact:true}).click();
+    await page.waitForFunction(()=>{
+      const el=document.querySelector(".books audio[src]");
+      return el && !el.paused && el.currentTime<5;
+    });
+    await page.getByRole("button",{name:"Pause",exact:true}).click();
+
+    // An ungenerated/unavailable target is not a new position. Leave the TOC
+    // open so the listener can select an actually cached section.
+    sample.segments.push({title:"Appendix Missing",seconds:180,paths:["unavailable"]});
+    await page.evaluate(()=>window.dispatchEvent(new Event("focus")));
+    await page.getByRole("button",{name:/Contents/}).click();
+    await page.getByRole("button",{name:/Appendix Missing/}).waitFor();
+    await page.context().setOffline(true);
+    await page.getByRole("button",{name:/Appendix Missing/}).click();
+    await page.getByText("This section isn’t saved offline. Your place is unchanged.",{exact:true}).waitFor();
+    await page.getByRole("heading",{name:"Contents"}).waitFor();
+    const max=await page.evaluate(({remote,owner,book})=>{
+      const key="books:"+remote+":"+owner+":"+book;
+      return Math.max(...Object.keys(localStorage).filter(k=>k.startsWith(key+":queued:"))
+        .map(k=>JSON.parse(localStorage.getItem(k)).seconds),0);
+    },{remote,owner,book});
+    assert.ok(max<end+360);
+    await page.context().setOffline(false);
+
+    // The native shell's management-only web view must never mount a second
+    // playback engine or trigger automatic audio downloads.
+    const storageBefore=fetched.length;
+    await open("/audiobooks/?manage=1");
+    await page.getByRole("heading",{name:"Manage Audiobooks"}).waitFor();
+    assert.equal(await page.locator("audio").count(),0);
+    await page.getByRole("button",{name:"Synthetic book",exact:true}).click();
+    await page.getByRole("heading",{name:"Synthetic book",exact:true}).waitFor();
+    assert.ok(page.url().includes("manage=1"));
+    assert.equal(await page.locator("audio").count(),0);
+    assert.equal(fetched.length,storageBefore);
+
     await open("/sites/");
     await page.getByRole("link", { name: "My site" }).click();
     const frame = page.frameLocator("iframe");

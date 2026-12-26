@@ -19,15 +19,15 @@ export function clock(n: number) {
 export function bookProgress(book:Book,position:number,speed:number,duration=0) {
   const total = book.edition ? book.edition.segments.reduce((n,s)=>n+s.seconds,0) : duration;
   const partial = !!book.edition && book.edition.status!=="complete";
-  if (!total) return {text:partial?"Queued":clock(position)+" · Duration unknown",finished:partial};
+  if (!total) return {text:partial?"Queued":clock(position)+" · Duration unknown",finished:false};
   const estimate = book.edition?.estimated_seconds;
   if (partial && estimate && estimate>Math.max(position,total)) {
     const minutes = Math.max(5,Math.round((estimate-position)*100/speed/300)*5);
     const duration = minutes>=60 ? Math.floor(minutes/60)+"h "+minutes%60+"m" : minutes+"m";
     return {text:"≈"+duration+" left in book at "+(speed/100).toFixed(2)+"× · "+
-      clock(Math.ceil(Math.max(0,total-position)*100/speed))+" ready",finished:position>=total};
+      clock(Math.ceil(Math.max(0,total-position)*100/speed))+" ready",finished:false};
   }
-  if (position>=total) return {text:partial?"Caught up · More pending":"100% · Finished",finished:true};
+  if (position>=total) return {text:partial?"Caught up · More pending":"100% · Finished",finished:!partial};
   const start = partial ? clock(position)+" in" : Math.floor(position/total*100)+"%";
   return {text:start+" · "+clock(Math.ceil((total-position)*100/speed))+
     (partial?" ready":" left")+" at "+(speed/100).toFixed(2)+"×",finished:false};
@@ -40,7 +40,9 @@ function bookSpeed(user:string,slug:string) {
   return choices[slug] ?? (values.length ? 5*Math.round(values.reduce((a,b)=>a+b,0)/values.length/5) : read<number>(key+":speed",100));
 }
 
-function Player({user, book,auto}: {user: string; book: Book; auto:boolean}) {
+export type Transport = {active:boolean;toggle:()=>void};
+
+function Player({user, book,auto,transport}: {user: string; book: Book; auto:boolean;transport:(state:Transport)=>void}) {
   const ref = useRef<HTMLAudioElement>(null);
   const speedKey = shelf(user) + ":rates";
   const [speed, setSpeed] = useState(() => bookSpeed(user,book.slug));
@@ -55,6 +57,31 @@ function Player({user, book,auto}: {user: string; book: Book; auto:boolean}) {
   const [jump,setJump] = useState<{seconds:number}>();
   const last = useRef(0);
   const mine = log.find(item => item.listener === user)?.seconds ?? 0;
+  const [initialResume,setInitialResume] = useState(mine);
+  const [resumeReady,setResumeReady] = useState(!navigator.onLine);
+  const lastSync=useRef(0);
+  async function latestPosition() {
+    // A slow network can't block Continue indefinitely. A late sync may update
+    // the local history, but must not move the active player mid-listen.
+    if (navigator.onLine && Date.now()-lastSync.current>2000) {
+      let timeout:number|undefined;
+      await Promise.race([
+        sync(user,book.slug).then(()=>{lastSync.current=Date.now();},()=>{}),
+        new Promise<void>(resolve=>{timeout=window.setTimeout(resolve,1200);})
+      ]);
+      clearTimeout(timeout);
+    }
+    const latest=historyFor(user,book.slug);
+    setLog(latest);
+    return latest.find(item=>item.listener===user)?.seconds??0;
+  }
+  useEffect(()=>{
+    let current=true;
+    void latestPosition().then(seconds=>{
+      if (current) {setInitialResume(seconds);setResumeReady(true);}
+    });
+    return ()=>{current=false;};
+  },[user,book.slug]);
   const others = log.filter((item,i) => item.listener !== user && log.findIndex(x => x.listener === item.listener) === i);
 
   function catchUp(position:number, seekTo:(seconds:number)=>void) {
@@ -67,6 +94,7 @@ function Player({user, book,auto}: {user: string; book: Book; auto:boolean}) {
   function update() {
     setLog(historyFor(user,book.slug));
     if (navigator.onLine) void sync(user,book.slug).then(() => {
+      lastSync.current=Date.now();
       setLog(historyFor(user,book.slug));
       setMessage(m => m === "Waiting to sync" ? "" : m);
     }, () => setMessage("Waiting to sync"));
@@ -81,16 +109,15 @@ function Player({user, book,auto}: {user: string; book: Book; auto:boolean}) {
   useEffect(() => {
     let active = true, src = "";
     setUrl("");
-    if (book.edition) return;
+    if (book.edition || !resumeReady) return;
     void audio(user,book).then(blob => {
       if (active && blob) setUrl(src = URL.createObjectURL(blob));
     }, () => setMessage("Device storage unavailable."));
     return () => { active = false; if (src) URL.revokeObjectURL(src); };
-  }, [attempt,book.slug,user]);
+  }, [attempt,book.slug,user,resumeReady]);
   useEffect(() => {
-    update();
-    const el = ref.current!;
-    const hide = () => { if (!el.paused) save(el); };
+    const el = ref.current;
+    const hide = () => { if (el && !el.paused) save(el); };
     const background = () => { if (document.hidden) hide(); };
     document.addEventListener("visibilitychange",background);
     window.addEventListener("pagehide",hide);
@@ -103,12 +130,12 @@ function Player({user, book,auto}: {user: string; book: Book; auto:boolean}) {
       window.removeEventListener("focus",update);
       window.removeEventListener("online",update);
       clearInterval(interval);
-      if (!el.paused) { save(el); el.pause(); }
+      if (el && !el.paused) { save(el); el.pause(); }
     };
   }, [user,book.slug]);
   useEffect(() => {
-    const el = ref.current!;
-    if (el.paused && length && Math.abs(mine-el.currentTime) > 0.5) el.currentTime = Math.min(mine,length);
+    const el = ref.current;
+    if (el?.paused && length && Math.abs(mine-el.currentTime) > 0.5) el.currentTime = Math.min(mine,length);
   }, [mine,length]);
 
   async function get() {
@@ -126,7 +153,7 @@ function Player({user, book,auto}: {user: string; book: Book; auto:boolean}) {
     save(el,true,true);
   }
   function rate(next: number) {
-    ref.current!.playbackRate = next/100;
+    if (ref.current) ref.current.playbackRate = next/100;
     setSpeed(next);
     localStorage.setItem(speedKey,JSON.stringify({...read(speedKey,{}),[book.slug]:next}));
   }
@@ -138,14 +165,29 @@ function Player({user, book,auto}: {user: string; book: Book; auto:boolean}) {
     </button>;
   }
 
+  async function toggleLegacy() {
+    const el=ref.current;
+    if (!el || !length) return;
+    if (!el.paused) {el.pause();return;}
+    const latest=await latestPosition();
+    if (Math.abs(latest-el.currentTime)>0.5) el.currentTime=Math.min(length,latest);
+    if (el.currentTime>=length) el.currentTime=0;
+    playingFrom.current=el.currentTime;
+    void el.play().catch(()=>setMessage("Tap Play to continue."));
+  }
+  useEffect(()=>{
+    if (!book.edition) transport({toggle:()=>void toggleLegacy(),active:playing});
+  });
+
   return <article>
     <h2>{book.title}</h2>
-    <audio ref={ref} src={url || undefined} preload="metadata"
+    {!resumeReady && <p role="status">Finding your latest place…</p>}
+    {!book.edition && <audio ref={ref} src={url || undefined} preload="metadata"
       onLoadedMetadata={e => {
         const el = e.currentTarget;
         el.playbackRate = speed/100;
         setLength(el.duration);
-        playingFrom.current = el.currentTime = Math.min(mine,el.duration);
+        playingFrom.current = el.currentTime = Math.min(initialResume,el.duration);
         if (Number.isFinite(el.duration)) {
           try { localStorage.setItem(shelf(user)+":"+book.slug+":duration",JSON.stringify(el.duration)); } catch {}
         }
@@ -158,8 +200,9 @@ function Player({user, book,auto}: {user: string; book: Book; auto:boolean}) {
         const el = e.currentTarget;
         setTime(el.currentTime);
         if (!el.paused && Date.now()-last.current >= 10000) save(el,false);
-      }}/>
-    {book.edition ? <Segments auto={auto} user={user} book={book} speed={speed} rate={rate} resume={mine} jump={jump} catchUp={catchUp}
+      }}/>}
+    {book.edition ? resumeReady && <Segments auto={auto} user={user} book={book} speed={speed} rate={rate} resume={mine} jump={jump} catchUp={catchUp}
+       transport={transport} latestPosition={latestPosition}
       save={(time,played,flush=true) => {
         try { record(user,book.slug,time,played); if (flush) update(); }
         catch { setMessage("Storage full. Position couldn’t be saved."); }
@@ -168,8 +211,7 @@ function Player({user, book,auto}: {user: string; book: Book; auto:boolean}) {
       {length>0 && <ChapterNav time={time} seek={seek} list={chapters([{title:book.title,seconds:length}])}>
       <div className="transport">
         <button aria-label="Back 15 seconds" onClick={() => seek(time-15)}>−15</button>
-        <button className="primary" onClick={() => playing ? ref.current!.pause() :
-          void ref.current!.play().catch(() => setMessage("Playback failed."))}>{playing ? "Pause" : "Play"}</button>
+        <button className="primary" onClick={()=>void toggleLegacy()}>{playing ? "Pause" : "Play"}</button>
         <button aria-label="Forward 30 seconds" onClick={() => seek(time+30)}>+30</button>
       </div>
       <div className="transport">
@@ -181,7 +223,7 @@ function Player({user, book,auto}: {user: string; book: Book; auto:boolean}) {
       <details><summary>Saved offline</summary>
         <button disabled={playing} onClick={() => void removeAudio(user,book).then(() => setAttempt(n=>n+1))}>Remove download</button>
       </details>
-    </> : <button className="primary" disabled={progress !== undefined || !navigator.onLine} onClick={get}>
+    </> : resumeReady && <button className="primary" disabled={progress !== undefined || !navigator.onLine} onClick={get}>
       {progress === undefined ? "Download to listen" : progress + "%"}</button>}
     {message && <p role="status">{message}</p>}
     {!book.edition && length>0 && catchUp(time,seek)}
@@ -193,6 +235,8 @@ function Player({user, book,auto}: {user: string; book: Book; auto:boolean}) {
 function Library({ user }: {user: string}) {
   const [params,setParams] = useSearchParams();
   const key = shelf(user);
+  const manageOnly=params.get("manage")==="1";
+  function select(slug?:string) { setParams(manageOnly?{manage:"1",...(slug?{book:slug}:{})}:slug?{book:slug}:{}); }
   const [books,setBooks] = useState(() => read<Book[]>(key,[]));
   const [progress,setProgress] = useState<number>();
   const [status,setStatus] = useState("");
@@ -244,6 +288,7 @@ function Library({ user }: {user: string}) {
     let retry: number | undefined;
     let filling = false;
     async function fill() {
+      if (manageOnly) return;
       const editions = verified.filter(b=>b.edition);
       const total = editions.reduce((sum,b)=>sum+b.edition!.segments.length,0);
       if (!total) return;
@@ -280,10 +325,11 @@ function Library({ user }: {user: string}) {
     document.addEventListener("visibilitychange",start);
     window.addEventListener("online",start);
     return ()=>{active=false;clearTimeout(retry);document.removeEventListener("visibilitychange",start);window.removeEventListener("online",start);};
-  },[verified,automatic,cellular,connection,user,isCurrent]);
+  },[verified,automatic,cellular,connection,user,isCurrent,manageOnly]);
   const [session,setSession] = useState("");
   const [playing,setPlaying] = useState(false);
   const media = useRef<HTMLAudioElement|null>(null);
+  const transport = useRef<Transport|null>(null);
   const [auto,setAuto] = useState("");
   const [,redraw] = useState(0);
   const selected = books.find(b => b.slug === params.get("book"));
@@ -334,28 +380,31 @@ function Library({ user }: {user: string}) {
       if (!isCurrent()) return;
       localStorage.setItem(key,JSON.stringify(list));
       setBooks(list);
-      try { await saveAudio(user,book,file); }
-      catch { setStatus("Uploaded. Free space to save offline."); }
-      if (isCurrent()) setParams({book:book.slug});
+      if (!manageOnly) {
+        try { await saveAudio(user,book,file); }
+        catch { setStatus("Uploaded. Free space to save offline."); }
+      }
+      if (isCurrent()) select(book.slug);
     } catch { setStatus("Upload failed. Try an MP3 or M4A online."); }
     finally { setProgress(undefined); }
   }
 
   const current = books.find(b=>b.slug===session);
-  const deck = current ?? selected;
+  const deck = manageOnly ? undefined : current ?? selected;
   function choose(book:Book,play:boolean) {
     if (current && book.slug!==session && !play && playing) {
-      setParams({book:book.slug});
+      select(book.slug);
       return;
     }
     if (book.slug!==session) {
       media.current=null;
+      transport.current=null;
       setPlaying(false);
       setSession("");
     }
-    if (current && book.slug===session && play && media.current?.paused) void media.current.play().catch(()=>{});
+    if (current && book.slug===session && play && !transport.current?.active) transport.current?.toggle();
     setAuto(play ? book.slug : "");
-    setParams({book:book.slug});
+    select(book.slug);
   }
   const rows = selected ? [] : books.map(book=>{
     const mine = historyFor(user,book.slug).filter(e=>e.listener===user);
@@ -365,25 +414,47 @@ function Library({ user }: {user: string}) {
   });
   const recent = rows.filter(r=>r.stamp).sort((a,b)=>b.stamp-a.stamp).slice(0,3);
 
+  if (manageOnly) return <>
+    {status && <p role="status">{status}</p>}
+    {selected ? <>
+      <button onClick={()=>select()}>‹ Library</button>
+      <h2>{selected.title}</h2>
+      <p>{selected.household?"Shared household library":selected.owner_id===user?"Your book":"Shared with you"}</p>
+      {!selected.household && selected.owner_id===user && <SiteSharing slug={selected.slug} title={selected.title}/>}
+    </> : <>
+      <h1>Manage Audiobooks</h1>
+      {books.map(book=><button key={book.slug} className="book" onClick={()=>select(book.slug)}>{book.title}</button>)}
+      <label className="primary">{progress === undefined ? "＋ Add book" : "Uploading " + progress + "%"}
+        <input className="visually-hidden" type="file" accept=".mp3,.m4a,.m4b" disabled={progress !== undefined || !navigator.onLine}
+          onChange={e => { const file=e.target.files?.[0]; if(file) void add(file); e.target.value=""; }}/>
+      </label>
+    </>}
+  </>;
+
   return <>
     {status && <p role="status">{status}</p>}
-    {selected && <button onClick={() => setParams({})}>‹ Library</button>}
-    {current && selected?.slug!==session && media.current && <div className="now-playing">
-      <button onClick={()=>setParams({book:session})}>Now Playing · {current.title}</button>
-      <button onClick={()=>{
-        const el=media.current;
-        if (!el) return;
-        if (!el.paused) el.pause();
-        else void el.play().catch(()=>setParams({book:session}));
-      }}>{playing?"Pause":"Resume"}</button>
+    {selected && <button onClick={() => select()}>‹ Library</button>}
+    {current && selected?.slug!==session && transport.current && <div className="now-playing">
+      <button onClick={()=>select(session)}>Now Playing · {current.title}</button>
+      <button onClick={()=>transport.current?.toggle()}>{playing?"Pause":"Resume"}</button>
     </div>}
     {deck && <div key={deck.slug} hidden={selected?.slug!==deck.slug}
       onPlayCapture={e=>{media.current=e.target as HTMLAudioElement;setSession(deck.slug);setPlaying(true);}}
       onPauseCapture={e=>{if(e.target===media.current) setPlaying(false);}}>
       {usage && <small>{storageLabel(usage[deck.slug]??0)} on this device</small>}
-      <Player auto={auto===deck.slug} user={user} book={deck}/>
+      <Player auto={auto===deck.slug} user={user} book={deck} transport={state=>{
+        transport.current=state;
+        setPlaying(state.active);
+        if(state.active) setSession(deck.slug);
+      }}/>
     </div>}
-    {selected && deck!==selected && <button onClick={()=>choose(selected,true)}>Play {selected.title}</button>}
+    {selected && deck!==selected && <article>
+      <h2>{selected.title}</h2>
+      <small>{bookProgress(selected,historyFor(user,selected.slug).find(e=>e.listener===user)?.seconds??0,
+        bookSpeed(user,selected.slug),read(key+":"+selected.slug+":duration",0)).text}</small>
+      {usage && <small>{storageLabel(usage[selected.slug]??0)} on this device</small>}
+      <button className="primary" onClick={()=>choose(selected,true)}>Play {selected.title}</button>
+    </article>}
     {!selected && <>
       <h1>Audiobooks</h1>
       {usage && <strong>{storageLabel(books.reduce((n,b)=>n+(usage[b.slug]??0),0))} on this device</strong>}

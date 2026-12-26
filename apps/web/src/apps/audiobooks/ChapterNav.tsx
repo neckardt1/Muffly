@@ -3,7 +3,7 @@ import { type Chapter } from "./chapters";
 import { clock } from "./Audiobooks";
 
 export function ChapterNav({list,time,seek,saved,children}:{
-  children:ReactNode; list:Chapter[]; time:number; seek:(seconds:number)=>void; saved?:(chapter:Chapter)=>boolean
+  children:ReactNode; list:Chapter[]; time:number; seek:(seconds:number)=>void|boolean|Promise<boolean>; saved?:(chapter:Chapter)=>boolean
 }) {
   const [drag,setDrag] = useState<{index:number;seconds:number}>();
   const index = drag?.index ?? Math.max(0,list.findLastIndex(c=>c.start<=time));
@@ -43,8 +43,8 @@ export function ChapterNav({list,time,seek,saved,children}:{
         {rows.map((c,i)=><div key={c.start}>
           {c.part && c.part!==c.title && rows[i-1]?.part!==c.part && <h4>{c.part}</h4>}
           {group(c) && group(rows[i-1])!==group(c) && <strong>{group(c)}</strong>}
-          <button className="moment" aria-current={current===c ? "true":undefined} onClick={()=>{
-            seek(c.start); setOpen(false);
+          <button className="moment" aria-current={current===c ? "true":undefined} onClick={async()=>{
+            if (await seek(c.start)!==false) setOpen(false);
           }}>
             {label(c)} <small>{clock(c.end-c.start)}{saved?.(c)?" ✓":""}</small>
           </button>

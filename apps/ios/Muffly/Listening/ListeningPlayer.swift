@@ -7,11 +7,18 @@ final class ListeningPlayer {
     let shelf: BookShelf
     private let player = AVPlayer()
     private var targets: [(MPRemoteCommand, Any)] = []
+    private var loadedIndex: Int?
+    private var endObserver: NSObjectProtocol?
+    private var interruptionObserver: NSObjectProtocol?
+    private var routeObserver: NSObjectProtocol?
     private var loading: Task<Void, Never>?
     private var lastCheckpoint = 0.0
     private var generation = 0
     private var ahead: Task<Void, Never>?
     private var bufferedUntil = 0.0
+    private var bookmarkReady: Int?
+    private var refreshOnPlay = true
+    private var resumeAfterInterruption = false
     private(set) var slug: String?
     private(set) var position: Double = 0
     private(set) var index = 0 {
@@ -19,10 +26,13 @@ final class ListeningPlayer {
     }
     private(set) var playing = false
     private(set) var preparing = false
+    private(set) var waitingForNarration = false
+    var wantsPlayback: Bool { playing || preparing || waitingForNarration }
     var browsing = true
     var proposed: Book?
     private(set) var speed = 100
     private(set) var singleDuration = 0.0
+    private(set) var undoPosition: Double?
     var error: String?
     var book: Book? { shelf.books.first { $0.slug == slug } }
     var duration: Double { book?.edition == nil ? singleDuration : book?.duration ?? 0 }
@@ -33,10 +43,7 @@ final class ListeningPlayer {
     var currentChapter: ListeningChapter? { chapters.last { $0.start <= position } }
     var moments: [ListeningLog.Moment] { shelf.logs[slug ?? ""]?.moments ?? [] }
 
-    init(shelf: BookShelf) {
-        self.shelf = shelf
-
-    }
+    init(shelf: BookShelf) { self.shelf = shelf }
 
     private var selection: String?
 
@@ -54,13 +61,13 @@ final class ListeningPlayer {
     }
 
     func browse(_ book: Book) {
-        if (playing || preparing) && book.slug != slug { proposed = book }
+        if wantsPlayback && book.slug != slug { proposed = book }
         else { open(book) }
     }
 
     func resume(_ book: Book) {
         open(book)
-        if !playing && !preparing { play() }
+        if !wantsPlayback { play() }
     }
 
     func open(_ book: Book) {
@@ -70,16 +77,23 @@ final class ListeningPlayer {
         close()
         slug = book.slug
         speed = shelf.speed(book)
-        position = moments.first { $0.listener == shelf.api.owner }?.seconds ?? 0
-        index = book.locate(position)
-        lastCheckpoint = position
+        singleDuration = shelf.logs[book.slug]?.fileDuration ?? 0
+        useBookmark(book)
+        refreshOnPlay = true
+        let key = generation
         Task {
             await shelf.sync(book)
-            guard slug == book.slug, player.currentItem == nil, !preparing else { return }
-            position = moments.first { $0.listener == shelf.api.owner }?.seconds ?? 0
-            index = book.locate(position)
-            lastCheckpoint = position
+            guard generation == key, slug == book.slug, refreshOnPlay, !wantsPlayback else { return }
+            useBookmark(book)
         }
+    }
+
+    private func useBookmark(_ book: Book) {
+        let latest = moments.first { $0.listener == shelf.api.owner }?.seconds ?? 0
+        if abs(latest - position) > 0.5 { replaceItem(nil) }
+        position = max(0, latest)
+        index = book.locate(position)
+        lastCheckpoint = position
     }
 
     func close() {
@@ -88,16 +102,23 @@ final class ListeningPlayer {
         generation += 1
         loading?.cancel()
         preparing = false
-        player.replaceCurrentItem(with: nil)
+        replaceItem(nil)
         for (command, target) in targets { command.removeTarget(target) }
         if !targets.isEmpty {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
         targets = []
+        for observer in [interruptionObserver, routeObserver].compactMap({ $0 }) {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        interruptionObserver = nil
+        routeObserver = nil
         shelf.priority = nil
         slug = nil
+        position = 0
         singleDuration = 0
+        undoPosition = nil
         error = nil
     }
 
@@ -109,15 +130,68 @@ final class ListeningPlayer {
     }
 
     func play() {
-        guard let book, book.count > 0 else { return }
-        if duration > 0 && position >= duration { seek(0, autoplay: true); return }
-        if player.currentItem == nil { prepare(book, autoplay: true); return }
+        guard let book, !wantsPlayback else { return }
+        resumeAfterInterruption = false
+        error = nil
+        // Don't automatically jump to a delayed bookmark after playback begins.
+        // An explicit Continue gets a short opportunity to use another device's latest position.
+        if refreshOnPlay && shelf.online {
+            refreshOnPlay = false
+            generation += 1
+            let key = generation
+            preparing = true
+            let refresh = Task {
+                await shelf.sync(book, fresh: true)
+                if generation == key && !Task.isCancelled { bookmarkReady = key }
+            }
+            loading = Task {
+                defer { refresh.cancel() }
+                for _ in 0..<24 {
+                    if bookmarkReady == key { break }
+                    try? await Task.sleep(for: .milliseconds(50))
+                    if Task.isCancelled || generation != key { return }
+                }
+                guard generation == key, let current = self.book else { return }
+                // A prior in-flight sync may have updated the shelf while our
+                // refresh was queued. Take the newest known bookmark once,
+                // at the deadline, before actual playback starts.
+                useBookmark(current)
+                preparing = false
+                start(current, replayFinished: true)
+            }
+        } else {
+            refreshOnPlay = false
+            start(book, replayFinished: true)
+        }
+    }
+
+    private func start(_ book: Book, replayFinished: Bool = false) {
+        if book.atNarrationFrontier(position) {
+            waitingForNarration = true
+            publish()
+            return
+        }
+        guard book.count > 0 else { return }
+        if duration > 0 && position >= duration {
+            if replayFinished { seek(0, autoplay: true) }
+            return
+        }
+        let next = book.locate(position)
+        if player.currentItem == nil || loadedIndex != next {
+            prepare(book, at: position, autoplay: true)
+        } else { startLoaded(book) }
+    }
+
+    private func startLoaded(_ book: Book) {
         do {
             let audio = AVAudioSession.sharedInstance()
             try audio.setCategory(.playback, mode: .spokenAudio)
             try audio.setActive(true)
             if targets.isEmpty { installControls() }
             playing = true
+            waitingForNarration = false
+            preparing = false
+            refreshOnPlay = false
             error = nil
             player.playImmediately(atRate: Float(speed) / 100)
             publish()
@@ -137,89 +211,199 @@ final class ListeningPlayer {
 
     func flush() {
         guard let book else { return }
-        if playing { checkpoint() }
+        if playing { samplePosition(book); checkpoint() }
         if shelf.logs[book.slug]?.pending.isEmpty == false { Task { await shelf.sync(book) } }
     }
 
-    func pause() {
+    private func stopCurrent() {
         ahead?.cancel()
-        if preparing { generation += 1; loading?.cancel(); preparing = false }
-        guard playing else { return }
-        player.pause()
-        flush()
-        playing = false
+        if playing {
+            player.pause()
+            flush()
+            playing = false
+            publish()
+        }
+    }
+
+    func pause() {
+        resumeAfterInterruption = false
+        if wantsPlayback { refreshOnPlay = true }
+        waitingForNarration = false
+        if preparing { generation += 1; loading?.cancel(); preparing = false; replaceItem(nil) }
+        stopCurrent()
         publish()
     }
 
-    func seek(_ seconds: Double, autoplay: Bool? = nil) {
+    func catchUp(_ seconds: Double) {
+        seek(seconds, catchUp: true)
+    }
+
+    func undoCatchUp() {
+        guard let undoPosition else { return }
+        seek(undoPosition)
+    }
+
+    func seek(_ seconds: Double, autoplay: Bool? = nil, catchUp: Bool = false) {
         guard let book, book.count > 0, seconds.isFinite else { return }
-        let resume = autoplay ?? playing
-        pause()
-        position = max(0, min(seconds, duration > 0 ? duration : seconds))
-        lastCheckpoint = position
-        shelf.record(book, seconds: position, played: false)
-        let next = book.locate(position)
-        if index != next { player.replaceCurrentItem(with: nil) }
-        index = next
-        if player.currentItem != nil {
-            player.seek(to: CMTime(seconds: position - book.start(index), preferredTimescale: 600))
-            if resume { play() }
-        } else if resume { prepare(book, autoplay: true) }
-        publish()
+        let resume = autoplay ?? wantsPlayback
+        let destination = max(0, min(seconds, duration > 0 ? duration : seconds))
+        let next = book.locate(destination)
+        // A failed offline seek/catch-up must not change the bookmark, even if a
+        // different listener's latest position or the TOC is already known.
+        guard shelf.online || shelf.cached(book, next) else {
+            error = "This section isn’t saved offline. Your place is unchanged."
+            return
+        }
+        let previous = position
+        resumeAfterInterruption = false
+        refreshOnPlay = false
+        waitingForNarration = false
+        if preparing { generation += 1; loading?.cancel(); preparing = false; replaceItem(nil) }
+        stopCurrent()
+        if destination >= duration && duration > 0 {
+            replaceItem(nil)
+            commitPosition(book, destination, next, previous: catchUp ? previous : nil)
+            if resume && book.atNarrationFrontier(destination) { waitingForNarration = true }
+            publish()
+            return
+        }
+        prepare(book, at: destination, autoplay: resume, commitSeek: true,
+                undo: catchUp ? previous : nil, keepPlayingOnFailure: resume)
     }
 
-    private func prepare(_ book: Book, autoplay: Bool) {
+    private func commitPosition(_ book: Book, _ seconds: Double, _ next: Int, previous: Double?) {
+        position = seconds
+        index = next
+        lastCheckpoint = seconds
+        undoPosition = previous
+        shelf.record(book, seconds: seconds, played: false)
+    }
+
+    private func prepare(_ book: Book, at seconds: Double, autoplay: Bool,
+                         commitSeek: Bool = false, undo: Double? = nil, keepPlayingOnFailure: Bool = false) {
         generation += 1
         let key = generation
+        let next = book.locate(seconds)
         preparing = true
         error = nil
         loading = Task {
             defer { if key == generation { preparing = false } }
             do {
-                let url = try await shelf.download(book, index, urgent: true)
-                let asset = AVURLAsset(url: url)
-                let length = try await asset.load(.duration).seconds
-                guard generation == key, shelf.api.active, self.book != nil else { return }
-                guard length.isFinite && length > 0 else { throw URLError(.cannotDecodeContentData) }
-                if book.edition == nil { singleDuration = length; shelf.duration(length, for: book) }
-                let item = AVPlayerItem(asset: asset)
-                item.audioTimePitchAlgorithm = .timeDomain
-                player.replaceCurrentItem(with: item)
-                let local = min(length, max(0, position - book.start(index)))
-                await player.seek(to: CMTime(seconds: local, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+                let previousItem = player.currentItem
+                let previousIndex = loadedIndex
+                let item: AVPlayerItem
+                let length: Double
+                if let previousItem, next == loadedIndex, previousItem.duration.seconds.isFinite,
+                   previousItem.duration.seconds > 0, previousItem.status != .failed {
+                    item = previousItem
+                    length = item.duration.seconds
+                } else {
+                    let url = try await shelf.download(book, next, urgent: true)
+                    let asset = AVURLAsset(url: url)
+                    length = try await asset.load(.duration).seconds
+                    guard generation == key, shelf.api.active, self.book?.slug == book.slug else { return }
+                    guard length.isFinite && length > 0 else { throw URLError(.cannotDecodeContentData) }
+                    item = AVPlayerItem(asset: asset)
+                    item.audioTimePitchAlgorithm = .timeDomain
+                    replaceItem(item, index: next)
+                }
+                let local = min(length, max(0, seconds - book.start(next)))
+                let reached = await player.seek(to: CMTime(seconds: local, preferredTimescale: 600),
+                                                toleranceBefore: .zero, toleranceAfter: .zero)
                 guard generation == key, shelf.api.active else { return }
-                if autoplay { play() }
+                if !reached {
+                    replaceItem(previousItem, index: previousIndex)
+                    throw URLError(.cannotDecodeContentData)
+                }
+                if book.edition == nil { singleDuration = length; shelf.duration(length, for: book) }
+                if commitSeek { commitPosition(book, book.start(next) + local, next, previous: undo) }
+                else {
+                    index = next
+                    position = book.start(next) + local
+                    lastCheckpoint = position
+                }
+                preparing = false
+                if autoplay { startLoaded(book) }
+                else { publish() }
             } catch {
-                if generation == key { self.error = "Audio unavailable. Check storage or connection and retry." }
+                if generation == key {
+                    preparing = false
+                    if keepPlayingOnFailure && player.currentItem != nil { startLoaded(book) }
+                    self.error = shelf.online ? "Audio unavailable. Check storage or connection and retry." :
+                        "This section isn’t saved offline. Your place is unchanged."
+                }
             }
         }
     }
 
-    // Called once a second while the native player is mounted. It stays mounted
-    // across app switches. Seeking alone must never advance the generation target.
-    func tick() {
-        guard let book else { if slug != nil { close() }; return }
-        guard index < book.count || book.count == 0 else { close(); return }
-        guard book.count > 0, playing, !preparing, let item = player.currentItem else { return }
+    // Item-ended notification is the primary boundary transition, including
+    // when the phone is locked. The tick is a fallback/checkpoint, not the
+    // sole owner of transport state.
+    private func replaceItem(_ item: AVPlayerItem?, index: Int? = nil) {
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        endObserver = nil
+        loadedIndex = index
+        player.replaceCurrentItem(with: item)
+        if let item {
+            let identity = ObjectIdentifier(item)
+            endObserver = NotificationCenter.default.addObserver(
+                forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in self?.finishedItem(identity) }
+            }
+        }
+    }
+
+    private func finishedItem(_ identity: ObjectIdentifier) {
+        guard let book, playing, let item = player.currentItem, ObjectIdentifier(item) == identity else { return }
+        position = book.start(index) + (book.edition?.segments[index].seconds ?? singleDuration)
+        checkpoint()
+        playing = false
+        ahead?.cancel()
+        replaceItem(nil)
+        if index + 1 < book.count { prepare(book, at: position, autoplay: true) }
+        else {
+            waitingForNarration = book.atNarrationFrontier(position)
+            if shelf.logs[book.slug]?.pending.isEmpty == false { Task { await shelf.sync(book) } }
+            publish()
+        }
+    }
+
+    private func samplePosition(_ book: Book) {
         let time = player.currentTime().seconds
         if time.isFinite {
-            if book.edition != nil && position + 7140 >= bufferedUntil { buffer(book) }
             let old = position
             position = min(duration, book.start(index) + time)
             if chapters.contains(where: { old < $0.start && $0.start <= position }) { publish() }
         }
+    }
+
+    // Called while the native player is mounted across app switches.
+    func tick() {
+        guard let book else { if slug != nil { close() }; return }
+        guard index < book.count || book.count == 0 else { close(); return }
+        if waitingForNarration {
+            if !book.atNarrationFrontier(position) {
+                waitingForNarration = false
+                if position < duration { start(book) }
+                else { publish() }
+            }
+            return
+        }
+        guard book.count > 0, playing, !preparing, let item = player.currentItem else { return }
+        samplePosition(book)
+        if book.edition != nil && position + 7140 >= bufferedUntil { buffer(book) }
         if item.status == .failed {
             pause()
-            player.replaceCurrentItem(with: nil)
+            replaceItem(nil)
             error = "Playback failed. Try again."
         } else if player.timeControlStatus == .paused && item.status == .readyToPlay {
-            let finished = time >= item.duration.seconds - 0.15
-            if finished { position = book.start(index) + (book.edition?.segments[index].seconds ?? singleDuration) }
-            pause()
-            if finished && index + 1 < book.count {
-                index += 1
-                player.replaceCurrentItem(with: nil)
-                prepare(book, autoplay: true)
+            if player.currentTime().seconds >= item.duration.seconds - 0.15 {
+                finishedItem(ObjectIdentifier(item))
+            } else {
+                // Unknown output interruption. Never resume through the speaker
+                // just because the transport happened to stop.
+                stopCurrent()
             }
         } else if position - lastCheckpoint >= 10 { checkpoint(); publish() }
     }
@@ -242,6 +426,20 @@ final class ListeningPlayer {
         ]
     }
 
+    private func interruption(began: Bool, mayResume: Bool) {
+        if began {
+            let shouldResume = wantsPlayback
+            pause()
+            resumeAfterInterruption = shouldResume
+        } else if resumeAfterInterruption {
+            resumeAfterInterruption = false
+            if mayResume, let book {
+                refreshOnPlay = false
+                start(book)
+            }
+        }
+    }
+
     private func installControls() {
         let commands = MPRemoteCommandCenter.shared()
         commands.skipBackwardCommand.preferredIntervals = [15]
@@ -258,9 +456,28 @@ final class ListeningPlayer {
         }
         bind(commands.playCommand) { p, _ in p.play() }
         bind(commands.pauseCommand) { p, _ in p.pause() }
-        bind(commands.togglePlayPauseCommand) { p, _ in p.playing ? p.pause() : p.play() }
+        bind(commands.togglePlayPauseCommand) { p, _ in p.wantsPlayback ? p.pause() : p.play() }
         bind(commands.skipBackwardCommand) { p, _ in p.seek(p.position - 15) }
         bind(commands.skipForwardCommand) { p, _ in p.seek(p.position + 30) }
         bind(commands.changePlaybackPositionCommand) { p, seconds in if let seconds, let c = p.currentChapter { p.seek(min(c.end, c.start + seconds)) } }
+
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            let type = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let options = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            let began = type == AVAudioSession.InterruptionType.began.rawValue
+            let resume = AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume)
+            guard type != nil else { return }
+            Task { @MainActor in self?.interruption(began: began, mayResume: resume) }
+        }
+        routeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            if reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue {
+                Task { @MainActor in self?.pause() }
+            }
+        }
     }
 }
