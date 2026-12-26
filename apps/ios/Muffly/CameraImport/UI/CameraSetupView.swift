@@ -36,7 +36,7 @@ struct CameraSetupView: View {
                     Text("Shoot ARW or DNG. A matching JPEG helps when the embedded preview is small or missing. Standalone JPEGs are skipped.")
                     Text("Import activity shows average speed during file reads and the total copy time. Preview work overlaps those reads. The speed includes iPhone file writes.")
                     Text("Each burst covers up to three seconds and 20 shots. Codex sees small previews without camera metadata. Codex uses these only to shortlist frames worth editing. Muffly uploads those RAWs, including maybes, with their metadata.")
-                    Text("Codex scores the finished edits out of ten and chooses what to save, suggest or skip. Keep saves the edited JPEG immediately, even offline. Dismiss frees its local copy.")
+                    Text("Codex scores the finished edits out of ten. Muffly automatically saves at most one keeper per burst. You can compare other suggestions with the saved photo. Keep saves the edited JPEG even offline. Dismiss frees its local copy.")
                     Text("Muffly saves the returned JPEG with its capture date. After delivery or rejection the server clears the files. Your camera originals stay untouched.")
                 }
             }

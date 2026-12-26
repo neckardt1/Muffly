@@ -16,7 +16,10 @@ goes directly to cleanup. A ready child carries a `verdict` such as
 `{"decision":"review","score":9,"score_tenths":87}` (8.7/10). Display and sort by
 `score_tenths` when present. Older edits use the integer `score` out of ten. The
 rounded integer remains for installed clients that cannot decode decimal scores.
-Codex's decision is independent of the score. A `save` decision requires a successful Photos write.
+Codex's decision is independent of the score. New clients elect at most one worthy automatic
+keeper per burst from the finished scores. Other worthwhile edits become optional. A selected
+automatic keeper requires a successful Photos write, while optional edits require a durable local cache.
+Earlier clients retain their existing individual delivery behavior.
 For `review`, persist the full JPEG, display image and account-local suggestion before
 acknowledging delivery with `photo_action` and `saved`. Both paths checkpoint before the
 receipt. The importing phone can alert when the batch has reviewable edits. Keep and Dismiss run locally.
