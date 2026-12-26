@@ -29,7 +29,7 @@ export interface TaskSnapshot {
   tasks: Task[]; // Active tasks in accessible lists, including future tasks.
   focusDay: string; // Pacific day for which suppression was read.
   // Only the current user's choices, newest first.
-  focus: { taskId: string; state: "promoted" | "deprioritized" }[];
+  focus: { taskId: string; state: "promoted" | "deprioritized"; punted?: boolean }[];
 }
 
 export interface TaskActivity {

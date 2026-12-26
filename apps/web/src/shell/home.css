@@ -107,3 +107,23 @@
   font: 600 .9375rem/1.2 system-ui, sans-serif;
 }
 .guide-footer p { margin: 0; padding: .5rem 1rem; color: var(--warn); }
+/* The daily plan is a readable list, not a planning wizard. */
+.daily-home { padding: 1.5rem clamp(1rem,4vw,2rem) 3rem; }
+.daily-heading { display:flex; align-items:center; justify-content:space-between; border-bottom:1px solid var(--line); }
+.daily-heading h1 { font: 600 1.65rem/1.2 system-ui,sans-serif; margin-block: .5rem; }
+.daily-heading button,.daily-check { min-width:44px; min-height:44px; color:var(--muted); background:transparent; border:0; font-size:1.2rem; }
+.daily-home h2 { font:600 .95rem/1.3 system-ui,sans-serif; margin-top:1.5rem; color:var(--muted); }
+.daily-list { list-style:none; padding:0; margin:0; }
+.daily-action { position:relative; min-height:55px; display:flex; align-items:center; gap:.65rem; border-bottom:1px solid var(--line); }
+.daily-action a,.daily-practice a { flex:1; min-width:0; padding-block:.75rem; color:var(--ink); text-decoration:none; line-height:1.4; }
+.daily-action small,.daily-practice small { display:block; font-size:.8rem; color:var(--muted); margin-top:.2rem; }
+.daily-actions-menu { margin-left:auto; }
+.daily-actions-menu summary { display:grid; place-items:center; cursor:pointer; width:44px; height:44px; color:var(--muted); }
+.daily-actions-menu summary::marker { content:""; }
+.daily-actions-menu > div { position:absolute; right:0; top:100%; z-index:5; background:var(--paper); border:1px solid var(--line); border-radius:.5rem; min-width:10rem; }
+.daily-actions-menu button { display:block; width:100%; text-align:left; min-height:44px; padding:.5rem .75rem; background:transparent; color:var(--ink); border:0; }
+.daily-status { color:var(--muted); font-size:.9rem; margin-block: .8rem; }
+.daily-practice { display:flex; align-items:center; gap:.75rem; border-bottom:1px solid var(--line); }
+.daily-practice button,.daily-status button { color:var(--muted); background:transparent; border:0; min-height:44px; text-decoration:underline; }
+.daily-nav { display:flex; flex-wrap:wrap; gap:1rem; margin-top:1.5rem; }
+.daily-nav a { display:grid; align-items:center; color:var(--muted); min-height:44px; font-size:.9rem; }

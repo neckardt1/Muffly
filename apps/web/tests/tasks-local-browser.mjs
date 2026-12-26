@@ -122,49 +122,41 @@ async function checkHomeWidget(account, listId) {
   }
   const home = () => page.getByRole("link", { name: "Home", exact: true }).click();
   await home();
-  await button(page, "Pick tasks").click();
-  const focus = page.getByRole("region", { name: "Focus", exact: true });
-  for (const name of names) {
-    await swipe(page, name, 1);
-    await title(focus, name).waitFor();
-  }
-  const ordered = await focus.locator(".tasks-title").allTextContents();
-  assert.deepEqual(ordered.slice(0, 4), names.toReversed());
-  await button(page, "Done").click();
-  await page.waitForURL(url => !url.pathname.endsWith("/tasks/"));
+  await page.getByRole("link",{name:"All tasks",exact:true}).click();
+  const focus=page.getByRole("region",{name:"Focus",exact:true});
+  for (const name of names) { await swipe(page,name,1); await title(focus,name).waitFor(); }
   await home();
-  await title(page, names[3]).waitFor();
-  assert.deepEqual(await page.locator(".tasks-title").allTextContents(), ordered.slice(0, 3));
-  await page.reload();
-  await title(page, names[3]).click();
-  const editor = page.getByRole("dialog", { name: "Edit task" });
-  const revised = names[3] + " edited";
-  await editor.getByLabel("Title", { exact: true }).fill(revised);
-  await button(editor, "Save changes").click();
-  await title(page, revised).waitFor();
-  await page.getByRole("checkbox", { name: "Complete " + revised, exact: true }).click();
-  await title(page, names[0]).waitFor();
-  assert.deepEqual(await page.locator(".tasks-title").allTextContents(), ordered.slice(1, 4));
-  await checkBottomAction(page, button(page, "Undo"), { right: true });
-  await button(page, "Undo").click();
-  await title(page, revised).waitFor();
-  await page.getByRole("checkbox", { name: "Complete " + revised, exact: true }).click();
-  await title(page, names[0]).waitFor();
-  await swipe(page, names[1], -1);
-  await button(page.getByRole("region", { name: "Reschedule " + names[1] }), "Tomorrow").click();
-  await page.getByRole("link", { name: "All tasks", exact: true }).click();
-  await title(focus, names[1]).waitFor();
-  assert.equal((await account.read()).tasks.find(t => t.title === names[1]).plannedDate, shiftDate(today, 1));
+  const picks=page.locator(".daily-list").first();
+  await picks.getByRole("link",{name:names[3],exact:true}).waitFor();
+  assert.deepEqual(await picks.getByRole("link").allTextContents(),names.toReversed().slice(0,3));
+  await picks.getByRole("link",{name:names[3],exact:true}).click();
+  const editor=page.getByRole("dialog",{name:"Edit task"});
+  const revised=names[3]+" edited";
+  await editor.getByLabel("Title",{exact:true}).fill(revised);
+  await button(editor,"Save changes").click();
   await home();
-  for (const index of [2, 1, 0]) {
-    await page.getByRole("checkbox", { name: "Complete " + names[index], exact: true }).click();
-    await title(page, names[index]).waitFor({ state: "hidden" });
+  await page.getByRole("button",{name:"Complete "+revised,exact:true}).click();
+  await page.getByRole("button",{name:"Undo last change",exact:true}).waitFor();
+  await page.getByRole("button",{name:"Complete "+names[0],exact:true}).waitFor();
+  await page.getByRole("button",{name:"Undo last change",exact:true}).click();
+  await page.getByRole("button",{name:"Complete "+revised,exact:true}).waitFor();
+  await page.getByRole("button",{name:"Complete "+revised,exact:true}).click();
+  await page.getByRole("link",{name:"All tasks",exact:true}).click();
+  await title(focus,names[1]).waitFor();
+  await swipe(page,names[1],-1);
+  await button(page.getByRole("region",{name:"Reschedule "+names[1]}),"Tomorrow").click();
+  await title(focus,names[1]).waitFor({state:"hidden"});
+  assert.equal((await account.read()).tasks.find(t=>t.title===names[1]).plannedDate,shiftDate(today,1));
+  await home();
+  assert.equal(await page.getByRole("button",{name:"Complete "+names[1],exact:true}).count(),0);
+  for (const name of [names[2],names[0]]) {
+    await page.getByRole("button",{name:"Complete "+name,exact:true}).click();
+    await page.getByRole("button",{name:"Complete "+name,exact:true}).waitFor({state:"hidden"});
   }
-  assert(!(await account.read()).tasks.some(t => names.includes(t.title) || t.title === revised));
-  await button(page, "Apps").click();
-  await page.getByRole("dialog", { name: "Apps" }).getByRole("link", { name: "Tasks", exact: true }).click();
-  await page.getByRole("heading", { name: "Today", exact: true }).waitFor();
-  console.log("Home kept Today’s Focus order, edited and rescheduled real tasks, and promoted the fourth row into view after completion.");
+  const punted=(await account.read()).tasks.find(t=>t.title===names[1]);
+  assert((await account.rpc("complete",{p_task:punted.id,p_version:punted.version})).ok);
+  console.log("Unprepared Home showed persistent picks, live completion and undo, and omitted a punted pick.");
+
 }
 
 try {

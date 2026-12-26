@@ -31,6 +31,11 @@ test('device registration, reminders and photo readiness stay with the current a
   assert.deepEqual(await pending('08:30'),[]);
   await db.query("insert into flashcards_private.cards(owner_id,front,back,due_at) values($1,'Test','Test',now()-interval '2 days')",[a]);
   assert.deepEqual(await pending('07:30'),[]);
+  assert.deepEqual(await pending('08:30'),[], 'due cards alone are not a notification');
+  const round=randomUUID();
+  await db.query('insert into flashcards_private.practice_rounds(owner_id,round_id) values($1,$2)',[a,round]);
+  await db.query('insert into muffly_daily.days(owner_id,day) values($1,flashcards_private.study_day(now()))',[a]);
+  await db.query("insert into muffly_daily.actions(owner_id,day,kind,target) values($1,flashcards_private.study_day(now()),'practice',$2)",[a,round]);
   assert.deepEqual(await pending('08:30'),['habits']);
   await db.exec("update muffly_push.devices set reminded=flashcards_private.study_day(now())");
   assert.deepEqual(await pending('08:30'),[]);

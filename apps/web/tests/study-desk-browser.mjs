@@ -254,6 +254,14 @@ export async function checkStudyDesk(db, browser, origin, remote) {
       ),
       day
     );
+    const today = (await rpc(db,owner,'daily_home'))[0].daily_home;
+    assert.equal(today.practice.status,'skipped');
+    assert.deepEqual(new Set((await home(owner)).rounds.map(r=>r.id)),new Set([guide.id,manual.id]));
+    // Skipping suppresses today's prompt, but the original set reopens at the saved card.
+    await page.goto(origin + '/recall/?set=' + guide.id);
+    await page.getByRole('heading', { name: 'Fixture prompt 4' }).waitFor();
+    // End only the guided fixture before testing the independent set's release.
+    await rpc(db,owner,'recall_release_study_set',{p_id:guide.id});
     assert.deepEqual((await home(owner)).rounds.map(r=>r.id), [manual.id]);
     assert.equal((await home(owner)).recalls,5);
     assert.equal((await home(owner)).guided_finished_at,null);

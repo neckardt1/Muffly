@@ -15,14 +15,16 @@ export function useAppView(home: string) {
   const allowed = home === "today"
     ? /^(inbox|upcoming|completed|browse)$/
     : /^(browse|(guided|study)\/[a-f0-9-]{36})$/;
-  const initial = hint && allowed.test(hint) ? hint : home;
+  const set = home === "home" ? params.get("set") : null;
+  const initial = set && /^[a-f0-9-]{36}$/i.test(set) ? "set/" + set : hint && allowed.test(hint) ? hint : home;
   const entry = location.state?.appView;
   const view: string = user && entry?.owner === user.id && entry.document === performance.timeOrigin ? entry.name : initial;
 
   function choose(name: string) {
     const { pathname, search, hash } = location;
     if (inMuffly) params.delete("view");
-    void navigate({ pathname, search: inMuffly ? params.toString() : search, hash }, {
+    params.delete("set");
+    void navigate({ pathname, search: params.toString(), hash }, {
       state: name === home ? null : { appView: { owner: user?.id, document: performance.timeOrigin, name } },
       replace: name === view,
     });
