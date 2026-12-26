@@ -91,6 +91,14 @@ final class PracticeStore {
         try save(next)
     }
 
+    func skipToday() async -> Bool {
+        guard !busy else { return false }
+        do {
+            try await api.rpc("daily_practice_skip", ["p_owner": api.id, "p_day": DailyHomeData.pacificDay()])
+            return api.active
+        } catch { message = "Couldn’t save the skip. Try when connected."; return false }
+    }
+
     func choose(_ operation: String, event: String? = nil) async {
         guard ready, let id = state.round?.id else { return }
         busy = true

@@ -61,6 +61,7 @@ struct PracticeView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     if store.state.round?.finished == false {
                         Menu {
+                            Button("Skip practice today") { Task { if await store.skipToday() { home() } } }
                             Button("End this set", role: .destructive) { ending = true }.disabled(!store.ready)
                         } label: { Label("Set options", systemImage: "ellipsis.circle") }
                     }

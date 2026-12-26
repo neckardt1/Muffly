@@ -13,7 +13,7 @@ function showChooser(dialog: HTMLDialogElement | null) {
 }
 
 const count = (n: number, name: string) => `${n} ${name}${n === 1 ? '' : 's'}`;
-export type DailyExits = { suite(): void; skip(): void };
+export type DailyExits = { suite(): void; skip(): void | Promise<void> };
 
 function Bar({ stages }: { stages: Stages }) {
   return (
@@ -99,7 +99,7 @@ export function StudyDesk({
       return [];
     }
   }, [scope, refresh, view, result]);
-  const target = /^(guided|study)\/([0-9a-f-]{36})$/i.exec(view);
+  const target = /^(guided|study|set)\/([0-9a-f-]{36})$/i.exec(view);
   const home = () => {
     setChoosing(false);
     setLimitError('');
@@ -109,7 +109,7 @@ export function StudyDesk({
   };
   useAppHomeBusy(busy);
   useEffect(() => {
-    if (!api.study || (view !== 'home' && view !== 'browse')) return;
+    if (!api.study || (view !== 'home' && view !== 'browse' && target?.[1] !== 'set')) return;
     const controller = new AbortController();
     setError('');
     void api.study
@@ -180,7 +180,7 @@ export function StudyDesk({
     };
   }, [api, scope, owner, view, isCurrent]);
 
-  async function release(id: string, independent: boolean, exit: () => void) {
+  async function release(id: string, independent: boolean, exit: () => void | Promise<void>) {
     if (!api.study || !isCurrent() || !active.current) return;
     const key = independent ? 'recall.study.v1.' + scope + '.' + id : 'recall.round.v3.' + scope;
     const current = () => isCurrent() && active.current;
@@ -195,10 +195,15 @@ export function StudyDesk({
     await api.study.release(owner,id);
     if (!current()) return;
     await store.clearFinished(id,id);
-    if (current()) exit();
+    if (current()) await exit();
   }
   if (!api.study || result?.data === null || view === 'review') return <>{legacy}</>;
   if (view === 'browse') return <CardBrowser api={api} editCategories learning={result?.data?.learning} />;
+  if (target?.[1] === 'set') {
+    const saved = result?.data?.rounds.find(r=>r.id===target[2]) ?? device.find(r=>r.id===target[2]);
+    if (!saved) return <section className="habit-practice"><p role="status">{error ? 'Could not open the saved set.' : result ? 'This set is no longer in progress.' : 'Opening practice…'}</p><button onClick={home}>Habits home</button></section>;
+    target[1] = saved.independent ? 'study' : 'guided';
+  }
   if (target)
     return (
       <App
@@ -339,7 +344,7 @@ export function StudyDesk({
           <button className="text-button" onClick={async () => {
             if (!isCurrent()) return;
             setBusy(true);
-            try { if (primary) await release(primary.id,false,daily.skip); else daily.skip(); }
+            try { if (primary) await release(primary.id,false,daily.skip); else await daily.skip(); }
             catch { if (isCurrent() && active.current) setError('Could not end the guided set. Your answers are kept. Retry when connected.'); }
             finally { if (isCurrent() && active.current) setBusy(false); }
           }} disabled={busy || !current}>
