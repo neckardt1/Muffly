@@ -3,6 +3,47 @@ import Testing
 @testable import Muffly
 
 struct ListeningTests {
+    @Test @MainActor func carAndPhoneShareOnePrivateLibrary() async throws {
+        let me = UUID(), peer = UUID()
+        let account = PhotoAccount(service: "MufflyTests.\(me)") { request in
+            let body = """
+            {"user":{"id":"\(me)","email":"reader@example.invalid"},"access_token":"fixture",
+             "refresh_token":"fixture","expires_at":\(Date.now.timeIntervalSince1970 + 3600)}
+            """
+            return (Data(body.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        let session = ListeningSession()
+        #expect(session.library(account) == nil)
+        try await account.signIn(email: "reader@example.invalid", password: "fixture")
+        let root = URL.applicationSupportDirectory.appending(path: "Listening/" + me.uuidString.lowercased())
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        func book(_ title: String) -> Book {
+            Book(slug: "audio-\(UUID())", title: title, owner_id: peer, parts: 1, mime: "audio/mpeg")
+        }
+        let shared = book("Shared"), other = book("Other")
+        var queued = book("Pending")
+        queued.edition = .init(status: "ready", segments: [])
+        try JSONEncoder().encode([other, queued, shared]).write(to: root.appending(path: "library.json"))
+        var log = ListeningLog()
+        log.record(peer, seconds: 100, played: true)
+        try JSONEncoder().encode(log).write(to: root.appending(path: other.slug + ".json"))
+        let phone = try #require(session.listen(account))
+        let car = try #require(session.listen(account))
+        #expect(phone === car)
+        #expect(!car.wantsPlayback)
+        phone.shelf.record(shared, seconds: 20, played: true)
+        let rows = CarPlayLibrary(shelf: car.shelf, player: car, limit: 8)
+        #expect(rows.recent.map(\.title) == ["Shared"])
+        #expect(rows.library.map(\.title) == ["Other", "Pending"])
+        #expect(rows.library.last?.enabled == false)
+        #expect(CarPlayLibrary(shelf: car.shelf, player: car, limit: 1).library.isEmpty)
+        try await account.signOut()
+        session.discardInactive()
+        #expect(session.player == nil)
+        #expect(CarPlayLibrary(shelf: car.shelf, player: car, limit: 8).recent.isEmpty)
+    }
+
     @Test func explicitRatesOnly() {
         var rates = ListeningRates(choices: [:], fallback: 115)
         #expect(rates.speed("A") == 115)

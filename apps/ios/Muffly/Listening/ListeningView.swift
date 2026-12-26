@@ -71,19 +71,6 @@ struct ListeningView: View {
             }
             .refreshable { await shelf.refresh() }
         }
-        .task {
-            while !Task.isCancelled {
-                player.openSelection()
-                if let book = player.book { await shelf.sync(book) }
-                try? await Task.sleep(for: .seconds(30))
-            }
-        }
-        .task {
-            while !Task.isCancelled {
-                player.tick()
-                try? await Task.sleep(for: .seconds(1))
-            }
-        }
         .onChange(of: player.slug, initial: true) { recount(); scrub = nil; downloadNote = "" }
         .onChange(of: player.preparing) { recount() }
     }

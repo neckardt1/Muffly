@@ -392,7 +392,7 @@ final class ListeningPlayer {
         }
     }
 
-    // Called while the native player is mounted across app switches.
+    // The account session keeps time across app switches and display changes.
     func tick() {
         guard let book else { if slug != nil { close() }; return }
         guard index < book.count || book.count == 0 else { close(); return }

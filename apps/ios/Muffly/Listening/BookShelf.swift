@@ -34,7 +34,8 @@ final class BookShelf {
     }
 
     private var syncing = Set<String>()
-    private var refreshing = false
+    private(set) var refreshing = false
+    private var lastRefresh = Date.distantPast
     private var transfers: [URL: Task<URL, Error>] = [:]
     private(set) var offlineStatus = ""
     private(set) var automatic: Bool
@@ -142,8 +143,10 @@ final class BookShelf {
     }
     func cached(_ book: Book, _ index: Int) -> Bool { FileManager.default.fileExists(atPath: file(book, index).path) }
 
-    func refresh() async {
-        guard !refreshing else { return }
+    func refresh(periodic: Bool = false) async {
+        // Both displays can be active. Keep pull-to-refresh and explicit opens immediate.
+        guard !refreshing, !periodic || Date.now.timeIntervalSince(lastRefresh) >= 25 else { return }
+        lastRefresh = .now
         refreshing = true
         defer { refreshing = false }
         do {

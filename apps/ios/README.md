@@ -92,6 +92,18 @@ Open Audiobooks → Book library, or choose a title directly. The native player 
 
 Use Add or share a book for the existing web upload and sharing controls. Offline copies can outlive sharing until the next successful library refresh.
 
+### CarPlay
+
+Start a book on iPhone and open the car’s system **Now Playing** app. Muffly already publishes chapter information, play/pause and 15-second back and 30-second forward commands. The controls shown depend on the vehicle.
+
+The separate Muffly icon needs [Apple’s approval for CarPlay Audio](https://developer.apple.com/contact/carplay). The iPhone target compiles `CarPlayScene` but leaves its [scene manifest](CarPlayScene.plist) outside the target. It shares the phone’s signed-in library and player. Selecting a title starts playback. Connecting alone never starts a book. A cold start with Keychain locked shows the account as locked until protected data becomes available.
+
+After approval, follow [Apple’s provisioning steps](https://developer.apple.com/documentation/carplay/preparing-your-ios-app-for-carplay-development).
+
+1. Enable CarPlay Audio on the existing `com.neckardt.Muffly` App ID. Generate matching development and distribution profiles, retaining the current capabilities. Verify manual profile selection is available for the intended build and export before changing automatic signing.
+2. For those builds, enable CarPlay Audio in Xcode and check that `com.apple.developer.carplay-audio` is Boolean true in the selected entitlements file. Preserve HomeKit, Associated Domains and the Release push configuration. In `apps/ios`, merge the manifest once with `/usr/libexec/PlistBuddy -c 'Merge CarPlayScene.plist' Background.plist` and turn off generated scene manifests for both app configurations. SwiftUI still supplies the iPhone window.
+3. Check the exported signature, profile and expanded scene delegate. Test from the CarPlay icon with the simulator or a parked car. Try Continue, a shared book, offline playback, interruptions, disconnect, reconnect and sign-out. Confirm the phone shows the same bookmark and that a second account cannot resume the first account’s audio.
+
 ## Habit practice
 
 Open Habits → Practice now for a guided set of up to 15, or open an existing set.
