@@ -505,6 +505,172 @@ struct ImportTests {
         #expect(library.dates.count == 1)
     }
 
+    private func until(_ condition: () -> Bool) async throws {
+        for _ in 0..<300 where !condition() { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(condition())
+    }
+
+    @Test func replugDuringEditSubmitsOnlyNewShotsAndReviewDoesNotWaitForAnotherBatch() async throws {
+        defer { clean() }
+        let model = ImportModel(service: service, library: library, root: root)
+        defer { model.stop() }
+        let card = Card()
+        let pick = PhotoChoice(pick: 1, score: nil, auto: nil, job: UUID())
+        service.shortlist = true
+        service.choices = [pick]
+        var finished = false
+        var releaseSecond = false
+        service.onStatus = { [service] id in
+            if id == service.jobs.first { return PhotoStatus(stage: .ranked, choices: [pick], shortlist: true) }
+            if id == pick.job {
+                if !finished { return PhotoStatus(stage: .developing, pick: 0) }
+                let result = "\(service.userID)/\(id)/result.jpg".lowercased()
+                return PhotoStatus(stage: .ready, pick: 0, result: result,
+                                   verdict: EditVerdict(decision: .review, score: 8))
+            }
+            return PhotoStatus(stage: releaseSecond ? .rejected : .selecting)
+        }
+        defer { service.onStatus = nil }
+        model.read(.camera, source: card)
+        try await until { model.progress.stage == .developing }
+        #expect(model.copy.safeToUnplug && model.copy.copied == 2 && model.canSwitchApps)
+        #expect(model.cameraStatus == "Test card connected")
+        model.cameraRemoved()
+        #expect(model.cameraStatus == "No USB camera detected" && !model.copy.safeToUnplug && model.processing)
+        let more = Card()
+        more.files += [file("new.ARW", 100), file("new.JPG", 100)]
+        model.read(.camera, source: more)
+        #expect(!model.copy.safeToUnplug && model.copying && model.processing && !model.canSwitchApps)
+        try await until { model.progress.previewsSent == 3 && model.progress.bursts == 2 }
+        #expect(more.downloads == ["new.ARW"] && model.copy.safeToUnplug && model.copy.total == 1)
+        #expect(model.progress.burstsDone == 1 && model.progress.edits == 1)
+        #expect(service.jobs.count == 2 && service.previews == [0,1,0])
+        model.cameraRemoved()
+        model.read(.camera, source: more)
+        try await until { !model.copying }
+        #expect(more.downloads == ["new.ARW"] && model.copy.knownShots == 3)
+        finished = true
+        try await until { !model.suggestions.isEmpty && model.progress.editsDone == 1 }
+        let db = try history()
+        #expect(try await db.pending().count == 1)
+        #expect(try await db.takeReviewAlert())
+        #expect(try await !history().takeReviewAlert())
+        let suggestion = try #require(model.suggestions.first)
+        #expect(model.processing && model.canDecide)
+        #expect(suggestion.inspectorURL == suggestion.edit && suggestion.inspectorURL != suggestion.preview)
+        await model.decide(suggestion, keep: true)
+        #expect(library.saved == [suggestion.inspectorURL])
+        #expect(model.suggestions.isEmpty && service.rawPaths.count == 1 && model.processing)
+        releaseSecond = true
+        try await until { !model.processing }
+        #expect(model.error == nil && model.progress.reviewed == 3 && model.progress.burstsDone == 2)
+        #expect(try await db.pending().isEmpty)
+        #expect(try await !db.takeReviewAlert())
+        #expect(service.jobs.count == 2 && service.receipts == [pick.job])
+    }
+
+    @Test func savedFolderReconnectsWhileFirstBurstIsStillSelecting() async throws {
+        defer { clean() }
+        let suite = "Replug.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let folder = CameraFolder(defaults: defaults)
+        let model = ImportModel(cameraFolder: folder, service: service, library: library, root: root)
+        defer { model.stop() }
+        let dcim = root.appendingPathComponent("DCIM")
+        let camera = SimulatedCameraSource()
+        let files = try await camera.connect().files
+        func mount(_ count: Int) async throws {
+            try FileManager.default.createDirectory(at: dcim, withIntermediateDirectories: true)
+            for file in files.prefix(count * 2) {
+                let item = try await camera.download(file, to: dcim)
+                // The same file on a reconnected volume keeps its modification date.
+                try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_750_000_000)],
+                                                      ofItemAtPath: item.path)
+            }
+        }
+        service.onStatus = { _ in PhotoStatus(stage: .selecting) }
+        try await mount(1)
+        model.start(.folder(dcim))
+        try await until { model.progress.stage == .selecting }
+        #expect(model.copy.safeToUnplug && model.copy.copied == 1)
+        try FileManager.default.removeItem(at: dcim)
+        let monitor = Task { await model.watchFolder() }
+        defer { monitor.cancel() }
+        try await until { folder.availability == .missing && !model.copy.safeToUnplug }
+        #expect(model.processing && model.cameraStatus == "Card not found in Files")
+        try await mount(2)
+        try await until { model.progress.previewsSent == 2 }
+        #expect(model.processing && model.cameraStatus == "DCIM accessible in Files")
+        #expect(model.copy.safeToUnplug && model.copy.copied == 1 && model.copy.knownShots == 1)
+        #expect(service.jobs.count == 2 && service.previews == [0, 0])
+        service.onStatus = { _ in PhotoStatus(stage: .rejected) }
+        try await until { !model.isRunning }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: dcim.path).count == 4)
+    }
+
+    @Test func disconnectDuringReadKeepsProcessingAndResumesOnlyTheMissingShot() async throws {
+        defer { clean() }
+        let model = ImportModel(service: service, library: library, root: root)
+        defer { model.stop() }
+        service.onStatus = { _ in PhotoStatus(stage: .selecting) }
+        model.read(.camera, source: Card())
+        try await until { model.progress.stage == .selecting }
+        let more = Card()
+        more.files += [file("next.ARW", 100), file("next.JPG", 100)]
+        more.onRead = { model.cameraRemoved() }
+        model.read(.camera, source: more)
+        try await until { more.disconnects > 0 }
+        #expect(model.processing && !model.copying && !model.copy.safeToUnplug)
+        #expect(model.cardHint != nil && model.cameraStatus == "No USB camera detected")
+        #expect(service.jobs.count == 1 && service.previews.count == 2)
+        let db = try history()
+        #expect(try await db.pending().filter { $0.copying == true }.count == 1)
+        more.onRead = nil
+        model.read(.camera, source: more)
+        try await until { model.progress.previewsSent == 3 }
+        #expect(model.copy.safeToUnplug && model.cardHint == nil)
+        #expect(more.reads == ["next.ARW", "next.ARW", "next.JPG"])
+        service.onStatus = { _ in PhotoStatus(stage: .rejected) }
+        try await until { !model.isRunning }
+        #expect(try await db.pending().isEmpty)
+        #expect(service.jobs.count == 2 && model.progress.burstsDone == 2)
+    }
+
+    @Test func interruptedCopySurvivesRestartWithoutBlockingAnEarlierBatch() async throws {
+        defer { clean() }
+        let model = ImportModel(service: service, library: library, root: root)
+        let card = Card()
+        service.onStatus = { _ in PhotoStatus(stage: .selecting) }
+        model.read(.camera, source: card)
+        try await until { model.progress.stage == .selecting }
+        let extra = Card()
+        extra.files += [file("late.ARW", 200), file("late.JPG", 200)]
+        extra.truncate = "late.ARW"
+        model.read(.camera, source: extra)
+        try await until { model.copyError != nil }
+        #expect(!model.copy.safeToUnplug && model.processing && service.jobs.count == 1)
+        let db = try history()
+        #expect(try await db.pending().filter { $0.copying == true }.count == 1)
+        service.onStatus = { _ in PhotoStatus(stage: .rejected) }
+        try await until { !model.processing }
+        #expect(service.jobs.count == 1 && model.progress.reviewed == 2)
+        model.accountChanged(openCamera: false)
+        let other = try ImportHistory(root: root, owner: UUID())
+        #expect(try await other.pending().isEmpty)
+        let restored = ImportModel(service: service, library: library, root: root)
+        await restored.finishSavedWork()
+        #expect(restored.cardHint != nil && service.jobs.count == 1)
+        extra.truncate = nil
+        extra.files += [file("another.ARW", 400), file("another.JPG", 400)]
+        restored.read(.camera, source: extra)
+        try await until { !restored.isRunning }
+        #expect(restored.copy.safeToUnplug && restored.copy.copied == 2 && restored.error == nil)
+        #expect(extra.downloads == ["late.ARW", "late.ARW", "another.ARW"])
+        #expect(service.jobs.count == 3 && service.previews.count == 4)
+        #expect(try await db.pending().isEmpty)
+    }
+
     @Test func refusesUnrelatedStoragePathsAndBrokenResults() async throws {
         defer { clean() }
         service.steps = [.wrongPath, .ready]
@@ -532,6 +698,7 @@ private final class Card: CameraSource {
     var busy = false
     var disconnects = 0
     var truncate: String?
+    var onRead: (() -> Void)?
 
     func connect(skippingMetadataFor _: Set<String>) async throws -> CameraCatalog {
         CameraCatalog(name: "Test card", files: files)
@@ -552,6 +719,7 @@ private final class Card: CameraSource {
         busy = true
         defer { busy = false }
         reads.append(file.name)
+        onRead?()
         await Task.yield()
         downloads.append(file.name)
         let url = directory.appendingPathComponent(file.name)
@@ -603,6 +771,7 @@ private final class Server: PhotoService {
     var dropReceipt = false
     var brokenJPEG = false
     var onBegin: (() -> Void)?
+    var onStatus: ((UUID) -> PhotoStatus)?
     var onReceipt: (() async throws -> Void)?
 
     func begin(job: UUID, formats: [String]) async throws -> PhotoStatus {
@@ -625,6 +794,7 @@ private final class Server: PhotoService {
 
     func status(job: UUID) async throws -> PhotoStatus {
         events.append("status")
+        if let onStatus { return onStatus(job) }
         let prefix = "\(userID)/\(job)/".lowercased()
         guard !steps.isEmpty else { throw PhotoServiceError.invalidResponse }
         switch steps.removeFirst() {

@@ -1,69 +1,218 @@
 import SwiftUI
+import UIKit
 
 struct SuggestionReview: View {
     let model: ImportModel
     @Environment(\.dismiss) private var dismiss
+    @State private var inspecting: PhotoSuggestion?
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 22) {
-                    Text(model.input == .sample
-                         ? "These sample edits stay in Muffly. Try keeping one."
-                         : "Keep saves the finished edit to Photos. Dismiss removes Muffly’s copy. Your camera originals stay untouched.")
-                        .font(.subheadline).foregroundStyle(.secondary)
-                    if let error = model.reviewError {
-                        Text(error).foregroundStyle(.orange)
-                    }
-                    ForEach(model.suggestions) { item in
-                        VStack(alignment: .leading, spacing: 12) {
-                            HStack {
-                                Text(item.frame.rating).font(.headline.monospacedDigit())
-                                Spacer()
-                                if let date = item.shot.date {
-                                    Text(date, format: .dateTime.month().day().hour().minute())
-                                        .foregroundStyle(.secondary).font(.caption)
+            List {
+                Text(model.input == .sample ? "Sample edits stay in Muffly." :
+                       "Tap to inspect. Keep saves the edit to Photos. Dismiss removes the local copy.")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                if let error = model.reviewError { Text(error).foregroundStyle(.orange) }
+                ForEach(model.suggestions) { item in
+                    VStack(alignment: .leading, spacing: 10) {
+                        Button { inspecting = item } label: {
+                            HStack(spacing: 14) {
+                                if let image = UIImage(contentsOfFile: item.preview.path) {
+                                    Image(uiImage: image).resizable().scaledToFill()
+                                        .frame(width: 112, height: 84).clipped()
+                                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                                } else { Image(systemName: "photo.badge.exclamationmark") }
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(item.frame.rating).font(.subheadline.bold())
+                                    Text(item.shot.original.name).font(.caption).foregroundStyle(.secondary)
+                                    if let date = item.shot.date {
+                                        Text(date, format: .dateTime.month().day().hour().minute())
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
                                 }
-                            }
-                            if let image = UIImage(contentsOfFile: item.preview.path) {
-                                Image(uiImage: image).resizable().scaledToFit()
-                                    .frame(maxWidth: .infinity, maxHeight: 400)
-                                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                                    .accessibilityLabel(item.shot.original.name)
-                            } else {
-                                Label("Preview unavailable", systemImage: "photo.badge.exclamationmark")
-                            }
-                            Text(item.shot.original.name).font(.caption).foregroundStyle(.secondary)
-                            if item.edit == nil {
-                                Label(item.onPhone ? "Earlier preview · Keep uploads the RAW for editing" : "Earlier preview · Reconnect the card to edit",
-                                      systemImage: item.onPhone ? "iphone" : "cable.connector")
-                                    .font(.subheadline)
-                            }
-                            HStack {
-                                Button("Dismiss") { decide(item, keep: false) }
-                                    .buttonStyle(.bordered).tint(.primary)
-                                Spacer()
-                                Button(item.edit == nil ? "Keep & edit" : "Keep") { decide(item, keep: true) }
-                                    .buttonStyle(.borderedProminent).foregroundStyle(.black)
-                            }
-                            .controlSize(.large)
-                            .disabled(!model.canDecide)
+                                Spacer(minLength: 0)
+                                Image(systemName: "arrow.up.left.and.arrow.down.right").font(.caption)
+                            }.contentShape(Rectangle())
                         }
-                        Divider()
+                        .buttonStyle(.plain)
+                        .accessibilityHint("View full screen and zoom")
+                        PickActions(model: model, item: item) {
+                            if model.suggestions.isEmpty || $0 { dismiss() }
+                        }
                     }
                 }
-                .padding(20)
             }
             .navigationTitle("Suggestions")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done") { dismiss() } }
         }
+        .fullScreenCover(item: $inspecting, onDismiss: {
+            if model.suggestions.isEmpty { dismiss() }
+        }) { item in
+            PickInspector(model: model, selection: item.id)
+        }
+    }
+}
+
+private struct PickActions: View {
+    let model: ImportModel
+    let item: PhotoSuggestion
+    let completed: (Bool) -> Void
+
+    var body: some View {
+        if item.edit == nil {
+            Text(item.onPhone ? "Preview only · Keep uploads the RAW for editing" : "Preview only · Reconnect the card to edit")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        HStack {
+            Button("Dismiss") { decide(false) }.buttonStyle(.bordered).tint(.primary)
+            Spacer()
+            Button(item.edit == nil ? "Keep & edit" : "Keep") { decide(true) }
+                .buttonStyle(.borderedProminent).foregroundStyle(.black)
+                .disabled(item.edit == nil && model.isRunning)
+        }
+        .controlSize(.large)
+        .disabled(!model.canDecide)
     }
 
-    private func decide(_ item: PhotoSuggestion, keep: Bool) {
+    private func decide(_ keep: Bool) {
         Task {
             await model.decide(item, keep: keep)
-            if model.reviewError == nil && ((keep && item.edit == nil) || model.suggestions.isEmpty) { dismiss() }
+            if !model.suggestions.contains(where: { $0.id == item.id }) { completed(keep && item.edit == nil) }
+        }
+    }
+}
+
+private struct PickInspector: View {
+    let model: ImportModel
+    @State var selection: UUID
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let items = model.suggestions
+        VStack(spacing: 8) {
+            if let index = items.firstIndex(where: { $0.id == selection }) {
+                let item = items[index]
+                HStack {
+                    Button { move(-1) } label: { Image(systemName: "chevron.left").frame(width: 44, height: 44) }
+                        .disabled(index == 0).accessibilityLabel("Previous photo")
+                    Text("\(index + 1) / \(items.count)").monospacedDigit()
+                    Button { move(1) } label: { Image(systemName: "chevron.right").frame(width: 44, height: 44) }
+                        .disabled(index + 1 == items.count).accessibilityLabel("Next photo")
+                    Spacer()
+                    Button("Done") { dismiss() }
+                }
+                .padding(.horizontal).tint(.white).disabled(model.deciding)
+                ZoomPhoto(url: item.inspectorURL, swipe: move)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .id(item.id).accessibilityLabel(item.shot.original.name)
+                    .accessibilityHint("Pinch or double tap to zoom. Swipe between photos at normal size.")
+                VStack(spacing: 8) {
+                    Text(item.shot.original.name + " · " + item.frame.rating).font(.subheadline)
+                    if let error = model.reviewError { Text(error).foregroundStyle(.orange) }
+                    PickActions(model: model, item: item) { editing in
+                        let remaining = model.suggestions
+                        if remaining.isEmpty || editing { dismiss() }
+                        else { selection = remaining[min(index, remaining.count - 1)].id }
+                    }
+                }
+                .padding(.horizontal).padding(.bottom, 8)
+            } else {
+                Button("Done") { dismiss() }
+            }
+        }
+        .background(Color.black.ignoresSafeArea())
+        .preferredColorScheme(.dark)
+    }
+
+    private func move(_ step: Int) {
+        guard !model.deciding, let next = PhotoSuggestion.neighbor(selection, step, in: model.suggestions) else { return }
+        selection = next.id
+    }
+}
+
+struct ZoomPhoto: UIViewRepresentable {
+    let url: URL
+    let swipe: (Int) -> Void
+
+    func makeUIView(context: Context) -> Canvas {
+        let view = Canvas()
+        view.configure(UIImage(contentsOfFile: url.path))
+        return view
+    }
+
+    func updateUIView(_ view: Canvas, context: Context) { view.swipe = swipe }
+
+    final class Canvas: UIScrollView, UIScrollViewDelegate {
+        let photo = UIImageView()
+        var swipe: ((Int) -> Void)?
+        private var lastSize = CGSize.zero
+
+        func configure(_ image: UIImage?) {
+            contentInsetAdjustmentBehavior = .never
+            showsVerticalScrollIndicator = false
+            showsHorizontalScrollIndicator = false
+            delegate = self
+            guard let image else {
+                let label = UILabel()
+                label.text = "Photo unavailable"
+                label.textAlignment = .center
+                label.textColor = .white
+                label.frame = bounds
+                label.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                addSubview(label)
+                return
+            }
+            photo.image = image
+            photo.frame = CGRect(origin: .zero, size: image.size)
+            addSubview(photo)
+            let tap = UITapGestureRecognizer(target: self, action: #selector(toggleZoom))
+            tap.numberOfTapsRequired = 2
+            addGestureRecognizer(tap)
+            for direction in [UISwipeGestureRecognizer.Direction.left, .right] {
+                let gesture = UISwipeGestureRecognizer(target: self, action: #selector(turn))
+                gesture.direction = direction
+                addGestureRecognizer(gesture)
+                panGestureRecognizer.require(toFail: gesture)
+            }
+        }
+
+        func viewForZooming(in scrollView: UIScrollView) -> UIView? { photo }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard let image = photo.image, bounds.width > 0, bounds.height > 0 else { return }
+            if lastSize != bounds.size {
+                lastSize = bounds.size
+                let fit = min(bounds.width / image.size.width, bounds.height / image.size.height)
+                maximumZoomScale = max(1, fit * 6)
+                minimumZoomScale = fit
+                zoomScale = fit
+                contentSize = photo.frame.size
+            }
+            photo.center = CGPoint(x: max(bounds.width, contentSize.width) / 2,
+                                   y: max(bounds.height, contentSize.height) / 2)
+        }
+
+        override func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
+            if gesture is UISwipeGestureRecognizer { return zoomScale <= minimumZoomScale }
+            return super.gestureRecognizerShouldBegin(gesture)
+        }
+
+        @objc private func turn(_ gesture: UISwipeGestureRecognizer) {
+            guard zoomScale <= minimumZoomScale else { return }
+            swipe?(gesture.direction == .left ? 1 : -1)
+        }
+
+        @objc private func toggleZoom(_ tap: UITapGestureRecognizer) {
+            if zoomScale > minimumZoomScale {
+                setZoomScale(minimumZoomScale, animated: true)
+            } else {
+                let point = tap.location(in: photo)
+                let width = bounds.width / (minimumZoomScale * 3)
+                let height = bounds.height / (minimumZoomScale * 3)
+                zoom(to: CGRect(x: point.x - width / 2, y: point.y - height / 2, width: width, height: height), animated: true)
+            }
         }
     }
 }

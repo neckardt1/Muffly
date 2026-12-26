@@ -19,6 +19,12 @@ struct ImportProgress {
     var timing = CopyTiming()
     var safeToUnplug = false
     var canBackground = false
+    var previewsSent = 0
+    var previewTotal = 0
+    var burstsDone = 0
+    var bursts = 0
+    var editsDone = 0
+    var edits = 0
     var reviewed = 0
     var picked = 0
     var pending = 0
@@ -61,6 +67,9 @@ enum ImportFailure: LocalizedError {
 final class CameraImport {
     enum Recovery { case retry, cancel }
 
+    // Only the one queue consumer reads this flag. IDs and files live in SQLite.
+    var addedWork = false
+    var refreshReview: (() async -> Void)?
     private let processor = PhotoProcessor()
     private let service: PhotoService
     private let destination: (any PhotoDestination)?
@@ -82,7 +91,7 @@ final class CameraImport {
     }
 
     /// Passing no source drains work that can finish without the camera, including pending receipts.
-    func run(source: CameraSource?, recovery: Recovery? = nil, recoveryJob: UUID? = nil,
+    func run(source: CameraSource?, copyOnly: Bool = false, recovery: Recovery? = nil, recoveryJob: UUID? = nil,
              update: @escaping (ImportProgress) -> Void) async throws -> ImportProgress {
         guard service.userID == history.owner else { throw PhotoServiceError.invalidResponse }
         self.update = update
@@ -95,7 +104,16 @@ final class CameraImport {
             available.removeAll()
         }
 
-        var jobs = try await history.pending()
+        var jobs = copyOnly ? [] : try await history.pending()
+        if source == nil {
+            let first = jobs.first
+            jobs.removeAll { $0.copying == true && !(recovery == .cancel && $0.id == recoveryJob) }
+            if jobs.isEmpty, let first {
+                state.jobID = first.id
+                announce(.checking)
+                throw ImportFailure.needsCard(first.shots[0].original.name)
+            }
+        }
         // Other bursts may also be in flight. Retry/cancel the *displayed*
         // edit even if its parent was replaced after the others were queued.
         if recovery != nil, let recoveryJob {
@@ -106,19 +124,32 @@ final class CameraImport {
             jobs.insert(target, at: 0)
         }
         if let source {
-            let known = try await history.processed()
+            let known = try await history.catalogState().known
             try Task.checkCancellation()
             let catalog = try await source.connect(skippingMetadataFor: known)
             try Task.checkCancellation()
             state.sourceName = catalog.name
             state.rawFiles = catalog.files.count(where: \.isRAW)
             announce(.preparing)
-            let files = await Self.prepare(catalog.files, known: known, resuming: !jobs.isEmpty)
+            let snapshot = try await history.catalogState()
+            let files = await Self.prepare(catalog.files, known: snapshot.known)
+            if copyOnly {
+                jobs = snapshot.interrupted.filter { !files.ids.isDisjoint(with: $0.ids) }
+            }
             available = files.ids
             state.knownShots = files.known
             try Task.checkCancellation()
-            try await history.enqueue(files.jobs)
             jobs += files.jobs
+            if copyOnly {
+                let batch = UUID()
+                for i in jobs.indices {
+                    jobs[i].copying = true
+                    if jobs[i].batch == nil { jobs[i].batch = batch }
+                }
+                try await history.enqueue(jobs)
+            } else {
+                try await history.enqueue(files.jobs)
+            }
         } else if jobs.isEmpty {
             return state
         } else {
@@ -136,39 +167,55 @@ final class CameraImport {
             self.source?.disconnect()
             self.source = nil
             available.removeAll()
+            if copyOnly {
+                for i in jobs.indices { jobs[i].copying = nil }
+                try await history.enqueue(jobs)
+            }
             state.timing.elapsed = ProcessInfo.processInfo.systemUptime - start
             state.safeToUnplug = state.total > 0 && state.copied == state.total
             state.jobID = nil
             state.selected = nil
-            if state.safeToUnplug { announce(.checking) }
+            if state.safeToUnplug || copyOnly { announce(.checking) }
+            if copyOnly { return state }
         }
 
+        count(jobs)
         if jobs.contains(where: \.started) { try await service.resumeTransfers() }
         var choice = recovery
         var initial = [UUID: PhotoStatus]()
         if state.safeToUnplug {
             // Give iOS every burst's previews before waiting for a single ranking.
-            while true {
-                do {
-                    initial = try await submit(&jobs)
-                    break
-                } catch { try await retry(error) }
-            }
+            initial = try await submit(&jobs)
         }
         // Submit all shortlisted originals before waiting on slow edits. A restart
         // simply reopens each persisted child and checks which uploads made it.
         var submitted = [PhotoJob]()
         var submitting = true
         jobs.reverse()
-        while !jobs.isEmpty || !submitted.isEmpty {
+        while !jobs.isEmpty || !submitted.isEmpty || addedWork {
+            if addedWork {
+                addedWork = false
+                let known = Set((jobs + submitted).map(\.id))
+                var extra = try await history.pending().filter { $0.copying != true && !known.contains($0.id) }
+                if !extra.isEmpty {
+                    state.canBackground = false
+                    count(extra)
+                    state.total += extra.reduce(0) { $0 + $1.shots.count }
+                    state.pending += extra.count
+                    initial.merge(try await submit(&extra)) { _, new in new }
+                    jobs.append(contentsOf: extra.reversed())
+                    submitting = true
+                }
+                if jobs.isEmpty && submitted.isEmpty { continue }
+            }
             if jobs.isEmpty {
+                if !submitting { try await Task.sleep(for: pollInterval) }
                 jobs = submitted.reversed()
                 submitted.removeAll()
                 submitting = false
             }
             var job = jobs.removeLast()
             try Task.checkCancellation()
-            if job.saved { state.picked += 1 }
             state.current = nil
             state.selected = job.selection
             state.jobID = job.id
@@ -188,14 +235,19 @@ final class CameraImport {
             switch outcome {
             case .submitted:
                 submitted.append(job)
+                continue
             case .children(let children):
+                state.burstsDone += 1
+                state.edits += children.count
                 jobs.append(contentsOf: children.reversed())
                 state.reviewed += job.shots.count - children.count
             case .finished:
                 try await history.remove(job)
+                if job.selection == nil { state.burstsDone += 1 } else { state.editsDone += 1 }
                 state.reviewed += job.shots.count
             }
             try? FileManager.default.removeItem(at: directory)
+            await refreshReview?()
             state.pending = jobs.count + submitted.count
             choice = nil
         }
@@ -207,13 +259,21 @@ final class CameraImport {
         return state
     }
 
-    private nonisolated static func prepare(_ files: [CameraFile], known: Set<String>, resuming: Bool) async
+    private func count(_ jobs: [PhotoJob]) {
+        for job in jobs {
+            if job.saved { state.picked += 1 }
+            if job.selection != nil { state.edits += 1 }
+            else {
+                state.bursts += 1
+                state.previewTotal += job.shots.count
+            }
+        }
+    }
+
+    private nonisolated static func prepare(_ files: [CameraFile], known: Set<String>) async
         -> (jobs: [PhotoJob], known: Int, ids: Set<String>) {
         let selection = Shot.selection(files, excluding: known)
-        // A reconnect services the existing manifest. Never resurrect a cancelled burst
-        // or fold in unrelated frames from a different card during recovery.
-        let shots = resuming ? [] : selection.shots
-        return (Shot.bursts(shots).map { PhotoJob(shots: $0) }, selection.known, Set(files.map(\.id)))
+        return (Shot.bursts(selection.shots).map { PhotoJob(shots: $0) }, selection.known, Set(files.map(\.id)))
     }
 
     private func retry(_ error: Error) async throws {
@@ -244,6 +304,13 @@ final class CameraImport {
     }
 
     private func submit(_ jobs: inout [PhotoJob]) async throws -> [UUID: PhotoStatus] {
+        while true {
+            do { return try await upload(&jobs) }
+            catch { try await retry(error) }
+        }
+    }
+
+    private func upload(_ jobs: inout [PhotoJob]) async throws -> [UUID: PhotoStatus] {
         var known = [UUID: PhotoStatus]()
         var files = [PreviewUpload]()
         for i in jobs.indices where jobs[i].selection == nil && !jobs[i].saved {
@@ -257,10 +324,14 @@ final class CameraImport {
             }
         }
         state.jobID = nil
+        state.previewsSent = state.previewTotal - files.count
         if !files.isEmpty {
             state.current = try Data(contentsOf: files[0].url)
             announce(.uploadingPreview, detail: "\(files.count) previews")
-            try await service.uploadPreviews(files) { [self] in
+            try await service.uploadPreviews(files, uploaded: { [self] in
+                state.previewsSent += 1
+                update(state)
+            }) { [self] in
                 state.canBackground = true
                 announce(.uploadingPreview, detail: "\(files.count) queued with iOS")
             }
@@ -288,6 +359,10 @@ final class CameraImport {
     private func process(_ job: inout PhotoJob, recovery: inout Recovery?,
                          initial: PhotoStatus?, submitting: Bool) async throws -> Outcome {
         announce(.checking, job.selection == nil ? nil : job.shots.first?.original, detail: job.selection?.label)
+        if recovery == .cancel, job.copying == true, !job.started {
+            state.skipped += job.shots.count
+            return .finished
+        }
         var status: PhotoStatus
         if let initial { status = initial }
         else { status = try await open(&job) }
@@ -319,7 +394,11 @@ final class CameraImport {
                 } else {
                     let files = try previews(job, missing: status.missing)
                     announce(.uploadingPreview, detail: "\(files.count) remaining")
-                    try await service.uploadPreviews(files) {}
+                    state.previewsSent = state.previewTotal - files.count
+                    try await service.uploadPreviews(files, uploaded: { [self] in
+                        state.previewsSent += 1
+                        update(state)
+                    }) {}
                     wait = false
                 }
             case .selecting:
@@ -382,7 +461,13 @@ final class CameraImport {
                 state.skipped += job.shots.count
                 return .finished
             }
-            if wait { try await Task.sleep(for: pollInterval) }
+            if wait {
+                // Yield a polling slot to freshly staged bursts, without
+                // cancelling the server job or starting a second consumer.
+                if addedWork || state.pending > 1 { return .submitted }
+                try await Task.sleep(for: pollInterval)
+                if addedWork { return .submitted }
+            }
             status = try await service.status(job: job.id)
         }
     }
@@ -407,6 +492,7 @@ final class CameraImport {
             try Task.checkCancellation()
             try await history.offer(delivered, jpeg: output, preview: preview)
             state.suggestionsAdded += 1
+            await refreshReview?()
             announce(.recording, file)
             return delivered
         }
