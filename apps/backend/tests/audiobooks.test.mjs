@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import test from "node:test";
 import { PGlite } from "@electric-sql/pglite";
+
+test("Matilda request boundaries and OpenRouter receipts with mocked audio", () => {
+  execFileSync("python3",["-B","test-audiobook-feed.py"],{cwd:new URL("../../../ops/",import.meta.url)});
+});
 
 test("book audio, membership, listener attribution and offline replays", async t => {
   const db = new PGlite();
@@ -107,4 +112,63 @@ test("book audio, membership, listener attribution and offline replays", async t
   assert.equal(log.filter(row=>row.listener===b).length,1);
   assert.equal(await high(),45);
   await assert.rejects(sync(c),/unavailable/);
+
+  const trial = (who,action,first=1,actor=who) => run(who,
+    "select public.audiobook_trial($1,$2,$3,$4)",[actor,slug,first,action]);
+  const reserve = async (idx,commit=false,book=slug) => (await db.query(
+    "select audiobooks.reserve_narration($1,$2,$3) as model",[book,idx,commit])).rows[0].model;
+  const offer = () => db.query("update audiobooks.editions set status='ready',trial_next=1 where slug=$1",[slug]);
+  assert.equal((await manifest(a))[slug].trial,undefined);
+  await assert.rejects(trial(a,"start"),/Refresh/);
+  await offer();
+  assert.equal(await reserve(1),"default"); // A render beats the confirmation.
+  await assert.rejects(trial(a,"start"),/Refresh/);
+  await offer();
+  const before = (await manifest(a))[slug];
+  assert.deepEqual(before.trial,{first:1,count:6,status:"available",can_manage:true,extra_cents:48,total_cents:144});
+  assert.equal((await manifest(b))[slug].trial,undefined);
+  await assert.rejects(trial(b,"start"),/unavailable/);
+  await assert.rejects(trial(b,"start",1,a),/unavailable/);
+  await assert.rejects(trial(a,"start",0),/Refresh/);
+  await assert.rejects(run(a,"select audiobooks.reserve_narration($1,1,true)",[slug]),/permission denied/);
+  await assert.rejects(run(a,"select trial_full from audiobooks.editions"),/permission denied/);
+  await trial(a,"start");
+  await assert.rejects(trial(a,"start"),/Refresh/);
+  await assert.rejects(trial(b,"stop"),/unavailable/);
+  assert.deepEqual((await manifest(b))[slug].trial,{...before.trial,status:"active",can_manage:false});
+  const models = [];
+  for (let i=1;i<=6;i++) {
+    const model = await reserve(i);
+    assert.equal(await reserve(i,true),model);
+    assert.equal(await reserve(i),model);
+    models.push(model);
+    await db.query(`insert into audiobooks.segments(slug,idx,title,seconds,digest,paths,model)
+      values ($1,$2,'Same heading',10,'fixture',array['private-part'],$3)`,[slug,i,model]);
+    assert.equal((await manifest(a))[slug].segments.length,i);
+    await db.query("update audiobooks.segments set ready=true where slug=$1 and idx=$2",[slug,i]);
+    assert.equal((await manifest(b))[slug].segments[i].model,model);
+  }
+  assert.equal(models.filter(m=>m==="elevenlabs/eleven-v4").length,3);
+  assert.equal(models.filter(m=>m==="elevenlabs/eleven-v4-turbo").length,3);
+  assert.equal(await reserve(7),"default");
+  assert.equal(await reserve(8),"default");
+  const after = (await manifest(a))[slug];
+  assert.equal(after.trial.status,"complete");
+  assert.deepEqual(after.segments[0],before.segments[0]);
+  assert.equal(await high(),45);
+  assert.deepEqual(await manifest(c),{});
+  await assert.rejects(trial(a,"start",8),/Refresh/);
+  await assert.rejects(trial(a,"stop"),/Refresh/);
+
+  const second = (await library(a)).find(row=>row.slug!==slug && row.owner_id===a).slug;
+  await db.query("insert into audiobooks.editions(slug,status,trial_next) values ($1,'ready',0)",[second]);
+  await run(a,"select public.audiobook_trial($1,$2,0,'start')",[a,second]);
+  const committed = await reserve(0,true,second);
+  assert.notEqual(await reserve(1,false,second),"default");
+  await run(a,"select public.audiobook_trial($1,$2,0,'stop')",[a,second]);
+  assert.equal((await manifest(a))[second].trial.status,"stopped");
+  assert.equal((await manifest(a))[second].trial.count,1);
+  assert.equal(await reserve(0,false,second),committed);
+  assert.equal(await reserve(1,true,second),"default");
+  assert.equal(await reserve(2,false,second),"default");
 });

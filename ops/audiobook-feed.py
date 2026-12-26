@@ -4,15 +4,21 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = json.loads((ROOT / 'apps/backend/supabase/functions/_shared/public-config.json').read_text())
 HOME = Path.home()
+API = 'https://openrouter.ai/api/v1/'
+FULL = 'elevenlabs/eleven-v4'
+TURBO = FULL + '-turbo'
+RATES = {FULL: 0.00008, TURBO: 0.00004}
 
 
 def db(sql):
@@ -31,7 +37,7 @@ def publish(slug, idx, meta, audio):
     raw = audio.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
     if (meta['index'] != idx or meta['sha256'] != digest or meta['voice'] != 'matilda'
-            or meta['model'] != 'elevenlabs/eleven-v4-turbo'):
+            or meta['model'] not in RATES):
         raise ValueError('Invalid checkpoint')
     # Never expose pending paths to a client. The single-use names expire if interrupted.
     size = 5 * 1024 * 1024
@@ -39,8 +45,8 @@ def publish(slug, idx, meta, audio):
                      for _ in range(0, len(raw), size))
     where = f"slug={quote(slug)} and idx={idx}"
     missing = db(f"""
-        insert into audiobooks.segments(slug,idx,title,seconds,digest,paths)
-          select slug,{idx},{quote(meta['title'])},{float(meta['seconds'])},'{digest}',array[{paths}]
+        insert into audiobooks.segments(slug,idx,title,seconds,digest,paths,model)
+          select slug,{idx},{quote(meta['title'])},{float(meta['seconds'])},'{digest}',array[{paths}],{quote(meta['model'])}
           from public.sites where slug={quote(slug)}
           on conflict(slug,idx) do update set expires=now()+interval '10 minutes'
           where not segments.ready and segments.digest=excluded.digest;
@@ -78,15 +84,23 @@ def ingest(name, slug):
     for idx in range(state['count'],len(rows)):
         publish(slug,idx,rows[idx],Path('matilda',name,f'{idx:04}.mp3'))
     duration = sum(row['seconds'] for row in rows)
-    complete = len(rows) == len(json.loads(Path(name+'.json').read_text()))
+    source = json.loads(Path(name+'.json').read_text())
+    complete = len(rows) == len(source)
     status = 'complete' if complete else 'ready' if duration >= state['heard']+6900 else 'queued'
     if not complete and duration < state['heard']+7200:
-        status = extend(name, len(rows), duration, state['heard']+7200)
-    db(f"update audiobooks.editions set status='{status}' where slug={quote(slug)}")
+        status = extend(name, slug, len(rows), duration, state['heard']+7200)
+    # Up to 3 x 4000 x $0.00004 extra, only on six untouched future sections.
+    batch = source[len(rows):len(rows)+6]
+    offer = (status == 'ready' and len(batch) == 6 and all(0 < len(p['text']) <= 4000 for p in batch)
+             and not any(Path('matilda',name,f'{i:04}.{ext}').exists()
+                         for i in range(len(rows),len(rows)+6) for ext in ('request','json','mp3')))
+    db(f"""update audiobooks.editions set status='{status}',
+        trial_next=case when trial_first is not null then trial_next else {len(rows) if offer else 'null'} end
+        where slug={quote(slug)}""")
     print(name,len(rows),round(duration),status,flush=True)
 
 
-def extend(name, idx, duration, target):
+def extend(name, slug, idx, duration, target):
     # Initial production and this timer share the same lock, source, metadata
     # and ambiguous-request marker. At most one new segment per edition per tick.
     with open('matilda/job.lock','a') as lock:
@@ -105,10 +119,28 @@ def extend(name, idx, duration, target):
             if marker.exists() and marker.read_text() == '402':
                 return 'credits'
             return 'paused'
-        return render(name,idx,duration,target,key)
+        return render(name,slug,idx,duration,target,key)
 
 
-def render(name,idx,duration,target,key):
+def priced(model):
+    with urllib.request.urlopen(API+'models/'+model+'/endpoints',timeout=25) as r:
+        rates = [e['pricing'] for e in json.load(r)['data']['endpoints']]
+    return rates and all(float(p['prompt']) <= RATES[model] and float(p['completion']) == 0 for p in rates)
+
+
+def verify_receipt(pending, model, headers):
+    # The provider can index a receipt after returning MP3 bytes. Recheck the
+    # same generation on the next tick, never spend again to get attribution.
+    generation = json.loads(pending.read_text())['generation']
+    if not generation:
+        return False
+    url = API+'generation?'+urllib.parse.urlencode({'id':generation})
+    with urllib.request.urlopen(urllib.request.Request(url,headers=headers),timeout=25) as r:
+        actual = json.load(r)['data']['model']
+    return actual == model or bool(re.fullmatch(re.escape(model)+r'-\d{8}',actual))
+
+
+def render(name,slug,idx,duration,target,key):
     import array
     import time
     path = Path('matilda',name,f'{idx:04}.mp3')
@@ -121,13 +153,11 @@ def render(name,idx,duration,target,key):
     record = json.loads(Path(name+'.json').read_text())[idx]
     text = record['text']
     sha = hashlib.sha256(text.encode()).hexdigest()
-    model = 'elevenlabs/eleven-v4-turbo'
     headers = {'Authorization':'Bearer '+key,'Content-Type':'application/json'}
-    api = 'https://openrouter.ai/api/v1/'
     if not path.exists():
         if meta.exists() or (pending.exists() and pending.read_text() not in ('429','402')):
             return 'paused'
-        with urllib.request.urlopen(urllib.request.Request(api+'credits',headers=headers),timeout=25) as r:
+        with urllib.request.urlopen(urllib.request.Request(API+'credits',headers=headers),timeout=25) as r:
             balance = json.load(r)['data']
         if balance['total_credits']-balance['total_usage'] < max(1,len(text)*0.0002):
             return 'credits'
@@ -136,18 +166,36 @@ def render(name,idx,duration,target,key):
         # Stop at the nearest segment boundary; don't spend on a small seek/replay.
         if duration + len(text)*0.07 > target:
             return 'ready'
+    def reserve(commit):
+        return db(f"select audiobooks.reserve_narration({quote(slug)},{idx},{commit})")
+
+    assignment = reserve(False)
+    model = TURBO if assignment == 'default' else assignment
+    if model not in RATES:
+        return 'paused'
+    if not path.exists():
+        if assignment != 'default':
+            if len(text)>4000 or not priced(model):
+                return 'paused'
+            if reserve(True) != assignment:
+                return 'queued'  # Stopped while checking the price.
         payload = json.dumps(dict(model=model,voice='matilda',input=text,response_format='mp3')).encode()
         atomic(pending,str(time.time()).encode())
         try:
-            with urllib.request.urlopen(urllib.request.Request(api+'audio/speech',payload,headers),timeout=400) as r:
+            with urllib.request.urlopen(urllib.request.Request(API+'audio/speech',payload,headers),timeout=400) as r:
                 if r.headers.get_content_type()!='audio/mpeg':
                     return 'paused'
+                if assignment != 'default':
+                    gen = r.headers.get('x-generation-id') or r.headers.get('x-openrouter-generation-id')
+                    atomic(pending,json.dumps(dict(generation=gen)).encode())
                 atomic(path,r.read())
         except urllib.error.HTTPError as e:
             if e.code in (402,429):
                 pending.write_text(str(e.code))
                 return 'credits' if e.code==402 else 'queued'
             return 'paused'
+    if assignment != 'default' and not verify_receipt(pending,model,headers):
+        return 'paused'
     pcm = subprocess.check_output(['./ffmpeg','-v','error','-xerror','-i',str(path),
         '-ac','1','-ar','8000','-f','s16le','pipe:1'],stderr=subprocess.DEVNULL)
     seconds = len(pcm)/16000
