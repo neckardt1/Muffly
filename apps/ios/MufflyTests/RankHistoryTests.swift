@@ -96,7 +96,7 @@ struct RankHistoryTests {
     @Test func finalScoresAcrossBatchesKeepTheInspectorOnItsPhotoWhenBetterEditsArrive() async throws {
         defer { try? FileManager.default.removeItem(at: root) }
         let db = try ImportHistory(root: root, owner: owner)
-        func offer(_ score: Int, captured: Int) async throws -> UUID {
+        func offer(_ score: Int, captured: Int, tenths: Int? = nil) async throws -> UUID {
             var job = burst(captured)
             job.batch = UUID()
             let id = UUID()
@@ -104,7 +104,7 @@ struct RankHistoryTests {
             try await db.enqueue([job])
             let children = try await db.rank(job, choices: [choice], shortlist: true)
             var edit = try #require(children.first)
-            edit.selection?.verdict = EditVerdict(decision: .review, score: score)
+            edit.selection?.verdict = EditVerdict(decision: .review, score: score, scoreTenths: tenths)
             let file = db.deliveryURL(id)
             try Data([UInt8(score)]).write(to: file)
             try await db.offer(edit, jpeg: file, preview: Data([0]))
@@ -112,15 +112,16 @@ struct RankHistoryTests {
             return id
         }
         let low = try await offer(5, captured: 600)
-        let tied = try await offer(8, captured: 300)
-        let selected = try await offer(8, captured: 400)
+        let tied = try await offer(8, captured: 300, tenths: 82)
+        let selected = try await offer(8, captured: 200, tenths: 84)
         let before = try await db.suggestions()
         #expect(before.map(\.id) == [selected, tied, low])
         let current = try #require(before.first)
-        let highest = try await offer(9, captured: 100)
-        let tie = try await offer(8, captured: 300)
+        let highest = try await offer(9, captured: 100, tenths: 85)
+        let tie = try await offer(8, captured: 300, tenths: 82)
         let equal = [tie, tied].sorted { $0.uuidString < $1.uuidString }
         let arrivals = try await db.suggestions()
+        #expect(arrivals.map(\.frame.rankScore) == [85, 84, 82, 82, 50])
         #expect(arrivals.map(\.id) == [highest, selected] + equal + [low])
         #expect(PhotoSuggestion.neighbor(selected, 0, in: arrivals)?.inspectorURL == current.inspectorURL)
         #expect(PhotoSuggestion.neighbor(selected, -1, in: arrivals)?.id == highest)

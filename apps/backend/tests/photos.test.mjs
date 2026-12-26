@@ -191,7 +191,7 @@ def ask(folder,pictures,prompt,fields):
         assert len(pictures)==4 and list(fields)==['picks']
         return dict(picks=[0,1,2])
     assert pictures==['finished.jpg'] and (folder/'result.jpg').read_bytes()==b'final'
-    return dict(decision=decision,score=8)
+    return dict(decision=decision,score=8.7 if decision=="review" else 8.2)
 worker.db,worker.storage,worker.develop=db,storage,export
 develop.sandbox=lambda *_: []
 develop.subprocess.run=lambda *a,**kw: None
@@ -233,7 +233,7 @@ with tempfile.TemporaryDirectory() as folder:
     await worker(edit.ticket,insert,[edit.prefix+"result.jpg"]);
     await processJob(edit,decision,pick===2);
     const result=await rpc(a,"status");
-    assert.deepEqual(result.verdict,{decision,score:8});
+    assert.deepEqual(result.verdict,{decision,score:decision==="review"?9:8,score_tenths:decision==="review"?87:82});
     assert.equal(result.stage,pick===0?"rejected":"ready");
     assert.equal(result.result,pick===0?null:edit.prefix+"result.jpg");
     await assert.rejects(rpc(b,"status"),/unavailable/);
@@ -263,11 +263,16 @@ for picks in [[1,1],[0,2],[False],[1.2],None]:
     try: develop.select(None,2,shortlist=True)
     except ValueError: continue
     raise AssertionError(picks)
-for bad in [dict(decision="maybe",score=7),dict(decision="save",score=True),dict(decision="review",score=11)]:
+for bad in [dict(decision="maybe",score=7),dict(decision="save",score=True),
+            *[dict(decision="review",score=score) for score in [11,0.9,8.27,"8.7",
+                float('nan'),float('inf'),-float('inf'),None]]]:
     develop.ask=lambda *_: bad
     try: develop.judge(None)
     except ValueError: continue
     raise AssertionError(bad)
+for score,rounded,tenths in [(1,1,10),(8,8,80),(8.2,8,82),(8.5,9,85),(8.7,9,87),(10,10,100)]:
+    develop.ask=lambda folder,pictures,prompt,fields: dict(decision="review",score=score)
+    assert develop.judge(None)==dict(decision="review",score=rounded,score_tenths=tenths)
 `],{cwd:new URL("../photos/",import.meta.url)});
 });
 
