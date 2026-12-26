@@ -83,7 +83,9 @@ struct MufflyShell: View {
                     PracticeView(store: practice) { center(.habits) }.visible(screen == .practice)
                 }
                 if let listener {
-                    ListeningView(player: listener).visible(screen == .work(.books))
+                    ListeningView(player: listener, presented: screen == .work(.books) &&
+                                  !showApps && !showAccount && !replayingIntro)
+                        .visible(screen == .work(.books))
                 }
                 if cameraOpened {
                     CameraImportView(model: camera, command: $photoCommand)

@@ -43,6 +43,20 @@ struct Book: Codable, Identifiable {
     }
     var count: Int { edition?.segments.count ?? 1 }
     var duration: Double { edition?.segments.reduce(0) { $0 + $1.seconds } ?? 0 }
+    func atNarrationFrontier(_ position: Double) -> Bool {
+        edition.map { $0.status != "complete" && position >= duration } ?? false
+    }
+    // Time until the first missing local file, not the sum of scattered downloads.
+    func offlineAhead(at position: Double, cached: (Int) -> Bool) -> Double {
+        guard edition != nil, position < duration else { return 0 }
+        let first = locate(position)
+        var end = start(first)
+        for i in first..<count {
+            guard cached(i) else { break }
+            end += edition?.segments[i].seconds ?? 0
+        }
+        return max(0, end - position)
+    }
     func start(_ index: Int) -> Double {
         edition?.segments.prefix(index).reduce(0) { $0 + $1.seconds } ?? 0
     }
@@ -103,15 +117,15 @@ struct ListeningLog: Codable {
             let n = Int(ceil(value))
             return n >= 3600 ? String(format: "%dh %02dm", n/3600, n/60%60) : String(format: "%d:%02d", n/60, n%60)
         }
-        guard total > 0 else { return (partial ? "Queued" : time(position) + " · Duration unknown", partial ? nil : stamp) }
+        guard total > 0 else { return (partial ? "Queued" : time(position) + " · Duration unknown", stamp) }
         let left = max(0, total-position)
         if partial, let estimate = book.edition?.estimated_seconds, estimate > max(position,total) {
             let minutes = max(5, Int(((estimate-position)/Double(speed)/3).rounded()) * 5)
             let duration = minutes >= 60 ? "\(minutes/60)h \(minutes%60)m" : "\(minutes)m"
             return ("≈\(duration) left in book" + String(format: " at %.2f×", Double(speed)/100)
-                + " · " + time(left*100/Double(speed)) + " ready", left > 0 ? stamp : nil)
+                + " · " + time(left*100/Double(speed)) + " ready", stamp)
         }
-        if left == 0 { return (partial ? "Caught up · More pending" : "100% · Finished", nil) }
+        if left == 0 { return (partial ? "Caught up · More pending" : "100% · Finished", partial ? stamp : nil) }
         let start = partial ? time(position) + " in" : "\(min(99, Int(position/total*100)))%"
         let remaining = time(left*100/Double(speed)) + (partial ? " ready" : " left")
         return (start + " · " + remaining + String(format: " at %.2f×", Double(speed)/100), stamp)
