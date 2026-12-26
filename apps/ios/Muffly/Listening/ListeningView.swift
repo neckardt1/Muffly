@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ListeningView: View {
     let player: ListeningPlayer
+    let presented: Bool
     @State private var saving = false
     @State private var saved = 0
     @State private var downloadNote = ""
@@ -41,10 +42,32 @@ struct ListeningView: View {
             .toolbar {
                 if !player.browsing && player.book != nil { ToolbarItem(placement: .topBarLeading) { Button("Library") { player.browsing = true } } }
             }
-            .confirmationDialog("Switch audiobook?", isPresented: Binding(get: { player.proposed != nil },
-                set: { if !$0 { player.proposed = nil } }), presenting: player.proposed) { book in
-                Button("Play " + book.title) { player.resume(book) }
-                Button("Keep listening", role: .cancel) {}
+            // The player remains mounted across modules. A deep link that
+            // resolves while hidden must not present a sheet over another app.
+            .sheet(item: Binding(get: { presented ? player.proposed : nil },
+                                 set: { if presented { player.proposed = $0 } })) { book in
+                NavigationStack {
+                    List {
+                        Section {
+                            Text(shelf.progress(book, speed: shelf.speed(book)))
+                            Text(shelf.storage(book.slug) + " on this iPhone").foregroundStyle(.secondary)
+                            if let edition = book.edition {
+                                Text("\(clock(book.duration)) generated · \(edition.status.capitalized)")
+                                    .foregroundStyle(.secondary)
+                            }
+                            Button("Play " + book.title) {
+                                player.proposed = nil
+                                player.resume(book)
+                            }.fontWeight(.semibold)
+                        }
+                    }
+                    .navigationTitle(book.title)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar { ToolbarItem(placement: .cancellationAction) {
+                        Button("Keep listening") { player.proposed = nil }
+                    } }
+                }
+                .presentationDetents([.medium, .large])
             }
             .refreshable { await shelf.refresh() }
         }
@@ -72,7 +95,12 @@ struct ListeningView: View {
             Text(shelf.progress(book, speed: player.speed, current: player.position)).font(.subheadline)
             Text(shelf.storage(book.slug) + " on this iPhone").font(.caption).foregroundStyle(.secondary)
             if let edition = book.edition {
-                Text("\(clock(book.duration)) ready · \(edition.status.capitalized)").foregroundStyle(.secondary)
+                let ready = max(0, book.duration - player.position) * 100 / Double(player.speed)
+                let local = shelf.offlineAhead(book, position: player.position) * 100 / Double(player.speed)
+                Text("\(clock(local)) offline ahead · \(clock(ready)) generated ahead")
+                    .foregroundStyle(.secondary)
+                if edition.status == "credits" { Text("Narration paused · Add OpenRouter credits").font(.caption) }
+                else if edition.status == "paused" { Text("Narration paused · More audio not available yet").font(.caption) }
             }
             if chapters.indices.contains(current) {
                 let chapter = chapters[current]
@@ -110,25 +138,36 @@ struct ListeningView: View {
             }
             HStack {
                 Button { player.seek(player.position - 15) } label: { Image(systemName: "gobackward.15") }
+                    .disabled(book.count == 0)
                 Spacer()
                 Button {
-                    if player.playing || player.preparing { player.pause() } else { player.play() }
+                    if player.wantsPlayback { player.pause() } else { player.play() }
                 } label: {
-                    Image(systemName: player.playing || player.preparing ? "pause.circle.fill" : "play.circle.fill")
+                    Image(systemName: player.wantsPlayback ? "pause.circle.fill" : "play.circle.fill")
                         .font(.system(size: 54))
-                        .accessibilityLabel(player.playing || player.preparing ? "Pause" : "Play")
+                        .accessibilityLabel(player.wantsPlayback ? "Pause" : "Play")
                 }
                 Spacer()
                 Button { player.seek(player.position + 30) } label: { Image(systemName: "goforward.30") }
-            }.font(.title).buttonStyle(.borderless).disabled(book.count == 0)
+                    .disabled(book.count == 0)
+            }.font(.title).buttonStyle(.borderless)
+            if player.waitingForNarration {
+                Label("Waiting for more narration · Will continue when ready", systemImage: "clock")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if book.atNarrationFrontier(player.position) {
+                Text("Caught up · Continue when more is ready").font(.caption)
+            } else if book.edition?.status == "complete" && player.position >= player.duration {
+                Text("Finished · Play again to replay").font(.caption)
+            }
             if let log = shelf.logs[book.slug] {
                 ForEach(log.ahead(of: shelf.api.owner, at: player.position), id: \.listener) { other in
                     Button("Catch up to \(other.label) · \(clock(other.seconds))") {
-                        player.seek(other.seconds)
+                        player.catchUp(other.seconds)
                     }
                     .disabled(book.edition != nil && other.seconds > book.duration)
                 }
             }
+            if player.undoPosition != nil { Button("Undo catch-up") { player.undoCatchUp() } }
             Stepper(String(format: "%.2f×", Double(player.speed) / 100),
                     value: Binding(get: { player.speed }, set: { player.changeSpeed($0 - player.speed) }), in: 50...300, step: 5)
             if player.preparing { ProgressView("Preparing audio…") }
@@ -151,7 +190,10 @@ struct ListeningView: View {
                     Text("Uses your current connection. Only saves existing audio.").font(.caption)
                     if !downloadNote.isEmpty { Text(downloadNote).font(.caption) }
                 }
-                OfflineAudio(shelf: shelf)
+                Toggle("Auto-save this book", isOn: Binding(
+                    get: { !shelf.excluded.contains(book.slug) },
+                    set: { shelf.includeInAutoSave(book, $0) }
+                ))
                 Text("\(shelf.savedCounts[book.slug] ?? saved) of \(book.count) files saved for this book")
             } else {
                 Button(saving ? "Saving…" : "Save offline") {
@@ -163,8 +205,8 @@ struct ListeningView: View {
                     }
                 }.disabled(saving || saved > 0)
             }
-            if (shelf.savedCounts[book.slug] ?? saved) > 0 && !saving && !player.playing && !player.preparing {
-                Button(book.edition == nil ? "Remove download" : "Remove this download and pause auto-save", role: .destructive) {
+            if (shelf.savedCounts[book.slug] ?? saved) > 0 && !saving && !player.wantsPlayback {
+                Button(book.edition == nil ? "Remove download" : "Remove downloads for this book", role: .destructive) {
                     player.close()
                     shelf.removeDownloads(book)
                 }
@@ -237,7 +279,7 @@ struct OfflineAudio: View {
         if shelf.automatic && !shelf.canSave {
             Text("Waiting for Wi-Fi · Playback buffers about 2 hours on cellular").font(.caption)
         }
-        Text(shelf.offlineStatus).font(.caption).foregroundStyle(.secondary)
+        Text(shelf.offlineStatus + " · While Muffly is open").font(.caption).foregroundStyle(.secondary)
     }
 }
 
@@ -266,6 +308,12 @@ private struct ListeningContents: View {
                         if let parent = chapter.parent, previous?.parent != parent {
                             Text(parent).font(.subheadline.bold())
                         }
+                        let available = player.book.map { book in
+                            player.shelf.online || player.shelf.cached(book, book.locate(chapter.start))
+                        } ?? false
+                        let local = player.book.map { book in
+                            player.shelf.offlineAhead(book, position: chapter.start) >= chapter.length - 0.05
+                        } ?? false
                         Button {
                             player.seek(chapter.start)
                             dismiss()
@@ -274,10 +322,11 @@ private struct ListeningContents: View {
                                 if i == current { Image(systemName: "speaker.wave.2.fill") }
                                 Text(chapter.label).fontWeight(i == current ? .bold : .regular)
                                 Spacer()
+                                if local { Image(systemName: "arrow.down.circle.fill").accessibilityLabel("Available offline") }
                                 Text(String(format: "%d:%02d", Int(chapter.length)/60, Int(chapter.length)%60))
                                     .font(.caption).monospacedDigit()
                             }.frame(minHeight: 44).contentShape(Rectangle())
-                        }.buttonStyle(.borderless).accessibilityAddTraits(i == current ? .isSelected : [])
+                        }.buttonStyle(.borderless).disabled(!available).accessibilityAddTraits(i == current ? .isSelected : [])
                     }.id(chapter.start)
                 }
             }
@@ -328,16 +377,16 @@ struct NowListening: View {
             HStack {
                 Button { player.browsing = false } label: {
                     VStack(alignment: .leading) {
-                        Text("Now Playing").font(.caption)
+                        Text(player.waitingForNarration ? "Waiting for narration" : "Now Playing").font(.caption)
                         Text(book.title).lineLimit(1)
                     }
                 }
                 Spacer()
                 Button {
-                    if player.playing || player.preparing { player.pause() } else { player.play() }
+                    if player.wantsPlayback { player.pause() } else { player.play() }
                 } label: {
-                    Image(systemName: player.playing || player.preparing ? "pause.circle.fill" : "play.circle.fill")
-                        .font(.title).accessibilityLabel(player.playing || player.preparing ? "Pause" : "Resume")
+                    Image(systemName: player.wantsPlayback ? "pause.circle.fill" : "play.circle.fill")
+                        .font(.title).accessibilityLabel(player.wantsPlayback ? "Pause" : "Resume")
                 }
             }.buttonStyle(.borderless)
         }

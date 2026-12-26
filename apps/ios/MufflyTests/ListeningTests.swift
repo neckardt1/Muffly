@@ -30,7 +30,23 @@ struct ListeningTests {
         #expect(log.progress(book, owner: me, speed: 150).text.contains("5:00 ready"))
         book.edition?.estimated_seconds = 5550
         #expect(log.progress(book, owner: me, speed: 150).text == "≈1h 0m left in book at 1.50× · 5:00 ready")
-        #expect(log.progress(book, owner: me, speed: 150, current: 600).recent == nil)
+        #expect(log.progress(book, owner: me, speed: 150, current: 600).recent != nil)
+    }
+
+    @Test func frontierAndOfflineAheadAreDistinct() {
+        var book = Book(slug: "fixture", title: "Fixture", owner_id: UUID(), parts: 1, mime: "audio/mpeg")
+        let segments = [100.0, 200, 300].map { Book.Segment(title: "Chapter", seconds: $0, paths: []) }
+        book.edition = .init(status: "ready", segments: segments)
+        #expect(book.atNarrationFrontier(600))
+        #expect(!book.atNarrationFrontier(599))
+        #expect(book.offlineAhead(at: 60) { $0 != 1 } == 40)
+        #expect(book.offlineAhead(at: 110) { $0 != 1 } == 0)
+        #expect(book.offlineAhead(at: 310) { _ in true } == 290)
+        let extended = segments + [.init(title: "Next", seconds: 30, paths: [])]
+        book.edition = .init(status: "ready", segments: extended)
+        #expect(!book.atNarrationFrontier(600))
+        book.edition = .init(status: "complete", segments: extended)
+        #expect(!book.atNarrationFrontier(630))
     }
 
     @Test func catchUpUsesLatestPositionNotFurthest() {
