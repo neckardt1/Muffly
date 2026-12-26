@@ -26,6 +26,25 @@ struct CommandTests {
         #expect(!permitted(backend: "https://other.example"))
     }
 
+    @Test func externalLinksRequireVisibleUserActivatedHTTPNavigation() {
+        let url = URL(string: "https://example.org/read")!
+        #expect(ModuleSite.externalURL(url, linkActivated: true, visible: true) == url)
+        #expect(ModuleSite.externalURL(url, linkActivated: false, visible: true) == nil)
+        #expect(ModuleSite.externalURL(url, linkActivated: true, visible: false) == nil)
+        for target in ["javascript:alert(1)", "file:///etc/passwd", "https://user@example.org/", "muffly://photos/"] {
+            #expect(ModuleSite.externalURL(URL(string: target), linkActivated: true, visible: true) == nil)
+        }
+    }
+
+    @Test func partialRefreshRetainsLastKnownResultsInsteadOfMakingThemDisappear() {
+        let previous = CommandData(sites: [.init(slug: "old", title: "Old")], books: [.init(slug: "book", title: "Book")])
+        let refreshed = CommandData(sites: [])
+        let combined = refreshed.fillingMissing(from: previous)
+        #expect(combined.sites?.isEmpty == true)
+        #expect(combined.books?.first?.title == "Book")
+        #expect(!refreshed.complete)
+    }
+
     @Test func pinnedTasksRespectVisibilityAndPromotionOrder() throws {
         let first = UUID(), later = UUID(), hidden = UUID()
         let payload = """

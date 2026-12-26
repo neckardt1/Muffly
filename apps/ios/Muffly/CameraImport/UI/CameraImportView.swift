@@ -107,7 +107,7 @@ struct CameraImportView: View {
         }
         .tint(accent)
         .onChange(of: presenting, initial: true) { model.presentingUI = presenting }
-        .sheet(isPresented: $accountPresented) { PhotoAccountView(account: model.account) }
+        .sheet(isPresented: $accountPresented) { PhotoAccountView(account: model.account, photoContext: true) }
         .sheet(isPresented: $reviewPresented) { SuggestionReview(model: model).tint(accent) }
         .onChange(of: model.account.userID) { reviewPresented = false }
         #if targetEnvironment(simulator)
