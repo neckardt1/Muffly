@@ -6,6 +6,7 @@ struct RankedFrame: Codable, Sendable {
     let rank: Int
     let choice: PhotoChoice
     var verdict: EditVerdict?
+    var rankScore: Int { (verdict?.score ?? choice.score ?? 0) * 10 }
 }
 
 struct PhotoSuggestion: Identifiable, Sendable {
@@ -18,22 +19,17 @@ struct PhotoSuggestion: Identifiable, Sendable {
     var id: UUID { frame.choice.job }
     var inspectorURL: URL { edit ?? preview }
 
-    struct Group: Identifiable {
-        let id: UUID
-        let items: [PhotoSuggestion]
-        var captured: Date? { items.compactMap { $0.shot.date }.max() }
+    func precedes(_ other: Self) -> Bool {
+        if frame.rankScore != other.frame.rankScore { return frame.rankScore > other.frame.rankScore }
+        let date = shot.date ?? .distantPast
+        let otherDate = other.shot.date ?? .distantPast
+        if date != otherDate { return date > otherDate }
+        return id.uuidString < other.id.uuidString
     }
 
-    static func grouped(_ items: [Self]) -> [Group] {
-        Dictionary(grouping: items) { $0.batch ?? $0.frame.parent }.map { id, photos in
-            Group(id: id, items: photos.sorted {
-                ($0.frame.verdict?.score ?? $0.frame.choice.score ?? 0) >
-                    ($1.frame.verdict?.score ?? $1.frame.choice.score ?? 0)
-            })
-        }.sorted { first, second in
-            if first.captured == second.captured { return first.id.uuidString < second.id.uuidString }
-            return (first.captured ?? .distantPast) > (second.captured ?? .distantPast)
-        }
+    // A higher score may have arrived while Photos was saving this edit.
+    func nextAfterDecision(in remaining: [Self]) -> Self? {
+        remaining.first { precedes($0) } ?? remaining.last
     }
 
     static func neighbor(_ id: UUID, _ step: Int, in items: [Self]) -> Self? {
@@ -150,13 +146,13 @@ actor ImportHistory {
     }
 
     func suggestions() throws -> [PhotoSuggestion] {
-        let items = try jobs("SELECT manifest FROM suggestions ORDER BY captured DESC, rowid").map { job in
+        let items = try jobs("SELECT manifest FROM suggestions").map { job in
             guard let frame = job.selection, let shot = job.shots.first else { throw HistoryError() }
             let edit = frame.verdict == nil ? nil : editURL(job.id)
             return PhotoSuggestion(frame: frame, shot: shot, preview: previewURL(job.id), edit: edit,
                                    onPhone: edit != nil || staged(job, 0) != nil, batch: job.batch)
         }
-        return PhotoSuggestion.grouped(items).flatMap(\.items)
+        return items.sorted { $0.precedes($1) }
     }
 
     // Ranked children still refer to the parent's original slot. The SQLite

@@ -14,19 +14,21 @@ private let jpeg = Data([0xff, 0xd8, 0xff, 0xd9])
 struct PhotoServiceTests {
     let job = UUID(uuidString: burst)!
 
-    private func service(token: @escaping @MainActor (Bool) -> String = { _ in "test" }) -> SupabasePhotoService {
+    private func service(allowCellular: @escaping @MainActor () -> Bool = { false },
+                         wifiOrWired: @escaping @MainActor () -> Bool? = { nil },
+                         token: @escaping @MainActor (Bool) -> String = { _ in "test" }) -> SupabasePhotoService {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [PhotoProtocol.self]
         return SupabasePhotoService(userID: UUID(uuidString: owner)!, session: URLSession(configuration: config),
-                                    token: token)
+                                    allowCellular: allowCellular, wifiOrWired: wifiOrWired, token: token)
     }
 
     @Test func sendsOnlyJobAndFormatsThenRefreshesExpiredSessionOnce() async throws {
         var calls = [Bool]()
-        let client = service { force in
+        let client = service(token: { force in
             calls.append(force)
             return force ? "test" : "expired"
-        }
+        })
         let status = try await client.begin(job: job, formats: ["arw", "dng"])
         #expect(calls == [false, true])
         #expect(status.stage == .previews)
@@ -62,12 +64,65 @@ struct PhotoServiceTests {
         try await client.uploadRAW(file, path: #require(status.raw))
         try await client.download(path: "\(child)/result.jpg", to: file)
         #expect(try Data(contentsOf: file) == jpeg)
+        #expect(client.usage.previewUploaded == Int64(jpeg.count))
+        #expect(client.usage.rawUploaded == Int64("raw bytes".utf8.count))
+        #expect(client.usage.downloaded == Int64(jpeg.count))
+        #expect(client.usage.completedJPEGs == 1)
         let saved = try await client.action(job: choice.job, action: .saved)
         #expect(saved.stage == .saved)
     }
 
+    @Test func pauseCancelsOnlyTheReattachedTransferDuringPolling() async throws {
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        var request = URLRequest(url: PhotoProject.url.appending(path: "storage/v1/object/photos/\(object)/preview/1.jpg"))
+        let differentMethod = session.dataTask(with: request)
+        request.httpMethod = "POST"
+        let matching = session.dataTask(with: request)
+        var other = request
+        other.url = PhotoProject.url.appending(path: "storage/v1/object/photos/\(child)/preview/1.jpg")
+        let otherJob = session.dataTask(with: other)
+        other.url = PhotoProject.url.appending(path: "storage/v1/object/photos/\(suggestion)/\(burst)/preview/1.jpg")
+        let otherOwner = session.dataTask(with: other)
+        let waiting = Task {
+            try await PhotoTransfers.waitForPrevious([matching, differentMethod, otherOwner, otherJob], matching: request)
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        waiting.cancel()
+        await #expect(throws: CancellationError.self) { try await waiting.value }
+        #expect(matching.state == .canceling || matching.state == .completed)
+        #expect(differentMethod.state == .suspended)
+        #expect(otherJob.state == .suspended)
+        #expect(otherOwner.state == .suspended)
+    }
+
+    @Test func wifiPolicyGatesEveryPhotoRequestUntilExplicitCellularOptIn() async throws {
+        var cellular = false
+        var calls = 0
+        let client = service(allowCellular: { cellular }, wifiOrWired: { false }) { _ in
+            calls += 1
+            return cellular ? "cellular-enabled" : "wifi-only"
+        }
+        let waiting = Task { try await client.uploadPreview(jpeg, job: job, index: 1) }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(calls == 0)
+        waiting.cancel()
+        await #expect(throws: CancellationError.self) { try await waiting.value }
+        cellular = true
+        try await client.uploadPreview(jpeg, job: job, index: 1)
+        #expect(calls == 1)
+        let wifi = service(allowCellular: { false }, wifiOrWired: { true }) { _ in "wifi-only" }
+        _ = try await wifi.status(job: job)
+        try await wifi.uploadPreview(jpeg, job: job, index: 1)
+        var request = URLRequest(url: PhotoProject.url)
+        PhotoNetworkPolicy.apply(&request, allowsCellular: false)
+        #expect(!request.allowsCellularAccess)
+        PhotoNetworkPolicy.apply(&request, allowsCellular: true)
+        #expect(request.allowsCellularAccess)
+    }
+
     @Test func rejectsUnexpectedPathsAndSizesBeforeRequestingToken() async throws {
-        let client = service { _ in Issue.record("Unexpected request"); return "test" }
+        let client = service(token: { _ in Issue.record("Unexpected request"); return "test" })
         let file = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: file) }
         try Data([0]).write(to: file)
@@ -84,7 +139,7 @@ struct PhotoServiceTests {
     }
 
     @Test func refusesRedirectsForPrivateUploads() async throws {
-        let client = service { _ in "redirect" }
+        let client = service(token: { _ in "redirect" })
         do {
             try await client.uploadPreview(jpeg, job: job, index: 1)
             Issue.record("A photo upload followed a redirect")
@@ -93,7 +148,7 @@ struct PhotoServiceTests {
 
     @Test func conflictsReturnToQueueWithoutReplayingBytesOrExposingServerText() async throws {
         var requests = 0
-        let client = service { _ in requests += 1; return "duplicate" }
+        let client = service(token: { _ in requests += 1; return "duplicate" })
         do {
             try await client.uploadPreview(jpeg, job: job, index: 1)
             Issue.record("Expected a conflict")
@@ -132,6 +187,10 @@ private final class PhotoProtocol: URLProtocol {
                                            headerFields: ["Location": url.absoluteString])!
             client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: url), redirectResponse: response)
             return respond(307)
+        case "Bearer wifi-only":
+            guard !request.allowsCellularAccess else { return respond(403) }
+        case "Bearer cellular-enabled":
+            guard request.allowsCellularAccess else { return respond(403) }
         case "Bearer test": break
         default: return respond(403)
         }

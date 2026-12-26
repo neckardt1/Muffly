@@ -29,6 +29,16 @@ final class ImportModel {
     private(set) var issues: [PhotoIssue] = []
     private(set) var lastReceipt: ImportReceipt?
     private(set) var workingBytes: Int64 = 0
+    private(set) var allowsCellularPhotos = false
+    private(set) var changingPhotoNetwork = false
+    private var networkChangeID = UUID()
+    var waitingForUnlock: Bool {
+        processing && account.needsTokenRefresh && !UIApplication.shared.isProtectedDataAvailable
+    }
+    var waitingForWiFi: Bool {
+        input != .sample && processing &&
+            PhotoNetworkPolicy.waitsForWiFi(allowsCellular: allowsCellularPhotos, wifiOrWired: PhotoConnectivity.shared.wifiOrWired)
+    }
     var presentingUI = false
     private(set) var isStopping = false
     private(set) var activity = ImportActivity()
@@ -73,10 +83,14 @@ final class ImportModel {
         self.library = library
         testService = service
         self.cameraFolder = cameraFolder ?? CameraFolder(owner: account.userID)
+        restorePhotoNetwork()
     }
 
     func accountChanged(openCamera: Bool) {
         cancelResume()
+        networkChangeID = UUID()
+        changingPhotoNetwork = false
+        restorePhotoNetwork()
         stopReader()
         task?.cancel()
         consumer = nil
@@ -141,6 +155,12 @@ final class ImportModel {
         restorePause()
         do {
             let db = try queue(owner)
+            // An upgrade may reconnect tasks queued by an older version that
+            // allowed cellular. Cancel only those requests, not safe existing work.
+            if !allowsCellularPhotos && testService == nil {
+                await PhotoTransfers.shared.cancel(owner: owner, onlyCellularEligible: true)
+                guard id == runID, !Task.isCancelled else { return }
+            }
             // Returning to the foreground or granting Photos access should restart
             // only the affected saves, not rerun edited photos or other failed jobs.
             if !stopped && testService == nil && PhotoLibrary.canRetry {
@@ -159,7 +179,7 @@ final class ImportModel {
             // A cold launch from a review alert needs the suggestions before
             // navigation, even if this launch also restarts another upload.
             await refreshSuggestions(id, storage: true)
-            if id == runID, hasWork, !stopped, error == nil, !processing, !Task.isCancelled { drain() }
+            if id == runID, hasWork, !stopped, error == nil, !processing, !changingPhotoNetwork, !Task.isCancelled { drain() }
         } catch {
             if id == runID, !Task.isCancelled { self.error = error.localizedDescription }
         }
@@ -397,11 +417,43 @@ final class ImportModel {
         if input == .sample, let sampleService { return sampleService }
         if let testService { return testService }
         guard let owner = account.userID else { throw PhotoAccount.Failure.expired }
-        return SupabasePhotoService(userID: owner, transfers: .shared) { [account] refresh in
+        return SupabasePhotoService(userID: owner, transfers: .shared,
+            allowCellular: { [weak self] in self?.allowsCellularPhotos ?? false },
+            wifiOrWired: { PhotoConnectivity.shared.wifiOrWired }) { [account] refresh in
             while (refresh || account.needsTokenRefresh) && !UIApplication.shared.isProtectedDataAvailable {
                 try await Task.sleep(for: .seconds(2))
             }
             return try await account.token(for: owner, forceRefresh: refresh)
+        }
+    }
+
+    private var photoNetworkKey: String? {
+        (testService?.userID ?? account.userID).map { "photo-cellular-enabled." + $0.uuidString }
+    }
+
+    private func restorePhotoNetwork() {
+        allowsCellularPhotos = photoNetworkKey.map { UserDefaults.standard.bool(forKey: $0) } ?? false
+    }
+
+    func setAllowsCellularPhotos(_ enabled: Bool) {
+        guard input != .sample, let owner = testService?.userID ?? account.userID,
+              let key = photoNetworkKey, enabled != allowsCellularPhotos else { return }
+        allowsCellularPhotos = enabled
+        UserDefaults.standard.set(enabled, forKey: key)
+        let id = UUID()
+        networkChangeID = id
+        changingPhotoNetwork = true
+        let previous = task
+        // An existing background request retains its previous cellular policy.
+        // Cancel just this account's photo requests and then reconcile each
+        // exact storage object under the new setting. Never stop camera ingest.
+        previous?.cancel()
+        Task {
+            if testService == nil { await PhotoTransfers.shared.cancel(owner: owner) }
+            await previous?.value
+            guard id == networkChangeID, owner == (testService?.userID ?? account.userID) else { return }
+            changingPhotoNetwork = false
+            if !stopped { await resumeSaved() }
         }
     }
 
@@ -504,6 +556,12 @@ final class ImportModel {
                 let service = try service()
                 let db = try queue(service.userID)
                 let capture = CameraImport(service: service, destination: nil, history: db)
+                capture.copiedWork = { [weak self] in
+                    guard let self, id == readerID, !stopped else { return }
+                    if testService == nil { PhotoBackground.schedule() }
+                    if processing { consumer?.addedWork = true }
+                    else if error == nil && !changingPhotoNetwork { Task { await self.resumeSaved() } }
+                }
                 let device = source ?? self.source(for: input, id: id)
                 let result = try await capture.run(source: device, copyOnly: true) { [self] state in
                     guard id == readerID else { return }
@@ -581,7 +639,7 @@ final class ImportModel {
 
     // Exactly one consumer owns remote operations, including retries and PhotoKit receipts.
     private func drain(sample: Bool = false, recovery: CameraImport.Recovery? = nil, target: UUID? = nil) {
-        guard !processing, !isStopping else { return }
+        guard !processing, !isStopping, !changingPhotoNetwork else { return }
         let recoveryJob = recovery == nil ? nil : target ?? progress.jobID
         let previous = task
         let id = UUID()
@@ -637,7 +695,7 @@ final class ImportModel {
                 if Task.isCancelled {
                     if sample { self.error = "The preview was paused." }
                     else if stopped { self.error = "Resume to continue. Work already on the server may finish while paused." }
-                    activity.finish("Import paused")
+                    activity.finish(changingPhotoNetwork ? "Applying network preference" : "Import paused")
                 } else if case ImportFailure.needsCard(let file) = error {
                     if let job = progress.jobID { try? await history?.needsCard(job) }
                     guard id == runID else { return }
