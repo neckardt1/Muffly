@@ -118,6 +118,22 @@ struct ShellCatalogTests {
         #expect(shell.badge(at: now.addingTimeInterval(86400)) == 7)
     }
 
+    @Test func remoteTapUsesOnlyCurrentAccountsUnreadDueAlerts() throws {
+        var shell = try directory()
+        let now = try #require(ISO8601DateFormatter().date(from: "2026-01-02T12:00:00Z"))
+        let due = try #require(shell.notifications.first { $0.title == "New" })
+        let scheduled = try #require(shell.notifications.first { $0.title == "Later" })
+        let quiet = try #require(shell.notifications.first { $0.title == "Quiet" })
+        #expect(shell.alertDestination(due.id, at: now) == .experience(slug))
+        #expect(shell.alertDestination(scheduled.id, at: now) == nil)
+        #expect(shell.alertDestination(scheduled.id, at: scheduled.at) == .module(.photos))
+        #expect(shell.alertDestination(quiet.id, at: now) == nil)
+        let anotherAccount = try directory()
+        #expect(anotherAccount.alertDestination(due.id, at: now) == nil)
+        shell.notifications.removeAll { $0.id == due.id }
+        #expect(shell.alertDestination(due.id, at: now) == nil)
+    }
+
     @Test func privateForegroundChangesAreOnlyOwnerScopedInvalidations() throws {
         let owner = UUID()
         let updates = ShellUpdates(owner: owner)

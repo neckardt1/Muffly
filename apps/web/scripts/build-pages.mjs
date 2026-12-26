@@ -29,9 +29,11 @@ await mkdir(out);
 execFileSync(process.execPath, [vite, "build", "--emptyOutDir", "--outDir", out], { cwd: webRoot, stdio: "inherit", env });
 await copyFile(join(webRoot, "404.html"), join(out, "404.html"));
 // A direct universal link can enter here before any client-side router is running.
-await mkdir(join(out, "experience"));
 const entry = await readFile(join(out, "index.html"), "utf8");
-await writeFile(join(out, "experience/index.html"), entry.replaceAll('"./', '"../'));
+for (const path of ["apps", "experience"]) {
+  await mkdir(join(out, path));
+  await writeFile(join(out, path, "index.html"), entry.replaceAll('"./', '"../'));
+}
 console.log("Built the apps SPA, GitHub Pages fallback, and OAuth consent page.");
 
 // Claim only Muffly screens. Keep auth callbacks and fragment links in the browser.

@@ -33,22 +33,27 @@ final class PushDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCen
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification)
         async -> UNNotificationPresentationOptions {
         let info = notification.request.content.userInfo
-        guard let owner = (info["reviewOwner"] ?? info["dotOwner"]) as? String else { return [] }
-        return await MainActor.run { ImportModel.shared.account.userID?.uuidString == owner ? [.banner] : [] }
+        if notification.request.trigger is UNPushNotificationTrigger {
+            guard info["muffly"] as? String == "dot", let notice = info["dotNotice"] as? String,
+                  await PushDevice.shared.remoteNotice(notice, tapped: false) else { return [] }
+            return [.banner]
+        }
+        let dot = info["dotOwner"] as? String
+        guard let raw = (info["reviewOwner"] as? String) ?? dot, let owner = UUID(uuidString: raw) else { return [] }
+        return await MainActor.run {
+            guard ImportModel.shared.account.userID == owner,
+                  dot == nil || (!PushDevice.configured && DotAlerts.enabled(owner)) else { return [] }
+            return [.banner]
+        }
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
-        let info = response.notification.request.content.userInfo
-        if let owner = info["dotOwner"] as? String, let notice = info["dotNotice"] as? String {
-            let target = info["target"] as? String
-            let custom = info["custom"] as? Bool ?? false
-            await PushDevice.shared.openNotice(owner: owner, notice: notice, target: target, custom: custom)
-        } else if let owner = info["reviewOwner"] as? String {
-            await PushDevice.shared.openReview(owner: owner)
-        } else if let kind = info["muffly"] as? String, ["habits", "photos"].contains(kind) {
-            let owner = info["owner"] as? String
-            await PushDevice.shared.openRemote(kind: kind, owner: owner)
-        }
+        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else { return }
+        let request = response.notification.request
+        let info = request.content.userInfo as? [String: Any] ?? [:]
+        await PushDevice.shared.openTap(info.compactMapValues { $0 as? String },
+                                        remote: request.trigger is UNPushNotificationTrigger,
+                                        custom: info["custom"] as? Bool ?? false)
     }
 }
 
@@ -57,6 +62,8 @@ final class PushDevice {
     static let shared = PushDevice()
     static let configured = Bundle.main.object(forInfoDictionaryKey: "MufflyPushEntitlements") as? String == "Muffly.entitlements"
     private var api: AccountAPI?
+    @ObservationIgnored private var updating: Task<Void, Never>?
+    @ObservationIgnored private var tap = 0
     var status: String?
     struct Destination: Equatable {
         let owner: UUID
@@ -64,6 +71,28 @@ final class PushDevice {
         var notice: UUID? = nil
     }
     var destination: Destination?
+
+    func cancelPendingTap() {
+        tap += 1
+        destination = nil
+    }
+
+    func openTap(_ info: [String: String], remote: Bool, custom: Bool) async {
+        // Even an expired or malformed tap supersedes a slower lookup.
+        cancelPendingTap()
+        if remote {
+            guard let kind = info["muffly"] else { return }
+            if kind == "dot", let notice = info["dotNotice"] {
+                _ = await remoteNotice(notice, tapped: true)
+            } else if let device = info["device"] {
+                openRemote(kind: kind, device: device, owner: info["owner"])
+            }
+        } else if let owner = info["dotOwner"], let notice = info["dotNotice"] {
+            openNotice(owner: owner, notice: notice, target: info["target"], custom: custom)
+        } else if let owner = info["reviewOwner"] {
+            openReview(owner: owner)
+        }
+    }
 
     private let reviewID = "com.neckardt.Muffly.photo-review"
 
@@ -96,15 +125,32 @@ final class PushDevice {
     func openNotice(owner: String, notice: String, target: String?, custom: Bool) {
         let account = ImportModel.shared.account
         account.restoreIfUnlocked()
-        guard let signedIn = account.userID, UUID(uuidString: owner) == signedIn,
+        guard !Self.configured, let signedIn = account.userID, UUID(uuidString: owner) == signedIn, DotAlerts.enabled(signedIn),
               let id = UUID(uuidString: notice) else { return }
         destination = .init(owner: signedIn, link: ShellCatalog.Notice.destination(target, custom: custom), notice: id)
     }
 
-    func openRemote(kind: String, owner: String?) {
+    // APNs only supplies an opaque ID. Resolve it against a fresh authenticated
+    // directory, even if we have an older copy of this notice on this phone.
+    func remoteNotice(_ notice: String, tapped: Bool) async -> Bool {
+        guard Self.configured, let id = UUID(uuidString: notice) else { return false }
+        let current = tap
         let account = ImportModel.shared.account
         account.restoreIfUnlocked()
-        guard let signedIn = account.userID else { return }
+        guard let owner = account.userID, DotAlerts.enabled(owner) else { return false }
+        let session = AccountAPI(account: account, owner: owner)
+        guard let data = try? await session.rpc("muffly_shell", ["p_owner": session.id]),
+              session.active, current == tap, DotAlerts.enabled(owner),
+              let link = try? ShellCatalog.decode(data).alertDestination(id, at: .now) else { return false }
+        if tapped { destination = .init(owner: owner, link: link, notice: id) }
+        return true
+    }
+
+    private func openRemote(kind: String, device: String, owner: String?) {
+        let account = ImportModel.shared.account
+        account.restoreIfUnlocked()
+        guard Self.configured, let signedIn = account.userID, registeredOwner == signedIn,
+              let id = UUID(uuidString: device), id == installation else { return }
         if let owner, UUID(uuidString: owner) != signedIn { return }
         switch kind {
         case "habits": destination = .init(owner: signedIn, link: .home)
@@ -119,17 +165,53 @@ final class PushDevice {
         center.removeDeliveredNotifications(withIdentifiers: [reviewID])
     }
 
-    private var installation: String {
-        let key = "pushInstallation"
-        if let id = UserDefaults.standard.string(forKey: key) { return id }
-        let id = UUID().uuidString.lowercased()
-        UserDefaults.standard.set(id, forKey: key)
-        return id
+    private var installation: UUID? {
+        get { UserDefaults.standard.string(forKey: "pushInstallation").flatMap(UUID.init(uuidString:)) }
+        set { UserDefaults.standard.set(newValue?.uuidString.lowercased(), forKey: "pushInstallation") }
+    }
+
+    private var registeredOwner: UUID? {
+        get { UserDefaults.standard.string(forKey: "pushOwner").flatMap(UUID.init(uuidString:)) }
+        set { UserDefaults.standard.set(newValue?.uuidString, forKey: "pushOwner") }
+    }
+
+    // Retire locally before network I/O. Only opaque installation and owner
+    // IDs survive sign-out. Another account never retries these requests.
+    private var removals = UserDefaults.standard.dictionary(forKey: "pushRemovals") as? [String: String] ?? [:] {
+        didSet { UserDefaults.standard.set(removals, forKey: "pushRemovals") }
+    }
+    private var preferences = Set(UserDefaults.standard.stringArray(forKey: "pushPreferencesPending") ?? []) {
+        didSet { UserDefaults.standard.set(Array(preferences), forKey: "pushPreferencesPending") }
+    }
+
+    func syncPending(for owner: UUID?) -> Bool {
+        guard let id = owner?.uuidString.lowercased() else { return false }
+        return preferences.contains(id) || removals.values.contains(id)
+    }
+
+    private func retire(_ fallback: UUID?) {
+        if let id = installation?.uuidString.lowercased(), removals[id] == nil,
+           let owner = registeredOwner ?? api?.owner ?? fallback {
+            removals[id] = owner.uuidString.lowercased()
+        }
+        registeredOwner = nil
     }
 
     func connect(_ account: PhotoAccount) async {
-        guard Self.configured, let owner = account.userID else { return }
+        guard let owner = account.userID else { return }
         let session = AccountAPI(account: account, owner: owner)
+        guard Self.configured else {
+            if installation != nil {
+                retire(owner)
+                UIApplication.shared.unregisterForRemoteNotifications()
+            }
+            if removals.values.contains(session.id) { await update(.remove, session) }
+            return
+        }
+        if let previous = api?.owner ?? registeredOwner, previous != owner { stop() }
+        // Upgrading from local delivery must retire scheduled alerts even offline.
+        DotAlerts.cancelLocal(owner)
+        if !DotAlerts.enabled(owner) { await DotAlerts.dismissDelivered(for: owner, account: account) }
         let settings = await UNUserNotificationCenter.current().notificationSettings()
         guard session.active else { return }
         switch settings.authorizationStatus {
@@ -137,38 +219,87 @@ final class PushDevice {
             api = session
             status = "Registering this iPhone…"
             UIApplication.shared.registerForRemoteNotifications()
-        case .denied: if api != nil || UserDefaults.standard.string(forKey: "pushInstallation") != nil { await disconnect(account) }
+        case .denied: if api != nil || installation != nil { stop(owner: owner) }
         default: break
         }
+        if removals.values.contains(session.id) { await update(.remove, session) }
+        if preferences.contains(session.id), registeredOwner == owner { await update(.alerts, session) }
     }
 
     func register(_ token: String) async {
         guard let api, api.active else { return }
-        do {
-            try await api.rpc("muffly_device", ["p_installation": installation, "p_token": token,
-                                                "p_sandbox": _isDebugAssertConfiguration()])
-            if api.active { status = "Device registered. Remote delivery has not been verified." }
-        } catch {
-            if api.active { status = "Couldn’t save this device. Retry when connected." }
-        }
+        await update(.register(token), api)
     }
 
-    func stop() {
+    func syncAlerts(for owner: UUID) {
+        guard Self.configured else { return }
+        preferences.insert(owner.uuidString.lowercased())
+        guard let api, api.owner == owner else { return }
+        Task { await update(.alerts, api) }
+    }
+
+    private enum Update { case register(String), alerts, remove }
+
+    // Serialize the device writes so a slow registration can't undo a mute
+    // or restore the binding after sign-out. Foreground registration retries.
+    private func update(_ change: Update, _ session: AccountAPI) async {
+        let previous = updating
+        let task = Task {
+            await previous?.value
+            guard session.active else { return }
+            let enabled = DotAlerts.enabled(session.owner)
+            do {
+                switch change {
+                case .register(let token):
+                    guard api?.owner == session.owner else { return }
+                    if registeredOwner != session.owner || installation == nil {
+                        registeredOwner = nil
+                        installation = UUID()
+                    }
+                    guard let id = installation else { return }
+                    try await session.rpc("muffly_device", ["p_installation": id.uuidString.lowercased(), "p_token": token,
+                        "p_sandbox": _isDebugAssertConfiguration(), "p_dot_alerts": enabled])
+                    guard session.active, api?.owner == session.owner, installation == id else { return }
+                    registeredOwner = session.owner
+                case .alerts:
+                    guard api?.owner == session.owner, registeredOwner == session.owner, let installation else { return }
+                    try await session.rpc("muffly_alerts", ["p_installation": installation.uuidString.lowercased(), "p_enabled": enabled])
+                    guard self.installation == installation else { return }
+                case .remove:
+                    for (id, owner) in removals where owner == session.id {
+                        guard session.active else { return }
+                        try await session.rpc("muffly_device", ["p_installation": id])
+                        if installation?.uuidString.lowercased() == id { installation = nil }
+                        removals.removeValue(forKey: id)
+                    }
+                    return
+                }
+                if session.active && api?.owner == session.owner {
+                    if enabled == DotAlerts.enabled(session.owner) { preferences.remove(session.id) }
+                    status = "Device registered. Remote delivery has not been verified."
+                }
+            } catch {
+                if session.active && api?.owner == session.owner { status = "Couldn’t update this device. Retry when connected." }
+            }
+        }
+        updating = task
+        await task.value
+    }
+
+    func stop(owner: UUID? = nil) {
+        retire(owner)
         api = nil
+        installation = nil
         status = nil
-        destination = nil
+        cancelPendingTap()
         clearReview()
         UIApplication.shared.unregisterForRemoteNotifications()
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
     }
 
     func disconnect(_ account: PhotoAccount) async {
-        stop()
-        guard UserDefaults.standard.string(forKey: "pushInstallation") != nil else { return }
+        stop(owner: account.userID)
         guard let owner = account.userID else { return }
-        let session = AccountAPI(account: account, owner: owner)
-        if (try? await session.rpc("muffly_device", ["p_installation": installation])) != nil {
-            UserDefaults.standard.removeObject(forKey: "pushInstallation")
-        }
+        await update(.remove, AccountAPI(account: account, owner: owner))
     }
 }

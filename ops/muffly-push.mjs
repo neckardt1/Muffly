@@ -40,14 +40,15 @@ export function provider({team,keyId}, key) {
 export function deliver(row, bearer, open = connect) {
   return new Promise((resolve,reject) => {
     const host = row.sandbox ? 'api.sandbox.push.apple.com' : 'api.push.apple.com';
+    const dot = row.kind==='dot';
     const client = open('https://'+host);
     const fail = () => { client.destroy(); reject(Error('APNs unavailable')); };
     client.on('error', fail);
     client.setTimeout(15000,fail);
     const request = client.request({
       ':method':'POST', ':path':'/3/device/'+row.token, authorization:'bearer '+bearer,
-      'apns-push-type':'alert', 'apns-topic':'com.neckardt.Muffly', 'apns-collapse-id':row.kind,
-      'apns-expiration':String(Math.floor(Date.now()/1000)+1800)
+      'apns-push-type':'alert', 'apns-topic':'com.neckardt.Muffly', 'apns-collapse-id':dot ? row.stamp : row.kind,
+      'apns-expiration':dot ? '0' : String(Math.floor(Date.now()/1000)+1800)
     });
     let status, body='';
     request.on('response',headers => { status=headers[':status']; });
@@ -59,19 +60,44 @@ export function deliver(row, bearer, open = connect) {
       else if (status===410 || (status===400 && body.includes('BadDeviceToken'))) resolve('retire');
       else reject(Error('Delivery failed'));
     });
-    const text = row.kind==='photos' ? 'Your photo edits are ready.' : 'Habit practice is ready.';
-    request.end(JSON.stringify({aps:{alert:{title:'Muffly',body:text},sound:'default'},muffly:row.kind}));
+    const text = dot ? 'You have a new message.' :
+      row.kind==='photos' ? 'Your photo edits are ready.' : 'Habit practice is ready.';
+    const aps = {alert:{title:'Muffly',body:text},sound:'default'};
+    if (dot) aps.badge=row.badge;
+    const route = dot ? {dotNotice:row.stamp} : {device:row.installation};
+    request.end(JSON.stringify({aps,muffly:row.kind,...route}));
   });
 }
 
+const quote = value => "'" + value.replaceAll("'","''") + "'";
+const device = row => ' where installation='+quote(row.installation)+' and seen='+quote(row.seen);
+const notice = row => ' from muffly_push.dot_pending() d where installation='+quote(row.installation)
+  +' and binding='+quote(row.binding)+' and stamp='+quote(row.stamp);
+
 export function acknowledge(row,result) {
-  const quote = value => "'" + value.replaceAll("'","''") + "'";
-  const match = ' where installation='+quote(row.installation)+' and seen='+quote(row.seen);
-  if (result==='retire') return 'delete from muffly_push.devices'+match;
+  if (result==='retire') return 'delete from muffly_push.devices'+device(row);
   if (result!=='sent') throw Error('No receipt');
+  if (row.kind==='dot') return 'insert into muffly_push.dot_accepted(installation,notice) select installation,stamp::uuid'
+    +notice(row)+' on conflict do nothing';
+  const match = device(row);
   return row.kind==='habits'
     ? 'update muffly_push.devices set reminded='+quote(row.stamp)+match
     : 'update muffly_push.devices set photo_ready=null'+match+' and photo_ready='+quote(row.stamp);
+}
+
+export const queue = `select coalesce(json_agg(d),'[]') from (
+  select p.*, null::bigint badge, null::uuid binding from muffly_push.pending() p
+  union all select * from muffly_push.dot_pending()) d`;
+
+export async function sendDue(row,bearer,run=query,open=connect) {
+  // Earlier network requests can take seconds. Discard superseded alerts
+  // and get the current badge immediately before contacting APNs.
+  if (row.kind==='dot') {
+    const current = await run('select row_to_json(d)'+notice(row)+' and seen='+quote(row.seen));
+    if (!current.trim()) return;
+    row = JSON.parse(current);
+  }
+  await run(acknowledge(row,await deliver(row,bearer(),open)));
 }
 
 async function main() {
@@ -79,9 +105,9 @@ async function main() {
   bearer();
   for (;;) {
     try {
-      const rows = JSON.parse(query("select coalesce(json_agg(d),'[]') from muffly_push.pending() d"));
+      const rows = JSON.parse(query(queue));
       for (const row of rows) {
-        try { query(acknowledge(row,await deliver(row,bearer()))); }
+        try { await sendDue(row,bearer); }
         catch { console.error('APNs delivery failed. Retrying on the next pass.'); }
       }
     } catch { console.error('Push queue unavailable.'); }

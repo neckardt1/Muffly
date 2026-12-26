@@ -54,7 +54,7 @@ struct CameraImportView: View {
                     if !model.needsSignIn {
                         TimelineView(.periodic(from: .now, by: 2)) { _ in stages }
                         if model.lastReceipt == nil && !sample {
-                            Text("Copies RAWs to this iPhone; uploads small previews and only shortlisted RAWs for edits directed by Dot.")
+                            Text("Muffly copies RAWs to this iPhone and uploads small previews. Only the RAWs Dot selects upload for editing.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
@@ -523,7 +523,7 @@ struct CameraImportView: View {
             return model.suggestions.isEmpty ? "All suggestions dismissed." : "Review the finished edits and keep any you like."
         }
         if state.picked == 0 {
-            return "Codex didn’t choose a frame from these bursts."
+            return "No photos were selected from this import."
         }
         return model.previewOnly ? "Sample only. No uploads or changes to Photos." : "Find your edited JPEGs in Photos under Recently Saved."
     }

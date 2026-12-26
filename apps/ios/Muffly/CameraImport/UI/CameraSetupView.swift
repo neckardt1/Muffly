@@ -30,14 +30,14 @@ struct CameraSetupView: View {
                     Text("1. Keep Muffly open until you see Safe to unplug. Each new RAW needs room on this iPhone. Keep your card as a backup. If copying stops, reconnect the same card to finish.")
                     Text("2. Once you see You can switch apps, iOS can upload in the background. The server edits each shortlisted RAW. Reopen Muffly if iOS pauses work or you force quit.")
                     Text("3. You can reconnect for more shots while edits run. Tap a suggestion to inspect the full edit. Pinch or double-tap to zoom.")
-                    Text("For an alert when suggestions are ready, enable notifications in your Muffly account. Reopen Muffly if iOS pauses the import.")
+                    Text("Dot can send you a message when edits are ready. Check Apps for messages or enable alerts in Account.")
                 }
                 Section("How Muffly picks photos") {
                     Text("Shoot ARW or DNG. A matching JPEG helps when the embedded preview is small or missing. Standalone JPEGs are skipped.")
                     Text("Import activity shows average speed during file reads and the total copy time. Preview work overlaps those reads. The speed includes iPhone file writes.")
-                    Text("Each burst covers up to three seconds and 20 shots. Codex sees small previews without camera metadata. Codex uses these only to shortlist frames worth editing. Muffly uploads those RAWs, including maybes, with their metadata.")
-                    Text("Codex scores the finished edits out of ten. Muffly automatically saves at most one keeper per burst. You can compare other suggestions with the saved photo. Keep saves the edited JPEG even offline. Dismiss frees its local copy.")
-                    Text("Muffly saves the returned JPEG with its capture date. After delivery or rejection the server clears the files. Your camera originals stay untouched.")
+                    Text("Dot compares previews across the whole import. The previews have no camera metadata. Only shortlisted RAWs upload with their metadata.")
+                    Text("Dot reviews the finished edits together and chooses what to save or suggest. Keep works offline once the edit is on this phone. Dismiss releases the working copy after sync.")
+                    Text("Muffly saves JPEGs with their capture dates. The server retains pending edits and private review previews. Your camera originals stay untouched.")
                 }
             }
             .navigationTitle("Camera setup")

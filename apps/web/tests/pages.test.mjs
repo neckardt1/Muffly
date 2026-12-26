@@ -107,7 +107,7 @@ test("Pages serves the app and separate OAuth consent on the custom domain and b
     const done = run(out, fixture);
     assert.equal(done.status, 0, done.stderr);
     await assertOwnerValuesAbsent(out, [primaryOwnerId, legacyCanaryId, expectedDigest(legacyCanaryId)]);
-    assert.deepEqual((await readdir(out)).sort(), [".well-known", "404.html", "assets", "audiobooks-sw.js", "experience", "index.html", "oauth", "recall"]);
+    assert.deepEqual((await readdir(out)).sort(), [".well-known", "404.html", "apps", "assets", "audiobooks-sw.js", "experience", "index.html", "oauth", "recall"]);
     assert.deepEqual(await readdir(join(out, "oauth")), ["consent"]);
     assert.deepEqual(await readdir(join(out, "oauth", "consent")), ["index.html"]);
     const assets = await readdir(join(out, "assets"));
@@ -150,7 +150,7 @@ test("Pages serves the app and separate OAuth consent on the custom domain and b
       skip: !process.env.CHROME_BIN && !process.env.GITHUB_ACTIONS
     }, () => checkAutomaticRounds(origin, fixture.NECKARDT_APPS_SUPABASE_URL));
     for (const base of ["/", "/Muffly/", "/NeckardtApps/"]) {
-      for (const path of ["", "index.html", "experience/", "experience/index.html", "recall/", "recall/index.html", "oauth/consent/", "oauth/consent/index.html"]) {
+      for (const path of ["", "index.html", "apps/", "apps/index.html", "experience/", "experience/index.html", "recall/", "recall/index.html", "oauth/consent/", "oauth/consent/index.html"]) {
         const kind = path.startsWith("oauth/") ? "consent" : "apps";
         const query = kind === "consent" ? "?authorization_id=t6iubjdnqfkp4d4odxwleypuhprekmuh" : "";
         const url = new URL(base + path + query, origin);

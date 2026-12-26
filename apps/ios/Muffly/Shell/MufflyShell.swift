@@ -154,6 +154,7 @@ struct MufflyShell: View {
         .onChange(of: incoming, initial: true) { followLink() }
         .onChange(of: replayingIntro) { if !replayingIntro { followLink() } }
         .onChange(of: screen) {
+            PushDevice.shared.cancelPendingTap()
             navigationVersion += 1
             switch screen {
             case .experience(let id): currentExperience = id
@@ -280,7 +281,7 @@ struct MufflyShell: View {
                             Text("Your other tools are available in Apps.")
                         } actions: {
                             Button("Retry") { Task { await store.refresh(account) } }
-                            Button("Open apps") { showApps = true }
+                            Button("Open apps") { navigate(.apps) }
                         }
                     }
                 case .commands(let app): commands(app)
@@ -566,7 +567,13 @@ struct MufflyShell: View {
                         set: { store.allowAlerts($0, account: account) }
                     ))
                 } footer: {
-                    Text("Allow notifications in Device settings. This iPhone checks for updates when you use Muffly and schedules upcoming alerts locally. Messages stay in Apps.")
+                    if PushDevice.configured && PushDevice.shared.syncPending(for: account.userID) {
+                        Text("Server sync pending. Previous alerts may still arrive. Reopen Muffly online to retry.")
+                    } else if PushDevice.configured {
+                        Text("Allow notifications in Device settings. This iPhone receives generic alerts from Dot. Messages stay in Apps.")
+                    } else {
+                        Text("Allow notifications in Device settings. This iPhone checks for updates when you use Muffly and schedules upcoming alerts locally. Messages stay in Apps.")
+                    }
                 }
             }
         }
@@ -574,7 +581,10 @@ struct MufflyShell: View {
 
     private func row(_ title: String, _ icon: String, _ color: Color, _ detail: String? = nil,
                      action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        Button {
+            PushDevice.shared.cancelPendingTap()
+            action()
+        } label: {
             HStack(spacing: 12) {
                 Image(systemName: icon).foregroundStyle(color).frame(width: 24).accessibilityHidden(true)
                 Text(title).foregroundStyle(.primary).multilineTextAlignment(.leading)
@@ -632,6 +642,7 @@ struct MufflyShell: View {
     }
 
     private func accept(_ link: MufflyLink) {
+        PushDevice.shared.cancelPendingTap()
         deferred = nil
         if showAccount {
             // The latest requested route may replace a sign-in intent. When an
@@ -656,6 +667,7 @@ struct MufflyShell: View {
     }
 
     private func navigate(_ link: MufflyLink) {
+        PushDevice.shared.cancelPendingTap()
         if account.userID == nil && link.needsAccount {
             pending = link
             showAccount = true
@@ -687,6 +699,7 @@ struct MufflyShell: View {
     }
 
     private func openBrowser(_ url: URL) {
+        PushDevice.shared.cancelPendingTap()
         browser = BrowserPage(url: url)
     }
 
@@ -812,7 +825,10 @@ struct MufflyShell: View {
     }
 
     private func tab(_ title: String, _ icon: String, _ selected: Bool, badge: Int = 0, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        Button {
+            PushDevice.shared.cancelPendingTap()
+            action()
+        } label: {
             VStack(spacing: 4) {
                 Image(systemName: icon).font(.title3).overlay(alignment: .topTrailing) {
                     if badge > 0 { AppBadge(count: badge) }
@@ -830,12 +846,14 @@ struct MufflyShell: View {
         ShellLauncher(catalog: catalog, now: store.now, failed: store.failed, refresh: {
             await store.refresh(account)
         }, select: { link in
+            PushDevice.shared.cancelPendingTap()
             pickerSelection = link
             showApps = false
         }, standard: {
             screen = .standardHome
             showApps = false
         }, read: { id in
+            PushDevice.shared.cancelPendingTap()
             guard let owner = account.userID else { return }
             Task { await store.read(id, account: account, owner: owner) }
         })

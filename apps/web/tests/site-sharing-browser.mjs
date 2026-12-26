@@ -179,6 +179,7 @@ export async function checkSiteSharing(origin, remote) {
     await unavailable(second);
     await settings(own);
     let person = own.getByRole("region", { name: "Garden guest" });
+    await person.waitFor();
     assert.equal(await person.count(), 1);
     await person.getByRole("link", { name: "Garden" }).waitFor();
     await person.getByRole("link", { name: "Atlas" }).waitFor();
@@ -199,6 +200,7 @@ export async function checkSiteSharing(origin, remote) {
     await share(works, newcomer, "Viewer access granted.");
     await settings(own);
     const mixed = own.getByRole("region", { name: newcomer });
+    await mixed.waitFor();
     assert.equal(await mixed.count(), 1);
     await mixed.getByRole("link", { name: "Works" }).waitFor();
     await mixed.getByRole("link", { name: "Atlas" }).waitFor();

@@ -86,6 +86,11 @@ struct ShellCatalog: Decodable {
         Notice.destination(notice.target, custom: screen(notice.target) != nil)
     }
 
+    // muffly_shell only returns unread messages, including scheduled ones.
+    func alertDestination(_ id: UUID, at now: Date) -> MufflyLink? {
+        notifications.first { $0.id == id && $0.alert && $0.at <= now }.map(destination)
+    }
+
     func screen(_ id: String?) -> Entry? {
         apps.first { !$0.builtin && $0.id == id }
     }
