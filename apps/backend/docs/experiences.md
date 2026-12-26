@@ -96,6 +96,6 @@ A private review uses `'{photos.list,photos.image,photos.choose}'` and one batch
 
 A browser queues offline choices in storage for that origin and account. The iPhone queues them in its own SQLite database. Reopening the app while connected resumes outstanding requests. An importing phone needs permission to save to Photos. See [camera receipts](../photos/README.md).
 
-The browser displays due alerts in the open app. The default iOS build schedules the next seven days of authorized local alerts on sync. A read or removed alert is withdrawn on the next sync. Changes while suspended reach the phone on resume.
+The browser displays due alerts in the open app. The iOS Debug build schedules the next seven days of authorized local alerts on sync. A read or removed alert is withdrawn on the next sync. Changes while suspended reach the phone on resume.
 
-On a push-enabled build with the provider configured, the VPS sends a generic APNs alert instead. It checks opt-in, due time, and unread status again before sending. An alert must be less than a day old and due after the latest opt-in. APNs acceptance is tracked per installation and notice. Acceptance alone never marks a notice read or proves it was displayed. Offline devices can still retrieve unread messages from [Apps](https://apps.neckardt.com/apps/).
+For TestFlight users who enable notifications, the VPS sends a generic APNs alert instead. It checks opt-in, due time, and unread status again before sending. An alert must be less than a day old and due after the latest opt-in. APNs acceptance is tracked per installation and notice. Acceptance alone never marks a notice read or proves it was displayed. Offline devices can still retrieve unread messages from [Apps](https://apps.neckardt.com/apps/).
