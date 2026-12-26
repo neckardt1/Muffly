@@ -212,7 +212,10 @@ export function sync(user: string, slug: string) {
     if (times.length) await sharingClient().rpc("audiobook_heard", {
       p_user:user,p_slug:slug,p_times:times
     }).throwOnError();
-    localStorage.setItem(key, JSON.stringify(data));
+    const previous = historyFor(user,slug);
+    localStorage.setItem(key, JSON.stringify(data.map(row=>({...row,
+      played:previous.find(e=>e.listener===row.listener && e.at_ms===row.at_ms)?.played
+    }))));
     for (const item of entries) localStorage.removeItem(key + ":queued:" + item.at_ms);
   }).finally(() => { if (syncing.get(key) === next) syncing.delete(key); });
   syncing.set(key,next);
@@ -233,6 +236,7 @@ export async function refresh(user: string) {
       await removeAudio(user, old).catch(() => {});
       const log = logKey(user, old.slug);
       localStorage.removeItem(log);
+      localStorage.removeItem(log+":duration");
       for (const entry of pending(log)) localStorage.removeItem(log + ":queued:" + entry.at_ms);
     }
   }

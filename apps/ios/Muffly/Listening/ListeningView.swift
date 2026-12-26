@@ -18,12 +18,17 @@ struct ListeningView: View {
                 if let book = player.book {
                     controls(book)
                 } else {
+                    ContinueBooks(shelf: shelf, speed: player.speed) { book in
+                        player.open(book)
+                        player.play()
+                    }
                     Section { OfflineAudio(shelf: shelf) }
                     Section("Library") {
                         ForEach(shelf.books) { book in
                             Button { player.open(book) } label: {
                                 VStack(alignment: .leading) {
                                     Text(book.title).foregroundStyle(.primary)
+                                    Text(shelf.progress(book, speed: player.speed)).font(.subheadline)
                                     Text((book.household == true ? "Shared library" : book.owner_id == shelf.api.owner ? "Mine" : "Shared with me") + " · " + shelf.storage(book.slug))
                                         .font(.caption).foregroundStyle(.secondary)
                                 }
@@ -61,6 +66,7 @@ struct ListeningView: View {
         let chapters = player.chapters
         let current = chapters.lastIndex { $0.start <= player.position } ?? 0
         Section {
+            Text(shelf.progress(book, speed: player.speed, current: player.position)).font(.subheadline)
             Text(shelf.storage(book.slug) + " on this iPhone").font(.caption).foregroundStyle(.secondary)
             if let edition = book.edition {
                 Text("\(clock(book.duration)) ready · \(edition.status.capitalized)").foregroundStyle(.secondary)
@@ -280,6 +286,31 @@ private struct ListeningContents: View {
             .task(id: jump) {
                 await Task.yield()
                 if chapters.indices.contains(current) { proxy.scrollTo(chapters[current].start, anchor: .center) }
+            }
+        }
+    }
+}
+
+struct ContinueBooks: View {
+    let shelf: BookShelf
+    let speed: Int
+    let resume: (Book) -> Void
+
+    var body: some View {
+        let recent = shelf.recent
+        if !recent.isEmpty {
+            Section("Continue Listening") {
+                ForEach(recent) { book in
+                    Button { resume(book) } label: {
+                        HStack {
+                            Image(systemName: "play.circle.fill").font(.title2)
+                            VStack(alignment: .leading) {
+                                Text(book.title).lineLimit(1).foregroundStyle(.primary)
+                                Text(shelf.progress(book, speed: speed)).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
             }
         }
     }

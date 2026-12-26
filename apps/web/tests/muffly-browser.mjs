@@ -209,6 +209,20 @@ export async function checkMuffly(origin, remote) {
     await page.getByRole("button",{name:"Full book"}).click();
     await page.getByText("Saved offline",{exact:true}).waitFor();
     assert.deepEqual(fetched.slice(4).sort(),["silent0","silent1","silent2","silent3"]);
+    await page.getByRole("button",{name:/‹ Library/}).click();
+    rows.audiobook_sync = [{listener:"peer",label:"Alex",seconds:75,at_ms:6000},
+      {listener:owner,label:"You",seconds:24,at_ms:5000}];
+    await page.evaluate(({remote,owner})=>localStorage.setItem("books:"+remote+":"+owner+":speed","150"),{remote,owner});
+    await page.reload();
+    const recent = page.locator(".resume-book").filter({hasText:"Synthetic book"});
+    await recent.getByText(/00:24 in · 04:00 ready at 1.50×/).waitFor();
+    await page.getByText(/0% · 2:01:00 left at 1.50×/).waitFor();
+    await recent.click();
+    await page.waitForFunction(()=>{
+      const el=document.querySelector(".books audio[src]");
+      return el && !el.paused && el.currentTime>=24 && el.currentTime<35 && el.playbackRate===1.5;
+    });
+    await page.getByRole("button",{name:/Catch up to Alex/}).waitFor();
     await open("/sites/");
     await page.getByRole("link", { name: "My site" }).click();
     const frame = page.frameLocator("iframe");

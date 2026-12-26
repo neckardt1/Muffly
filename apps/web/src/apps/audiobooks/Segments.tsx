@@ -2,22 +2,22 @@ import { chapters } from "./chapters";
 import { ChapterNav } from "./ChapterNav";
 import { useEffect, useRef, useState } from "react";
 import { pairs, bulkAllowed, downloaded, segmentAudio, type Book } from "./library";
-import { clock } from "./Audiobooks";
+import { clock, bookProgress } from "./Audiobooks";
 
 const status = { queued:"Preparing more", ready:"2h buffer ready", complete:"Complete",
   credits:"Generation paused · add OpenRouter credit", paused:"Generation paused" };
 
-type Props = { user:string; book:Book; resume:number; speed:number; rate:(n:number)=>void;
+type Props = { auto:boolean; user:string; book:Book; resume:number; speed:number; rate:(n:number)=>void;
   catchUp:(position:number, seek:(time:number)=>void)=>React.ReactNode;
   save:(position:number,played:boolean,flush?:boolean)=>void; jump?:{seconds:number} };
 
-export function Segments({ user, book, resume, speed, rate, save, jump, catchUp }:Props) {
+export function Segments({ auto,user, book, resume, speed, rate, save, jump, catchUp }:Props) {
   const edition = book.edition!;
   const parts = edition.segments;
   let total = 0;
   const starts = parts.map(part => { const start = total; total += part.seconds; return start; });
   const locate = (time:number) => Math.max(0,starts.findLastIndex(start => start <= time));
-  const [target,setTarget] = useState({index:locate(resume),time:resume,play:false});
+  const [target,setTarget] = useState({index:locate(resume),time:resume,play:auto});
   const [position,setPosition] = useState(resume);
   const [cached,setCached] = useState(new Set<number>());
 
@@ -162,6 +162,7 @@ export function Segments({ user, book, resume, speed, rate, save, jump, catchUp 
   }
 
   return <>
+    <small>{bookProgress(book,position,speed).text}</small>
     <small>{clock(total)} ready · {status[edition.status]}</small>
     {part && <>
       <audio ref={audio} key={index}

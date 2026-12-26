@@ -169,7 +169,7 @@ final class ListeningPlayer {
                 let length = try await asset.load(.duration).seconds
                 guard generation == key, shelf.api.active, self.book != nil else { return }
                 guard length.isFinite && length > 0 else { throw URLError(.cannotDecodeContentData) }
-                if book.edition == nil { singleDuration = length }
+                if book.edition == nil { singleDuration = length; shelf.duration(length, for: book) }
                 let item = AVPlayerItem(asset: asset)
                 item.audioTimePitchAlgorithm = .timeDomain
                 player.replaceCurrentItem(with: item)

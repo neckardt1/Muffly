@@ -330,9 +330,17 @@ struct MufflyShell: View {
                 if !importing { row("Try sample import", "play.circle", .secondary) { photos(sample: true) } }
             }
         case .books:
+            let rate = listener?.speed ?? (offlineShelf.map { max(0, UserDefaults.standard.integer(forKey: "Listening.speed." + $0.api.id)) } ?? 0)
+            let speed = (50...300).contains(rate) ? rate : 100
+            if let shelf = offlineShelf {
+                ContinueBooks(shelf: shelf, speed: speed) { book in
+                    listen(book.slug)
+                    if listener?.playing == false && listener?.preparing == false { listener?.play() }
+                }
+            }
             Section {
-                if let title = listener?.book?.title {
-                    row("Resume", "play.circle", app.color, title) { screen = .work(.books) }
+                if listener?.book != nil {
+                    row("Open player", "headphones", app.color) { screen = .work(.books) }
                 }
                 if let shelf = offlineShelf { OfflineAudio(shelf: shelf) }
                 row("Book library", app.icon, app.color, data.books.map { "\($0.count)" }) { listen() }
@@ -341,7 +349,15 @@ struct MufflyShell: View {
             if let entries = data.books, !entries.isEmpty {
                 Section("Listen") {
                     ForEach(entries, id: \.slug) { entry in
-                        row(entry.title, "play", app.color, offlineShelf?.storage(entry.slug)) { listen(entry.slug) }
+                        Button { listen(entry.slug) } label: {
+                            VStack(alignment: .leading) {
+                                Text(entry.title)
+                                if let shelf = offlineShelf, let book = shelf.books.first(where: { $0.slug == entry.slug }) {
+                                    Text(shelf.progress(book, speed: speed) + " · " + shelf.storage(book.slug))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
                     }
                 }
             }
