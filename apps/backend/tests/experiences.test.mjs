@@ -265,3 +265,24 @@ test("foreground invalidation carries no data and only the matching signed-in br
   await db.query("delete from auth.sessions where id=$1",[owner]);
   assert.deepEqual(await join(owner),[]);
 });
+
+test("launcher tiers keep private direct links and built-in positions independent", async t => {
+  const {a,b,sql,rpc} = await fixture(t);
+  const entries = async owner => (await rpc(owner,"shell")).apps;
+  const original=await entries(a);
+  assert.ok(original.every(r=>r.tier==="primary"));
+  await sql(`insert into muffly_private.apps(owner_id,id,title,position,html,tier,home) values
+    ($1,'extra','Extra',1,'form',null,false), ($1,'private-link','Example',2,'private','link',false),
+    ($1,'added','Added',null,'screen','primary',false), ($1,'daily','Today',null,'home',null,true)`,a);
+  const list=await entries(a);
+  assert.equal(list.find(r=>r.id==="extra").tier,"secondary");
+  assert.equal(list.find(r=>r.id==="private-link").tier,"link");
+  assert.deepEqual(list.filter(r=>r.tier==="primary").map(r=>r.id),[...original.map(r=>r.id),"added","daily"]);
+  assert.deepEqual(await entries(b),original);
+  const {revision,html}=await rpc(a,"screen","private-link");
+  assert.equal(html,"private");
+  assert.equal(await rpc(b,"screen","private-link"),null);
+  await sql("update muffly_private.apps set tier='secondary' where owner_id=$1 and id='private-link'",a);
+  assert.equal((await rpc(a,"screen","private-link")).revision,revision);
+  await assert.rejects(sql("update muffly_private.apps set tier='bad' where owner_id=$1",a),{code:"23514"});
+});

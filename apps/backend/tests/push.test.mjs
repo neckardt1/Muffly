@@ -202,3 +202,67 @@ test('Dot opt-in follows one live browser session and never exports that session
   await publish();
   assert.notEqual((await current())[0].binding,renewed.binding);
 });
+
+test('diagnostic push belongs to one opted-in production installation and login', async t => {
+  const {db,as,a,b,device,token}=await fixture(t);
+  const sid=randomUUID(), second=randomUUID();
+  await db.query('insert into auth.sessions(id,user_id) values ($1,$2)',[sid,a]);
+  const register=(sandbox=false,enabled=true,session=a)=>
+    as(a,'select public.muffly_device($1,$2,$3,$4)',[device,token,sandbox,enabled],session);
+  const request=async (user=a,owner=user,session=user)=>
+    (await as(user,'select public.muffly_test_alert($1,$2) id',[owner,device],session)).rows[0].id;
+  const inbox=async (user,session=user)=>
+    (await as(user,'select public.muffly_shell($1) s',[user],session)).rows[0].s.notifications.map(n=>n.id);
+  const pending=async ()=>(await db.query(
+    'select installation, stamp, badge from muffly_push.dot_pending()')).rows;
+  await assert.rejects(request(),{code:'42501'});
+  await register(true);
+  await assert.rejects(request(),{code:'42501'});
+  await register(false,false);
+  await assert.rejects(request(),{code:'42501'});
+  await register();
+  await assert.rejects(request(b),{code:'42501'});
+  await assert.rejects(request(b,a),{code:'42501'});
+  await assert.rejects(request(a,a,sid),{code:'42501'});
+  await as(a,'select public.muffly_device($1,$2,false,true)',[second,'b'.repeat(64)],sid);
+  await db.query(`insert into muffly_private.apps(owner_id,id,title,html,tier,badge) values
+    ($1,'test-link','Hidden','screen','link',11),($1,'test-more','More','screen','secondary',3)`,[a]);
+  const testID=await request();
+  assert.equal(await request(),testID);
+  assert.deepEqual(await pending(),[{installation:device,stamp:testID,badge:4}]);
+  assert.deepEqual(await inbox(a),[testID]);
+  assert.deepEqual(await inbox(a,sid),[]);
+  assert.deepEqual(await inbox(b),[]);
+  await db.query('insert into muffly_push.dot_accepted values ($1,$2)',[device,testID]);
+  assert.equal(await request(),testID);
+  assert.deepEqual(await pending(),[]);
+  await db.query("update muffly_private.notifications set at=now()-interval '2 minutes' where id=$1",[testID]);
+  const next=await request();
+  assert.notEqual(next,testID);
+  await db.query("insert into muffly_private.notifications(owner_id,title,alert) values ($1,'Ordinary',true)",[a]);
+  assert.equal((await pending()).find(r=>r.installation===second).badge,4);
+  assert.equal((await pending()).filter(r=>r.stamp===next).length,1);
+  await register(false,true,sid);
+  assert.equal((await pending()).filter(r=>r.stamp===next).length,0);
+  assert.equal((await inbox(a)).includes(next),false);
+  assert.equal((await inbox(a,sid)).includes(next),false);
+  await db.query("update muffly_push.devices set seen=now()-interval '91 days' where installation=$1",[device]);
+  await assert.rejects(request(a,a,sid),{code:'42501'});
+});
+
+test('only committed, due and unread alerts signal the provider, with no payload', async t => {
+  const {db,a}=await fixture(t);
+  const events=[];
+  const stop=await db.listen('muffly_push_due',payload=>events.push(payload));
+  await db.query(`insert into muffly_private.notifications(owner_id,title,at,alert) values
+    ($1,'Scheduled',now()+interval '1 hour',true), ($1,'Quiet',now(),false)`,[a]);
+  await db.exec("begin; update muffly_private.notifications set at=now(); rollback;");
+  assert.deepEqual(events,[]);
+  await db.exec("update muffly_private.notifications set at=now() where title='Scheduled'");
+  assert.deepEqual(events,['']);
+  await db.exec("update muffly_private.notifications set read_at=now()");
+  assert.deepEqual(events,['']);
+  await db.query("insert into muffly_private.notifications(owner_id,title,alert) values ($1,'Immediate',true)",[a]);
+  assert.deepEqual(events,['','']);
+  await stop();
+});

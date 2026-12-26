@@ -108,13 +108,15 @@ A request never edits the card or its schedule. Custom sets and browsing stay in
 
 Open **Apps** to read a message from Dot or mark it read. The Apps badge includes unread messages and app badges. Tapping a notification opens its target for the same account. Delivery alone leaves it unread.
 
-**Account → Device settings & sign out → Enable notifications** allows alerts. **Account → Dot alerts and app icon badges** controls Dot delivery separately from photo alerts on this iPhone.
+**Account → Permissions & diagnostics → Enable notifications** allows alerts. On that screen, **Dot alerts and app icon badges** controls Dot delivery separately from photo alerts. If iOS has already denied permission, open notification settings there to change it.
+
+**Test local alert** asks this iPhone to show a banner. **Test push alert** requests a private alert for this registered TestFlight installation. Requests within a minute reuse one notice. A queued request confirms only that Muffly accepted it. Keep Muffly open or tap the push to confirm receipt on the device.
 
 Debug builds schedule local Dot alerts up to seven days ahead. Updates and cancellations take effect when the phone syncs. If Muffly is suspended, open it to fetch newer alerts.
 
 TestFlight builds retire scheduled local Dot alerts and register this device’s preference with the server. APNs carries a generic message, badge count and notice ID. Tapping needs a connection to look up the destination in the signed-in account’s due, unread alerts. An unavailable message stays closed. A pending server update means generic alerts can still arrive. Reopen Muffly while connected to sync a mute. After offline sign-out, the phone retries removal the next time the same account signs in.
 
-The local **Photo picks ready** alert works independently of APNs. Enable it under **Account → Device settings & sign out → Enable notifications**. For earlier imports the iPhone posts one alert when a batch finishes with optional edits still awaiting review. Dot decides whether to send an alert for new directed imports. Later batches can keep processing. Tap to open those suggestions under the same account. Automatic-only imports, samples, and retries of an already announced batch stay quiet. No photo or filename goes into the alert.
+The local **Photo picks ready** alert works independently of APNs. Enable it under **Account → Permissions & diagnostics → Enable notifications**. For earlier imports the iPhone posts one alert when a batch finishes with optional edits still awaiting review. Dot decides whether to send an alert for new directed imports. Later batches can keep processing. Tap to open those suggestions under the same account. Automatic-only imports, samples, and retries of an already announced batch stay quiet. No photo or filename goes into the alert.
 
 Muffly needs runtime on that iPhone to fetch and store the finished edits. If iOS suspends work or you force quit, you may need to reopen Muffly to finish and receive the alert.
 
@@ -124,7 +126,9 @@ notifications to register for Dot alerts, morning practice reminders and photo
 updates. Verify the production entitlement in the signed export and test a new
 alert on the iPhone. Older inbox messages stay in Apps without triggering a push.
 
-The VPS user service in `ops/muffly-push.service` checks once a minute. It starts
+The VPS user service in `ops/muffly-push.service` listens for new Dot alerts on
+a PostgreSQL session connection. Install `python3-psycopg2` for the listener.
+A once-a-minute check covers scheduled alerts and missed signals. The service starts
 only with private mode-0600 `apns.p8` and `apns.json` in the existing private
 `~/db-release-state` directory. Use a production APNs authentication key for
 `com.neckardt.Muffly` and a JSON object with its `keyId` and `team` (Team ID).

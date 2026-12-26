@@ -2,7 +2,57 @@ import assert from 'node:assert/strict';
 import {generateKeyPairSync,verify} from 'node:crypto';
 import {EventEmitter} from 'node:events';
 import test from 'node:test';
-import {acknowledge,deliver,provider} from './muffly-push.mjs';
+import {acknowledge,deliver,provider,pushWorker} from './muffly-push.mjs';
+
+test('a burst during delivery triggers one fresh queue read after the receipt',async () => {
+  const rows=[{stamp:'backlog'}], sent=[];
+  let scans=0;
+  const started=Promise.withResolvers(), finish=Promise.withResolvers();
+  const wake=pushWorker(() => { scans++; return rows.slice(); },async row => {
+    sent.push(row.stamp);
+    started.resolve();
+    await finish.promise;
+    assert.equal(rows.shift(),row);
+  });
+  const initial=wake();
+  await started.promise;
+  rows.push({stamp:'new'});
+  assert.equal(await wake(),false);
+  assert.equal(await wake(),false);
+  assert.equal(scans,1);
+  finish.resolve();
+  assert.equal(await initial,true);
+  assert.deepEqual(sent,['backlog','new']);
+  assert.equal(scans,2);
+  await wake(); // Reconnecting to LISTEN also requests catch-up.
+  assert.equal(sent.length,2);
+});
+
+test('minute checks recover scheduled and failed alerts without fast retries on unrelated wakes',async t => {
+  const errors=t.mock.method(console,'error',()=>{});
+  const rows=new Set(['failed']), attempts=[];
+  let offline=true, fail=true;
+  const wake=pushWorker(() => {
+    if (offline) throw Error('private connection');
+    return [...rows].map(stamp=>({stamp}));
+  },async row => {
+    attempts.push(row.stamp);
+    if (fail) { fail=false; throw Error('private token'); }
+    rows.delete(row.stamp);
+    if (row.stamp==='failed') { rows.add('during retry'); await wake(); }
+  });
+  assert.equal(await wake(),false);
+  offline=false;
+  await wake();
+  rows.add('immediate');
+  await wake();
+  assert.deepEqual(attempts,['failed','immediate']);
+  rows.add('scheduled'); // Became due with no notification.
+  await wake(true);
+  assert.deepEqual(attempts,['failed','immediate','failed','scheduled','during retry']);
+  assert.equal(errors.mock.callCount(),2);
+  assert(!JSON.stringify(errors.mock.calls.map(c=>c.arguments)).includes('private'));
+});
 
 test('provider signs, reuses its token and handles delivery receipts',async () => {
   const {privateKey,publicKey}=generateKeyPairSync('ec',{namedCurve:'prime256v1'});

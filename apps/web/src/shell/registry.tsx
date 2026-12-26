@@ -6,10 +6,13 @@ import { useSiteSession } from "./session";
 import { getSiteClient, siteConfig } from "./site-client";
 import { retryChoices } from "./photo-choices";
 
-export type Tile = { id: string; name: string; path: string; badge: number; revision?: string; secondary?: boolean };
+export type Tile = {
+  id: string; name: string; path: string; badge: number; revision?: string;
+  tier: "primary" | "secondary" | "link" | "fallback";
+};
 type Notice = { id: string; title: string; body: string; target: string | null; at: string; alert: boolean };
 type Registry = { tiles: Tile[]; home: Tile | null; notices: Notice[] };
-const defaults: Tile[] = apps.map(app => ({ ...app, badge: 0 }));
+const defaults: Tile[] = apps.map(app => ({ ...app, badge: 0, tier: "primary" }));
 const fallback: Registry = { tiles: defaults, home: null, notices: [] };
 const context = createContext({ ...fallback, count: 0, change: 0, loading: false, refresh: () => {}, read: (_id: string) => {} });
 export const useRegistry = () => useContext(context);
@@ -28,15 +31,17 @@ export async function readRegistry(owner: string): Promise<Registry> {
     if (!row || typeof row !== "object" || Array.isArray(row)
       || typeof row.id !== "string" || !slug.test(row.id) || typeof row.title !== "string") continue;
     const base = defaults.find(app => app.id === row.id);
-    const badge = typeof row.badge === "number" && row.badge > 0 ? row.badge : 0;
+    // Keep direct destinations in the registry without advertising them in Apps.
+    const tier = row.tier === "link" || row.tier === "secondary" ? row.tier : "primary";
+    const badge = tier !== "link" && typeof row.badge === "number" && row.badge > 0 ? row.badge : 0;
     if (row.builtin === true) {
-      if (base) tiles.push({ ...base, name: row.title, badge });
+      if (base) tiles.push({ ...base, name: row.title, badge, tier });
     } else if (row.builtin === false && !base && typeof row.revision === "string" && uuid.test(row.revision)) {
-      tiles.push({ id: row.id, name: row.title, path: "/experience/?id=" + row.id, badge, revision: row.revision });
+      tiles.push({ id: row.id, name: row.title, path: "/experience/?id=" + row.id, badge, tier, revision: row.revision });
     }
   }
   // The full task list and other built-ins stay reachable even if the registry is incomplete.
-  for (const app of defaults) if (!tiles.some(tile => tile.id === app.id)) tiles.push({...app, secondary: true});
+  for (const app of defaults) if (!tiles.some(tile => tile.id === app.id)) tiles.push({...app, tier: "fallback"});
   const home = tiles.find(tile => tile.revision && tile.id === data.home) ?? null;
   return { tiles, home, notices: data.notifications as Notice[] };
 }

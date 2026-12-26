@@ -38,6 +38,40 @@ struct ShellCatalogTests {
         #expect(replacement.screen(slug)?.revision != app.revision)
         #expect(ShellCatalog.fallback.screen(slug) == nil)
         #expect(ShellCatalog.fallback.apps.map(\.id) == ["tasks", "recall", "photos", "audiobooks", "nounly", "alarm", "sites"])
+        #expect(directory.primary == directory.apps)
+        #expect(ShellCatalog.fallback.primary == ShellCatalog.tools)
+        #expect(ShellCatalog.fallback.more.isEmpty)
+    }
+
+    @Test func tiersKeepDirectLinksAndNoticesWithoutLeakingLauncherBadges() throws {
+        let notice = UUID()
+        let raw = """
+        {"apps":[
+          {"id":"sites","title":"Sites","tier":"secondary","revision":"builtin","badge":2,"builtin":true,"capabilities":[]},
+          {"id":"tasks","title":"Tasks","tier":"primary","revision":"builtin","badge":1,"builtin":true,"capabilities":[]},
+          {"id":"\(slug)","title":"Exercise","tier":"link","revision":"\(revision)","badge":91,"builtin":false,"capabilities":[]},
+          {"id":"alarm","title":"Alarm","tier":"link","revision":"builtin","badge":82,"builtin":true,"capabilities":[]},
+          {"id":"photos","title":"Photos","revision":"builtin","badge":0,"builtin":true,"capabilities":[]}],
+         "notifications":[
+          {"id":"\(notice)","title":"Reply","body":"","target":"\(slug)","at":"2026-01-01T12:00:00Z","alert":true}]}
+        """
+        let shell = try ShellCatalog.decode(Data(raw.utf8))
+        #expect(shell.primary.map(\.id) == ["tasks", "photos"])
+        #expect(shell.more.map(\.id) == ["sites", "recall", "audiobooks", "nounly"])
+        #expect(!shell.showsShortcut(.alarm))
+        #expect(shell.showsShortcut(.sites))
+        #expect(shell.badge(at: .distantFuture) == 4)
+        let app = try #require(shell.screen(slug))
+        #expect(app.tier == .link)
+        #expect(MufflyLink(URL(string: "https://" + ModuleSite.host + app.path)!) == .experience(slug))
+        #expect(MufflyLink(URL(string: "https://" + ModuleSite.host + "/alarm/")!) == .module(.alarm))
+        #expect(shell.alertDestination(notice, at: .distantFuture) == .experience(slug))
+
+        let other = ShellCatalog.fallback
+        #expect(other.screen(slug) == nil)
+        #expect(other.showsShortcut(.alarm))
+        #expect(other.badge(at: .distantFuture) == 0)
+        #expect(other.alertDestination(notice, at: .distantFuture) == nil)
     }
 
     @Test func customReplacementDoesNotHideOriginalTool() throws {

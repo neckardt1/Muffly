@@ -28,10 +28,10 @@ struct ShellLauncher: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 20) {
-                tiles(catalog.apps)
-                if !catalog.otherTools.isEmpty {
-                    Text("Other tools").font(.headline)
-                    tiles(catalog.otherTools)
+                if !catalog.primary.isEmpty { tiles(catalog.primary) }
+                if !catalog.more.isEmpty {
+                    Text("More").font(.headline).accessibilityAddTraits(.isHeader)
+                    tiles(catalog.more)
                 }
                 if catalog.screen(catalog.home) != nil {
                     Button("Standard Home", systemImage: "house", action: standard)

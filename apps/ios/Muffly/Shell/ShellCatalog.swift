@@ -17,11 +17,14 @@ extension Module {
 // available even when omitted, offline, or signed out.
 struct ShellCatalog: Decodable {
     struct Entry: Decodable, Identifiable, Equatable {
+        enum Tier: String, Decodable { case primary, secondary, link }
+
         let id, title, revision: String
         let builtin: Bool
         let badge: Int
         let capabilities: [String]
         let photo_batch: UUID?
+        var tier: Tier?
 
         var module: Module? { builtin ? Module.tool(id) : nil }
         var link: MufflyLink { module.map(MufflyLink.module) ?? .experience(id) }
@@ -77,6 +80,15 @@ struct ShellCatalog: Decodable {
         return Self(home: decoded.home, apps: apps, notifications: decoded.notifications.sorted { $0.at < $1.at })
     }
 
+    // Placement never changes which direct links resolve. An explicitly
+    // link-only built-in must not reappear as an omitted fallback tool.
+    var primary: [Entry] { apps.filter { ($0.tier ?? .primary) == .primary } }
+    var more: [Entry] { apps.filter { $0.tier == .secondary } + otherTools }
+
+    func showsShortcut(_ module: Module) -> Bool {
+        !apps.contains { $0.module == module && $0.tier == .link }
+    }
+
     var otherTools: [Entry] {
         let present = Set(apps.filter(\.builtin).map(\.id))
         return Self.tools.filter { !present.contains($0.id) }
@@ -98,7 +110,7 @@ struct ShellCatalog: Decodable {
     func due(at now: Date) -> [Notice] { notifications.filter { $0.at <= now }.reversed() }
 
     func badge(at now: Date) -> Int {
-        apps.reduce(due(at: now).count) { $0 + max(0, $1.badge) }
+        apps.filter { $0.tier != .link }.reduce(due(at: now).count) { $0 + max(0, $1.badge) }
     }
 
     // iOS keeps a limited number of local requests. Reserve a few slots for
