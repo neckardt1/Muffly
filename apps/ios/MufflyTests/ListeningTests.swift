@@ -3,6 +3,24 @@ import Testing
 @testable import Muffly
 
 struct ListeningTests {
+    @Test func continueOnlyMyPlayback() {
+        let me = UUID(), peer = UUID()
+        var log = ListeningLog()
+        var book = Book(slug: "fixture", title: "Fixture", owner_id: peer, parts: 1, mime: "audio/mpeg")
+        let segments = [Book.Segment(title: "Start", seconds: 600, paths: [])]
+        book.edition = .init(status: "complete", segments: segments)
+        log.record(peer, seconds: 300, played: true)
+        log.record(me, seconds: 100, played: false)
+        #expect(log.progress(book, owner: me, speed: 150).recent == nil)
+        log.record(me, seconds: 150, played: true)
+        let status = log.progress(book, owner: me, speed: 150)
+        #expect(status.text == "25% · 5:00 left at 1.50×")
+        #expect(status.recent != nil)
+        book.edition = .init(status: "ready", segments: segments)
+        #expect(log.progress(book, owner: me, speed: 150).text.contains("5:00 ready"))
+        #expect(log.progress(book, owner: me, speed: 150, current: 600).recent == nil)
+    }
+
     @Test func catchUpUsesLatestPositionNotFurthest() {
         let me = UUID(), peer = UUID()
         var log = ListeningLog()

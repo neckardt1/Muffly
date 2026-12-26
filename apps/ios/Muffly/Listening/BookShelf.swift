@@ -34,6 +34,22 @@ final class BookShelf {
     private(set) var savedCounts: [String: Int] = [:]
     private var bytes: [String: Int64] = [:]
 
+    func progress(_ book: Book, speed: Int, current: Double? = nil) -> String {
+        (logs[book.slug] ?? ListeningLog()).progress(book, owner: api.owner, speed: speed, current: current).text
+    }
+
+    var recent: [Book] {
+        books.compactMap { book -> (Book, Int64)? in
+            guard let stamp = logs[book.slug]?.progress(book, owner: api.owner, speed: 100).recent else { return nil }
+            return (book, stamp)
+        }.sorted { $0.1 > $1.1 }.prefix(3).map { $0.0 }
+    }
+
+    func duration(_ seconds: Double, for book: Book) {
+        logs[book.slug, default: ListeningLog()].fileDuration = seconds
+        persist(book)
+    }
+
     func storage(_ slug: String? = nil) -> String {
         let size = slug.map { bytes[$0, default: 0] } ?? bytes.values.reduce(0, +)
         return size == 0 ? "0 B" : ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
@@ -158,7 +174,10 @@ final class BookShelf {
     }
 
     private func retryPending() async {
-        for book in books where logs[book.slug]?.pending.isEmpty == false { await sync(book) }
+        for book in books where logs[book.slug]?.pending.isEmpty == false ||
+            Date().timeIntervalSince(syncedAt[book.slug] ?? .distantPast) > 120 {
+            await sync(book)
+        }
     }
 
     func startBulk() {

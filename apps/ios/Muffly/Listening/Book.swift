@@ -69,9 +69,28 @@ struct ListeningLog: Codable {
         let seconds: Double
         var played: Bool?
     }
+    var fileDuration: Double?
     var saved: [Moment] = []
     var pending: [Moment] = []
     var moments: [Moment] { (pending + saved).sorted { $0.at_ms > $1.at_ms } }
+
+    func progress(_ book: Book, owner: UUID, speed: Int, current: Double? = nil) -> (text: String, recent: Int64?) {
+        let mine = moments.filter { $0.listener == owner }
+        let position = current ?? mine.first?.seconds ?? 0
+        let total = book.edition == nil ? fileDuration ?? 0 : book.duration
+        let partial = book.edition.map { $0.status != "complete" } ?? false
+        let stamp = mine.first { $0.played != false && $0.seconds > 0 }?.at_ms
+        func time(_ value: Double) -> String {
+            let n = Int(ceil(value))
+            return n >= 3600 ? String(format: "%dh %02dm", n/3600, n/60%60) : String(format: "%d:%02d", n/60, n%60)
+        }
+        guard total > 0 else { return (partial ? "Queued" : time(position) + " · Duration unknown", partial ? nil : stamp) }
+        let left = max(0, total-position)
+        if left == 0 { return (partial ? "Caught up · More pending" : "100% · Finished", nil) }
+        let start = partial ? time(position) + " in" : "\(min(99, Int(position/total*100)))%"
+        let remaining = time(left*100/Double(speed)) + (partial ? " ready" : " left")
+        return (start + " · " + remaining + String(format: " at %.2f×", Double(speed)/100), stamp)
+    }
 
     func ahead(of owner: UUID, at position: Double) -> [Moment] {
         var seen: Set<UUID> = [owner]
@@ -84,9 +103,14 @@ struct ListeningLog: Codable {
     }
 
     mutating func acknowledge(_ batch: [Moment], with history: [Moment]) {
+        let previous = moments
         let sent = Set(batch.map(\.at_ms))
         pending.removeAll { sent.contains($0.at_ms) }
-        saved = history
+        saved = history.map { row in
+            var value = row
+            value.played = previous.first { $0.listener == row.listener && $0.at_ms == row.at_ms }?.played ?? row.played
+            return value
+        }
     }
 }
 
