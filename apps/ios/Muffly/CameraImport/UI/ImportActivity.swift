@@ -82,7 +82,7 @@ extension ImportProgress {
     }
 
     var counts: String {
-        "\(total) new · \(knownShots) already reviewed"
+        "\(total) new · \(knownShots) already imported or queued"
     }
 }
 
@@ -130,7 +130,7 @@ struct ImportActivity {
         record(value.title + (value.detail.map { " · " + $0 } ?? ""))
     }
 
-    mutating func update(from old: ImportProgress, to new: ImportProgress, preview: Bool) {
+    mutating func update(from old: ImportProgress, to new: ImportProgress, preview: Bool, reading: Bool = false) {
         source = nil
         if new.stage == .preparing {
             record("\(new.sourceName) · \(new.rawFiles) RAW files")
@@ -144,7 +144,7 @@ struct ImportActivity {
             }
             record("\(new.copied) originals copied" + (new.sourceName == "Saved queue" ? "" : " · Safe to unplug"))
         }
-        if !old.canBackground && new.canBackground { record("You can switch apps") }
+        if !reading && !old.canBackground && new.canBackground { record("You can switch apps") }
         if new.suggestionsAdded > old.suggestionsAdded {
             record("Optional picks added · \(new.suggestionsAdded - old.suggestionsAdded)")
         }

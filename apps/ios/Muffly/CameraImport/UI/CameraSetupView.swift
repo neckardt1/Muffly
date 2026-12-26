@@ -29,7 +29,7 @@ struct CameraSetupView: View {
                 Section("When to unplug") {
                     Text("1. Keep Muffly open until you see Safe to unplug. Each new RAW needs room on this iPhone. Keep your card as a backup. If copying stops, reconnect the same card to finish.")
                     Text("2. Once you see You can switch apps, iOS can upload in the background. The server edits each shortlisted RAW. Reopen Muffly if iOS pauses work or you force quit.")
-                    Text("3. Check Photos for automatic picks and review the other suggestions here. Only selected originals are uploaded.")
+                    Text("3. You can reconnect for more shots while edits run. Tap a suggestion to inspect the full edit. Pinch or double-tap to zoom.")
                     Text("For an alert when suggestions are ready, enable notifications in your Muffly account. Reopen Muffly if iOS pauses the import.")
                 }
                 Section("How Muffly picks photos") {

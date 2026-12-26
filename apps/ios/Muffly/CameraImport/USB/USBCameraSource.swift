@@ -10,6 +10,8 @@ final class USBCameraSource: NSObject, CameraSource {
     private let onActivity: @MainActor (SourceActivity) -> Void
     private var browser: ICDeviceBrowser?
     private var camera: ICCameraDevice?
+    private var attached: ICDevice?
+    var onRemoval: (() -> Void)?
     private var files: [String: ICCameraFile] = [:]
     private var catalogReady: Completion<CameraCatalog>?
     private var catalogUpdate: Task<Void, Never>?
@@ -110,18 +112,27 @@ final class USBCameraSource: NSObject, CameraSource {
         return url
     }
 
-    func disconnect() {
-        stop(CancellationError())
+    func disconnect() { stop(CancellationError()) }
+
+    func stopWatching() {
+        onRemoval = nil
+        stop(CancellationError(), detach: true)
     }
 
-    private func stop(_ error: Error) {
+    private func stop(_ error: Error, detach: Bool = false) {
+        // Drop the session and catalog, including on a failed read. Only
+        // the passive browser stays until the physical device is removed.
+        if detach { attached = nil }
+        else if onRemoval != nil, let camera { attached = camera }
         progress?.cancel()
         camera?.delegate = nil
         if camera?.hasOpenSession == true { camera?.requestCloseSession() }
         camera = nil
-        browser?.delegate = nil
-        browser?.stop()
-        browser = nil
+        if attached == nil {
+            browser?.delegate = nil
+            browser?.stop()
+            browser = nil
+        }
         files.removeAll()
         pending?.fail(error)
     }
@@ -261,7 +272,9 @@ extension USBCameraSource: @preconcurrency ICCameraDeviceDelegate {
     }
 
     func didRemove(_ device: ICDevice) {
-        if device === camera { stop(USBError.disconnected) }
+        guard device === camera || device === attached else { return }
+        stop(USBError.disconnected, detach: true)
+        onRemoval?()
     }
 
     func device(_ device: ICDevice, didCloseSessionWithError error: Error?) {

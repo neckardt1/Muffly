@@ -1,8 +1,35 @@
 import Foundation
 import Testing
+#if canImport(UIKit)
+import UIKit
+#endif
 @testable import Muffly
 
 struct ImportActivityTests {
+    #if canImport(UIKit)
+    @MainActor
+    @Test func inspectorFitsTheFullEditAndPansInsteadOfPagingWhileZoomed() throws {
+        let url = try #require(Bundle.main.url(forResource: "Peaks", withExtension: "jpg"))
+        let image = try #require(UIImage(contentsOfFile: url.path))
+        let canvas = ZoomPhoto.Canvas(frame: CGRect(x: 0, y: 0, width: 390, height: 680))
+        canvas.configure(image)
+        canvas.setNeedsLayout()
+        canvas.layoutIfNeeded()
+        #expect(canvas.photo.image?.size == CGSize(width: 1800, height: 1200))
+        #expect(abs(canvas.minimumZoomScale - 390 / image.size.width) < 0.001)
+        #expect(canvas.maximumZoomScale >= 1)
+        let swipe = UISwipeGestureRecognizer()
+        #expect(canvas.gestureRecognizerShouldBegin(swipe))
+        canvas.setZoomScale(canvas.minimumZoomScale * 2, animated: false)
+        #expect(!canvas.gestureRecognizerShouldBegin(swipe))
+        canvas.frame = CGRect(x: 0, y: 0, width: 740, height: 270)
+        canvas.setNeedsLayout()
+        canvas.layoutIfNeeded()
+        #expect(abs(canvas.zoomScale - 270 / image.size.height) < 0.001)
+        #expect(canvas.gestureRecognizerShouldBegin(swipe))
+    }
+    #endif
+
     @Test func aQuietBrowserIsNormalButAnUnresponsiveStepIsVisible() {
         var activity = ImportActivity()
         activity.begin("USB")
@@ -66,6 +93,10 @@ struct ImportActivityTests {
         #expect(model.progress.previews.first?.selection?.rank == 1)
         #expect(model.suggestions.map(\.frame.rank) == [2, 3])
         let first = try #require(model.suggestions.first)
+        let next = try #require(PhotoSuggestion.neighbor(first.id, 1, in: model.suggestions))
+        #expect(PhotoSuggestion.neighbor(first.id, -1, in: model.suggestions) == nil)
+        #expect(PhotoSuggestion.neighbor(next.id, -1, in: model.suggestions)?.id == first.id)
+        #expect(first.inspectorURL == first.edit && next.inspectorURL == next.edit)
         await model.decide(first, keep: false)
         #expect(model.suggestions.count == 1 && !model.isRunning)
         let last = try #require(model.suggestions.last)

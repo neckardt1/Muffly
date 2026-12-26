@@ -15,6 +15,12 @@ struct PhotoSuggestion: Identifiable, Sendable {
     let edit: URL?
     let onPhone: Bool
     var id: UUID { frame.choice.job }
+    var inspectorURL: URL { edit ?? preview }
+
+    static func neighbor(_ id: UUID, _ step: Int, in items: [Self]) -> Self? {
+        guard let index = items.firstIndex(where: { $0.id == id }), items.indices.contains(index + step) else { return nil }
+        return items[index + step]
+    }
 }
 
 /// Preserve frame order even if a reconnect returns the catalog in a different order.
@@ -24,6 +30,9 @@ struct PhotoJob: Codable, Sendable {
     var started = false
     var saved = false
     var selection: RankedFrame? = nil
+    // A partially copied batch survives a crash, but cannot be submitted.
+    var copying: Bool?
+    var batch: UUID?
     var shortlisted: Bool { selection != nil && selection?.choice.auto == nil }
     var delivered: Bool { saved || selection?.verdict?.decision == .review }
 
@@ -78,6 +87,19 @@ actor ImportHistory {
 
     func pending() throws -> [PhotoJob] {
         try jobs("SELECT manifest FROM pending ORDER BY rowid").sorted { $0.priority < $1.priority }
+    }
+
+    // Take one snapshot after catalog discovery. A pending job may have
+    // become seen (or split into edit jobs) while the camera was connecting.
+    func catalogState() throws -> (known: Set<String>, interrupted: [PhotoJob]) {
+        let jobs = try pending()
+        return (try processed().union(jobs.flatMap(\.ids)), jobs.filter { $0.copying == true })
+    }
+
+    func needsCard(_ id: UUID) throws {
+        guard var job = try pending().first(where: { $0.id == id }), !job.delivered else { return }
+        job.copying = true
+        try store(job)
     }
 
     func suggestions() throws -> [PhotoSuggestion] {
@@ -170,7 +192,7 @@ actor ImportHistory {
                     try query("SELECT id FROM pending WHERE id=? UNION ALL SELECT id FROM suggestions WHERE id=?",
                               [id, id]) { _ in throw PhotoServiceError.invalidResponse }
                     let frame = RankedFrame(parent: job.id, rank: index + 1, choice: choice)
-                    let child = PhotoJob(id: choice.job, shots: [job.shots[choice.pick]], selection: frame)
+                    let child = PhotoJob(id: choice.job, shots: [job.shots[choice.pick]], selection: frame, batch: job.batch)
                     if shortlist || choice.auto == true {
                         try store(child)
                         keepers.append(child)
@@ -236,13 +258,18 @@ actor ImportHistory {
         try? FileManager.default.removeItem(at: editURL(id))
     }
 
-    /// One alert for the whole import, even across process restarts. Existing
-    /// suggestions from before this feature never create a new alert.
+    /// All bursts and their edits share a batch. A second card cannot hold
+    /// the first card's alert hostage. Older manifests form one unnamed batch.
     func takeReviewAlert() throws -> Bool {
         var ready = false
-        try query("DELETE FROM review_alerts WHERE NOT EXISTS (SELECT 1 FROM pending) RETURNING id") { row in
-            if let id = UUID(uuidString: String(cString: sqlite3_column_text(row, 0))),
-               FileManager.default.fileExists(atPath: editURL(id).path) { ready = true }
+        try transaction {
+            let alerts = try jobs("SELECT manifest FROM suggestions JOIN review_alerts USING(id)")
+            guard !alerts.isEmpty else { return }
+            let busy = Set(try pending().map(\.batch))
+            for job in alerts where !busy.contains(job.batch) {
+                try query("DELETE FROM review_alerts WHERE id=?", [job.id.uuidString.lowercased()])
+                if FileManager.default.fileExists(atPath: editURL(job.id).path) { ready = true }
+            }
         }
         return ready
     }

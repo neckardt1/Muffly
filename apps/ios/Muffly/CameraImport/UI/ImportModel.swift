@@ -13,10 +13,23 @@ final class ImportModel {
     private(set) var progress = ImportProgress()
     private(set) var input = Input.camera
     private(set) var error: String?
-    private(set) var isRunning = false
+    private(set) var copy = ImportProgress()
+    private(set) var sourceEvent: SourceActivity?
+    private(set) var copyError: String?
+    private(set) var copying = false
+    private var reader: Task<Void, Never>?
+    private var readerID = UUID()
+    private var usb: USBCameraSource?
+    private var consumer: CameraImport?
+    private(set) var processing = false
+    var isRunning: Bool { processing || copying }
+    var canSwitchApps: Bool { processing && !copying && progress.canBackground && consumer?.addedWork != true }
+    private(set) var manualKeeps = 0
     private(set) var isStopping = false
     private(set) var activity = ImportActivity()
-    private(set) var needsSettings = false
+    private var cameraDenied = false
+    private var photosDenied = false
+    var needsSettings: Bool { cameraDenied || photosDenied }
     private(set) var recoveryHint: String?
     private(set) var stopped = false
     private var task: Task<Void, Never>?
@@ -33,7 +46,7 @@ final class ImportModel {
     private(set) var reviewError: String?
     private(set) var deciding = false
 
-    var canDecide: Bool { !deciding && (!isRunning || waiting) }
+    var canDecide: Bool { !deciding && !isStopping }
 
     var signedIn: Bool { account.userID != nil || testService != nil }
     var needsSignIn: Bool { !signedIn && input != .sample }
@@ -56,10 +69,16 @@ final class ImportModel {
     }
 
     func accountChanged(openCamera: Bool) {
+        stopReader()
         task?.cancel()
+        consumer = nil
         runID = UUID()
         UIApplication.shared.isIdleTimerDisabled = false
-        isRunning = false
+        processing = false
+        copyError = nil
+        manualKeeps = 0
+        cameraDenied = false
+        photosDenied = false
         isStopping = false
         stopped = false
         error = nil
@@ -77,15 +96,21 @@ final class ImportModel {
     /// A background wake or app launch must never start USB discovery or mount Files.
     func resumeSaved() async {
         let id = runID
-        guard !isRunning, !deciding, !stopped, error == nil, input != .sample,
+        guard !processing, !deciding, !stopped, error == nil, input != .sample,
               let owner = testService?.userID ?? account.userID else { return }
         do {
-            let db = try ImportHistory(root: root, owner: owner)
-            let hasWork = try await db.pending().isEmpty == false
+            let db = try queue(owner)
+            let jobs = try await db.pending()
+            let hasWork = jobs.contains { $0.copying != true }
             guard id == runID, !deciding else { return }
-            history = db
-            if hasWork { start(.camera, restored: true) }
-            else { await refreshSuggestions(id) }
+            if !copying, let interrupted = jobs.first(where: { $0.copying == true }) {
+                if !hasWork { progress.jobID = interrupted.id }
+                cardHint = "Reconnect the card for " + interrupted.shots[0].original.name + "."
+            }
+            // A cold launch from a review alert needs the suggestions before
+            // navigation, even if this launch also restarts another upload.
+            await refreshSuggestions(id)
+            if id == runID, hasWork, !stopped { drain() }
         } catch {
             if id == runID { self.error = error.localizedDescription }
         }
@@ -97,18 +122,42 @@ final class ImportModel {
     }
 
     var waiting: Bool {
-        guard signedIn, input == .camera, progress.stage == .connecting, error == nil else { return false }
-        switch activity.source {
-        case .opening, .cataloging, .scanning: return false
-        default: return true
+        signedIn && input != .sample && !isRunning && !stopped && error == nil && progress.stage == .connecting
+    }
+
+    var cameraStatus: String {
+        if input == .sample { return "Sample" }
+        if cameraDenied { return "Camera access denied" }
+        if copying {
+            if case .scanning(let files, _) = sourceEvent { return "Files · \(files) found" }
+            if let sourceEvent { return sourceEvent.detail ?? sourceEvent.title }
+            if case .folder = input { return "Files · " + copy.sourceName }
+            return copy.sourceName.isEmpty ? "Connecting" : copy.sourceName + " connected"
         }
+        if let name = cameraFolder.name {
+            switch cameraFolder.availability {
+            case .denied: return "Folder access denied"
+            case .missing: return "Card not found in Files"
+            case .unavailable: return "Can’t check folder"
+            case .available: return "\(name) accessible in Files"
+            case .unchecked: if copy.sourceName.isEmpty { return "Checking \(name)" }
+            }
+        }
+        if copyError != nil { return "Copy paused" }
+        if case .folder = input { return "Files · " + copy.sourceName }
+        if sourceEvent == .browsing { return "No USB camera detected" }
+        if sourceEvent == .authorizing { return "Checking camera access" }
+        if !copy.sourceName.isEmpty { return copy.sourceName + " connected" }
+        return "Connection unknown"
     }
 
     var title: String {
         if needsSignIn { return "Sign in to import" }
         if isStopping { return "Stopping import" }
         if stopped { return "Import stopped" }
+        if copying { return sourceEvent?.title ?? copy.operation }
         if error != nil { return "Import paused" }
+        if copyError != nil && !processing { return "Camera paused" }
         if waiting, let name = cameraFolder.name {
             switch cameraFolder.availability {
             case .unchecked, .available: return "Checking \(name)"
@@ -125,7 +174,7 @@ final class ImportModel {
             let count = progress.picked
             return "\(count) \(count == 1 ? "photo" : "photos") " + (previewOnly ? "picked" : "saved")
         }
-        return activity.source?.title ?? progress.operation
+        return waiting ? cameraStatus : progress.operation
     }
 
     // A quiet USB browser is normal. Only time operations that owe us a response.
@@ -138,7 +187,7 @@ final class ImportModel {
     }
 
     func activate() {
-        guard !isRunning, progress.stage != .finished, error == nil || stopped,
+        guard reader == nil, usb == nil, !stopped, !isStopping,
               ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
         #if targetEnvironment(simulator)
         // Keep the results visible when coming back from the simulated Photos app.
@@ -148,7 +197,9 @@ final class ImportModel {
             return
         }
         #endif
-        start(.camera)
+        guard input != .sample, signedIn else { return }
+        if cameraFolder.name == nil { read(.camera) }
+        Task { await resumeSaved() }
     }
 
     private func refreshSuggestions(_ id: UUID) async {
@@ -157,7 +208,7 @@ final class ImportModel {
             let items = try await history.suggestions()
             guard id == runID else { return }
             suggestions = items
-            reviewError = nil
+            if items.isEmpty { reviewError = nil }
             if !items.isEmpty, input != .sample, testService == nil, history.owner == account.userID,
                try await history.takeReviewAlert(), id == runID {
                 await PushDevice.shared.reviewReady(for: history.owner, account: account)
@@ -168,10 +219,10 @@ final class ImportModel {
     }
 
     func decide(_ suggestion: PhotoSuggestion, keep: Bool) async {
-        guard canDecide, let history, let item = suggestions.first(where: { $0.id == suggestion.id }),
+        guard canDecide, !keep || suggestion.edit != nil || !isRunning, let history,
+              let item = suggestions.first(where: { $0.id == suggestion.id }),
               history.owner == (input == .sample ? sampleService?.userID : testService?.userID ?? account.userID)
         else { return }
-        let id = runID
         deciding = true
         defer { deciding = false }
         do {
@@ -179,13 +230,13 @@ final class ImportModel {
                 try await PhotoProcessor().validateJPEG(edit)
                 if !previewOnly {
                     try await library.prepare()
-                    guard id == runID, history.owner == (input == .sample ? sampleService?.userID : testService?.userID ?? account.userID)
+                    guard history === self.history, history.owner == (input == .sample ? sampleService?.userID : testService?.userID ?? account.userID)
                     else { return }
                     try await library.save(edit, capturedAt: item.shot.date)
                 }
             }
             try await history.decide(item.id, keep: keep)
-            guard id == runID else { return }
+            guard history === self.history else { return }
             suggestions.removeAll { $0.id == item.id }
             if suggestions.isEmpty && input != .sample && testService == nil { PushDevice.shared.clearReview() }
             reviewError = nil
@@ -193,18 +244,18 @@ final class ImportModel {
                 activity.record("Queued earlier pick " + item.shot.original.name)
                 start(.camera, restored: item.onPhone)
             } else {
-                if keep { progress.picked += 1 }
+                if keep { manualKeeps += 1; progress.picked += 1 }
                 activity.record((keep ? (previewOnly ? "Picked " : "Saved to Photos · ") : "Dismissed ") + item.shot.original.name)
             }
         } catch {
-            if id == runID { reviewError = error.localizedDescription }
+            if history === self.history { reviewError = error.localizedDescription }
         }
     }
 
     func forgetFolder() {
         cameraFolder.forget()
         activity.record("Saved folder removed")
-        if waiting { start(.camera) }
+        if !copying { read(.camera) }
     }
 
     func pickerFailed(_ error: Error) {
@@ -215,12 +266,12 @@ final class ImportModel {
     // A card may mount several seconds after the phone notices a USB connection.
     func watchFolder() async {
         while !Task.isCancelled, signedIn, cameraFolder.name != nil {
-            if !isRunning, !deciding, input != .sample {
+            if !copying, !stopped, !isStopping, input != .sample {
                 let previous = cameraFolder.availability
-                let id = runID
+                let id = readerID
                 let url = await cameraFolder.nextConnection()
                 guard !Task.isCancelled else { return }
-                if id == runID, let name = cameraFolder.name {
+                if id == readerID, let name = cameraFolder.name {
                     let status = cameraFolder.availability
                     if previous != status {
                         if case .unavailable(let reason) = status {
@@ -229,193 +280,275 @@ final class ImportModel {
                             activity.record("\(name) · \(status.label)", issue: status == .denied)
                         }
                     }
-                    if let url, !deciding { start(.folder(url), restored: true) }
+                    if status != .available { copy = ImportProgress() }
+                    if let url, !stopped, !isStopping { read(.folder(url), restored: true) }
                 }
             }
             do { try await Task.sleep(for: .seconds(2)) } catch { return }
         }
     }
 
+    private func queue(_ owner: UUID) throws -> ImportHistory {
+        if let history, history.owner == owner { return history }
+        let db = try ImportHistory(root: input == .sample ? FileManager.default.temporaryDirectory : root, owner: owner)
+        history = db
+        return db
+    }
+
+    private func service() throws -> PhotoService {
+        if input == .sample, let sampleService { return sampleService }
+        if let testService { return testService }
+        guard let owner = account.userID else { throw PhotoAccount.Failure.expired }
+        return SupabasePhotoService(userID: owner, transfers: .shared) { [account] refresh in
+            while (refresh || account.needsTokenRefresh) && !UIApplication.shared.isProtectedDataAvailable {
+                try await Task.sleep(for: .seconds(2))
+            }
+            return try await account.token(for: owner, forceRefresh: refresh)
+        }
+    }
+
     func start(_ input: Input, restored: Bool = false, recovery: CameraImport.Recovery? = nil) {
-        guard !isRunning || waiting else { return }
-        let recoveryJob = recovery == nil ? nil : progress.jobID
-        let queueOnly = restored && (input == .camera || input == .sample)
-        let previous = task
-        previous?.cancel()
-        let id = UUID()
-        runID = id
-        if (self.input == .sample) != (input == .sample) {
+        guard !isStopping, !copying else { return }
+        if input == .sample || self.input == .sample {
+            guard !processing, !deciding else { return }
+            stopReader()
             if let sampleService {
                 let directory = FileManager.default.temporaryDirectory
                     .appendingPathComponent(sampleService.userID.uuidString.lowercased())
                 try? FileManager.default.removeItem(at: directory)
             }
+            runID = UUID()
             sampleService = input == .sample ? SimulatedPhotoService() : nil
             history = nil
             suggestions = []
             reviewError = nil
+            progress = ImportProgress()
         }
-        self.input = input
-        error = nil
-        needsSettings = false
-        recoveryHint = nil
         stopped = false
-        isStopping = false
+        if input == .sample {
+            self.input = .sample
+            drain(sample: true)
+        } else if signedIn {
+            if self.input == .sample { self.input = .camera }
+            if recovery != nil || (restored && input == .camera) {
+                drain(recovery: recovery)
+                return
+            }
+            if input == .camera {
+                if error != nil { drain() }
+                else { Task { await resumeSaved() } }
+                if cameraFolder.name != nil {
+                    copy = ImportProgress()
+                    copyError = nil
+                    cameraFolder.rearm()
+                    return
+                }
+            }
+            read(input, restored: restored)
+        } else {
+            self.input = .camera
+        }
+    }
+
+    // Reading is foreground only. Closing a device must never cancel the queue consumer.
+    func read(_ input: Input, restored: Bool = false, source: CameraSource? = nil) {
+        guard signedIn, !copying, !isStopping, !stopped, input != .sample, self.input != .sample else { return }
+        let previous = reader
+        stopReader()
+        let id = readerID
+        self.input = input
+        cameraDenied = false
+        copyError = nil
+        copying = source != nil || input != .camera
+        if case .folder(let url) = input { copy.sourceName = url.lastPathComponent }
+        if !processing { activity.begin("Checking camera") }
+        updateIdleTimer()
+        reader = Task {
+            await previous?.value
+            guard id == readerID else { return }
+            defer {
+                if id == readerID {
+                    reader = nil
+                    copying = false
+                    updateIdleTimer()
+                }
+            }
+            do {
+                if case .folder(let url) = input, !restored { await cameraFolder.remember(url) }
+                try Task.checkCancellation()
+                let service = try service()
+                let db = try queue(service.userID)
+                let capture = CameraImport(service: service, destination: nil, history: db)
+                let device = source ?? self.source(for: input, id: id)
+                let result = try await capture.run(source: device, copyOnly: true) { [self] state in
+                    guard id == readerID else { return }
+                    copying = true
+                    sourceEvent = nil
+                    activity.update(from: copy, to: state, preview: false)
+                    copy = state
+                    updateIdleTimer()
+                }
+                guard id == readerID else { return }
+                cardHint = nil
+                if result.total > 0 {
+                    if testService == nil { PhotoBackground.schedule() }
+                    if processing { consumer?.addedWork = true }
+                    else if error == nil { drain() }
+                } else if !processing && error == nil && progress.stage != .finished {
+                    progress = result
+                    progress.stage = .finished
+                    activity.finish("No new RAWs")
+                }
+            } catch {
+                guard id == readerID, !Task.isCancelled else { return }
+                if case USBError.accessDenied = error { cameraDenied = true }
+                copyError = error.localizedDescription
+                sourceEvent = nil
+                activity.record("Camera · " + error.localizedDescription, issue: true)
+            }
+        }
+    }
+
+    private func source(for input: Input, id: UUID) -> CameraSource {
+        let report: @MainActor @Sendable (SourceActivity) -> Void = { [weak self] event in
+            guard let self, id == self.readerID else { return }
+            self.sourceEvent = event
+            self.copying = event != .authorizing && event != .browsing
+            self.activity.receive(event)
+            self.updateIdleTimer()
+        }
+        if case .folder(let directory) = input { return FolderSource(directory: directory, onActivity: report) }
+        let device = USBCameraSource(onActivity: report)
+        device.onRemoval = { [weak self] in
+            guard let self, id == self.readerID else { return }
+            self.cameraRemoved()
+            self.read(.camera)
+        }
+        usb = device
+        return device
+    }
+
+    func cameraRemoved() {
+        if copying && !copy.safeToUnplug { cardHint = "Copy interrupted. Reconnect this card." }
+        activity.record("USB camera disconnected")
+        stopReader()
+        sourceEvent = .browsing
+    }
+
+    private func stopReader() {
+        readerID = UUID()
+        reader?.cancel()
+        reader = nil
+        usb?.stopWatching()
+        usb = nil
+        copying = false
+        sourceEvent = nil
+        copy = ImportProgress()
+        updateIdleTimer()
+    }
+
+    private func updateIdleTimer() {
+        UIApplication.shared.isIdleTimerDisabled = copying ||
+            (processing && !progress.canBackground && ![.finished, .offline].contains(progress.stage))
+    }
+
+    // Exactly one consumer owns remote operations, including retries and PhotoKit receipts.
+    private func drain(sample: Bool = false, recovery: CameraImport.Recovery? = nil) {
+        guard !processing, !isStopping else { return }
+        let recoveryJob = recovery == nil ? nil : progress.jobID
+        let previous = task
+        let id = UUID()
+        runID = id
+        processing = true
+        error = nil
+        recoveryHint = nil
+        photosDenied = false
+        manualKeeps = 0
         progress = ImportProgress()
-        if queueOnly { progress.stage = .checking }
-        cardHint = nil
-        if needsSignIn {
-            isRunning = false
-            task = nil
-            activity.finish("Sign in to resume your private import queue")
-            return
-        }
-        switch input {
-        case .camera: activity.begin("Starting camera import")
-        case .sample: activity.begin("Starting sample preview")
-        case .folder(let url):
-            progress.sourceName = url.lastPathComponent
-            activity.begin((restored ? "Reopened " : "Selected ") + url.lastPathComponent)
-        }
-        isRunning = true
+        progress.stage = .checking
+        activity.begin(sample ? "Starting sample preview" : "Processing saved queue")
         task = Task {
-            // Finish closing any open USB session before starting another import.
             await previous?.value
             guard id == runID else { return }
             defer {
                 if id == runID {
-                    UIApplication.shared.isIdleTimerDisabled = false
-                    if input != .sample && testService == nil { PhotoBackground.endGrace() }
-                    isRunning = false
+                    consumer = nil
+                    processing = false
                     isStopping = false
                     task = nil
+                    updateIdleTimer()
+                    if !sample && testService == nil { PhotoBackground.endGrace() }
                 }
             }
             do {
                 try Task.checkCancellation()
-                if case .folder(let url) = input {
-                    UIApplication.shared.isIdleTimerDisabled = true
-                    if !restored { await cameraFolder.remember(url) }
-                    try Task.checkCancellation()
-                }
-                try await run(input, id: id, recovery: recovery, recoveryJob: recoveryJob, queueOnly: queueOnly)
+                let service = try service()
+                let db = try queue(service.userID)
+                let pipeline = CameraImport(service: service, destination: previewOnly ? nil : library, history: db,
+                    pollInterval: sample ? .milliseconds(650) : (testService == nil ? .seconds(3) : .milliseconds(10)))
+                consumer = pipeline
+                pipeline.refreshReview = { [weak self] in await self?.refreshSuggestions(id) }
+                await refreshSuggestions(id)
+                var action = recovery
+                repeat {
+                    pipeline.addedWork = false
+                    _ = try await pipeline.run(source: sample ? SimulatedCameraSource() : nil,
+                                              recovery: action, recoveryJob: recoveryJob) { [self] state in
+                        guard id == runID else { return }
+                        var next = state
+                        next.picked += manualKeeps
+                        activity.update(from: progress, to: next, preview: previewOnly, reading: copying)
+                        progress = next
+                        updateIdleTimer()
+                    }
+                    action = nil
+                    await refreshSuggestions(id)
+                } while pipeline.addedWork && !Task.isCancelled
+                if !sample && testService == nil && !copying { PhotoBackground.cancel() }
             } catch {
                 guard id == runID else { return }
                 if Task.isCancelled {
                     stopped = true
-                    self.error = input == .sample ? "The preview was canceled." : "Start again to continue with the remaining shots."
+                    self.error = sample ? "The preview was canceled." : "Start again to continue with the remaining shots."
                     activity.finish("Import stopped")
+                } else if case ImportFailure.needsCard(let file) = error {
+                    if let job = progress.jobID { try? await history?.needsCard(job) }
+                    guard id == runID else { return }
+                    cardHint = "Reconnect the original card for " + file + "."
+                    progress.stage = .connecting
+                    activity.record(cardHint ?? "")
                 } else {
-                    if case USBError.accessDenied = error { needsSettings = true }
-                    if error is PhotoLibrary.AccessDenied { needsSettings = true }
+                    if error is PhotoLibrary.AccessDenied { photosDenied = true }
                     self.error = error.localizedDescription
                     let underlying = error as NSError
                     if underlying.domain == NSCocoaErrorDomain && underlying.code == NSFileWriteOutOfSpaceError {
                         recoveryHint = "Free up storage on your iPhone and retry."
                     } else if progress.stage == .recording && progress.selected?.verdict?.decision != .review &&
-                                progress.filename != nil && input != .sample {
+                                progress.filename != nil && !sample {
                         recoveryHint = "The last edit was saved to Photos. Retrying could save another copy."
-                    } else if case .folder = input, [.connecting, .transferring].contains(progress.stage) {
-                        recoveryHint = "Check that the card appears in Files, then select the same folder again."
                     }
-                    activity.finish("\(error.localizedDescription) (\(underlying.domain) \(underlying.code))", issue: true)
+                    activity.finish(error.localizedDescription, issue: true)
                 }
-            }
-            if progress.suggestionsAdded > 0 || progress.stage == .finished { await refreshSuggestions(id) }
-        }
-    }
-
-    private func run(_ input: Input, id: UUID, recovery: CameraImport.Recovery?, recoveryJob: UUID?,
-                     queueOnly: Bool) async throws {
-        let sample = input == .sample
-        let service: PhotoService
-        if sample {
-            guard let sampleService else { throw PhotoServiceError.invalidResponse }
-            service = sampleService
-        } else if let testService {
-            service = testService
-        } else {
-            guard let owner = account.userID else { throw PhotoAccount.Failure.expired }
-            service = SupabasePhotoService(userID: owner, transfers: .shared) { [account] refresh in
-                // A rotated refresh token must be writable to the unlocked Keychain.
-                while (refresh || account.needsTokenRefresh) && !UIApplication.shared.isProtectedDataAvailable {
-                    try await Task.sleep(for: .seconds(2))
-                }
-                return try await account.token(for: owner, forceRefresh: refresh)
+                await refreshSuggestions(id)
             }
         }
-
-        let history = try ImportHistory(root: sample ? FileManager.default.temporaryDirectory : root,
-                                        owner: service.userID)
-        self.history = history
-        await refreshSuggestions(id)
-        try Task.checkCancellation()
-        let pipeline = CameraImport(service: service, destination: previewOnly ? nil : library, history: history,
-                                    pollInterval: sample ? .milliseconds(650) : .seconds(3))
-        let report: (ImportProgress) -> Void = { [self] state in
-            guard id == runID else { return }
-            activity.update(from: progress, to: state, preview: previewOnly)
-            if !sample && testService == nil {
-                if state.safeToUnplug && !progress.safeToUnplug { PhotoBackground.schedule() }
-                if state.stage == .finished { PhotoBackground.cancel() }
-            }
-            UIApplication.shared.isIdleTimerDisabled = !state.canBackground && ![.finished, .offline].contains(state.stage)
-            progress = state
-        }
-
-        // A finished JPEG or lost receipt should never have to wait for the card to mount.
-        if input == .camera || queueOnly {
-            do {
-                let result = try await pipeline.run(source: nil, recovery: recovery, recoveryJob: recoveryJob, update: report)
-                if result.stage == .finished { return }
-            } catch ImportFailure.needsCard(let file) {
-                cardHint = "Reconnect the original card for " + file + "."
-                activity.record(cardHint ?? "")
-            }
-            try Task.checkCancellation()
-            progress.stage = .connecting
-            UIApplication.shared.isIdleTimerDisabled = false
-            if queueOnly { return }
-            if let name = cameraFolder.name {
-                activity.record("Watching saved folder · " + name)
-                cameraFolder.rearm()
-                return
-            }
-            #if targetEnvironment(simulator)
-            activity.receive(.browsing)
-            return
-            #endif
-        }
-        _ = try await pipeline.run(source: source(for: input, run: id), update: report)
     }
 
     @discardableResult
     func pauseCameraIfNeeded() -> Bool {
-        guard isRunning, !progress.safeToUnplug,
-              [.connecting, .preparing, .reading, .transferring].contains(progress.stage) else { return false }
-        stop()
+        guard input != .sample, reader != nil || usb != nil || cameraFolder.name != nil else { return false }
+        stopReader()
+        if cameraFolder.name != nil { cameraFolder.rearm() }
         return true
     }
 
     func stop() {
-        guard isRunning else { return }
-        isStopping = true
+        guard isRunning || reader != nil else { return }
+        stopReader()
+        stopped = true
+        isStopping = processing
         if input != .sample && testService == nil { PhotoBackground.cancel() }
         activity.record("Stop requested")
         task?.cancel()
-    }
-
-    private func source(for input: Input, run id: UUID) -> CameraSource {
-        let report: @MainActor @Sendable (SourceActivity) -> Void = { [weak self] event in
-            guard let self, id == self.runID, !self.isStopping else { return }
-            self.activity.receive(event)
-            if !self.waiting { UIApplication.shared.isIdleTimerDisabled = true }
-        }
-        switch input {
-        case .camera:
-            return USBCameraSource(onActivity: report)
-        case .folder(let directory): return FolderSource(directory: directory, onActivity: report)
-        case .sample: return SimulatedCameraSource()
-        }
     }
 }

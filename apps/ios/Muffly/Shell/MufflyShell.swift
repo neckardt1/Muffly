@@ -317,7 +317,7 @@ struct MufflyShell: View {
         case .photos:
             Section("Import") {
                 row("Camera import", "camera", .orange, camera.activity.events.isEmpty ? nil : camera.title) { photos() }
-                if account.userID != nil && !importing {
+                if account.userID != nil && !camera.copying && !camera.deciding && camera.input != .sample {
                     row("Import a folder", "folder", .orange) { photos(.folder) }
                 }
                 if !camera.suggestions.isEmpty {

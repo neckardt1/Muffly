@@ -15,7 +15,8 @@ protocol PhotoService: AnyObject {
     func status(job: UUID) async throws -> PhotoStatus
     func action(job: UUID, action: PhotoAction) async throws -> PhotoStatus
     func uploadPreview(_ data: Data, job: UUID, index: Int) async throws
-    func uploadPreviews(_ files: [PreviewUpload], queued: @escaping @MainActor () -> Void) async throws
+    func uploadPreviews(_ files: [PreviewUpload], uploaded: @escaping @MainActor () -> Void,
+                        queued: @escaping @MainActor () -> Void) async throws
     func uploadRAW(_ url: URL, path: String) async throws
     func download(path: String, to: URL) async throws
 }
@@ -23,10 +24,12 @@ protocol PhotoService: AnyObject {
 extension PhotoService {
     func resumeTransfers() async throws {}
 
-    func uploadPreviews(_ files: [PreviewUpload], queued: @escaping @MainActor () -> Void) async throws {
+    func uploadPreviews(_ files: [PreviewUpload], uploaded: @escaping @MainActor () -> Void,
+                        queued: @escaping @MainActor () -> Void) async throws {
         for file in files {
             try Task.checkCancellation()
             try await uploadPreview(Data(contentsOf: file.url), job: file.job, index: file.index)
+            uploaded()
         }
     }
 }
@@ -164,7 +167,8 @@ final class SupabasePhotoService: PhotoService {
         try await send(previewPath(job, index, size: data.count), type: "image/jpeg", body: data)
     }
 
-    func uploadPreviews(_ files: [PreviewUpload], queued: @escaping @MainActor () -> Void) async throws {
+    func uploadPreviews(_ files: [PreviewUpload], uploaded: @escaping @MainActor () -> Void,
+                        queued: @escaping @MainActor () -> Void) async throws {
         var remaining = Set(files.map(\.url))
         try await withThrowingTaskGroup(of: Void.self) { group in
             for file in files {
@@ -174,6 +178,7 @@ final class SupabasePhotoService: PhotoService {
                     try await send(path, type: "image/jpeg", upload: file.url) {
                         if remaining.remove(file.url) != nil && remaining.isEmpty { queued() }
                     }
+                    uploaded()
                 }
             }
             try await group.waitForAll()
