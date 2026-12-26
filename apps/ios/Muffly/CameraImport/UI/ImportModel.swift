@@ -176,29 +176,57 @@ final class ImportModel {
 
     var cameraStatus: String {
         if input == .sample { return "Sample" }
-        if stopped { return "Paused · connection not checked" }
+        if stopped { return "Paused" }
         if cameraDenied { return "Camera access denied" }
         if copying {
-            if case .scanning(let files, _) = sourceEvent { return "Files · \(files) found" }
-            if let sourceEvent { return sourceEvent.detail ?? sourceEvent.title }
-            if case .folder = input { return "Files · " + copy.sourceName }
+            if case .scanning = sourceEvent { return "Scanning folder" }
+            if sourceEvent != nil { return "Connecting" }
+            if case .folder = input { return "Reading Files" }
             return copy.sourceName.isEmpty ? "Connecting" : copy.sourceName + " connected"
         }
+        if copyError != nil { return "Copy interrupted" }
         if let name = cameraFolder.name {
             switch cameraFolder.availability {
             case .denied: return "Folder access denied"
-            case .missing: return "Card not found in Files"
-            case .unavailable: return "Can’t check folder"
-            case .available: return "\(name) accessible in Files"
-            case .unchecked: if copy.sourceName.isEmpty { return "Checking \(name)" }
+            case .missing: return "Saved folder not found"
+            case .unavailable: return "Folder check failed"
+            case .available: return "\(name) accessible"
+            case .unchecked: return "Checking saved folder"
             }
         }
-        if copyError != nil { return "Copy paused" }
-        if case .folder = input { return "Files · " + copy.sourceName }
+        if case .folder = input { return "Folder import" }
         if sourceEvent == .browsing { return "No USB camera detected" }
         if sourceEvent == .authorizing { return "Checking camera access" }
         if !copy.sourceName.isEmpty { return copy.sourceName + " connected" }
         return "Connection unknown"
+    }
+
+    var cameraDiagnostic: String {
+        if stopped { return "Import paused by you. Resume to check the camera and any saved work again." }
+        if cameraDenied { return "iOS denied camera access. Open Muffly in Settings to allow access, then reconnect." }
+        if let copyError {
+            return copyError + "\n\nCheck the camera power and cable. If the card appears in Files, choose the same folder again. Already copied originals remain on this iPhone."
+        }
+        if let name = cameraFolder.name {
+            let detail = cameraFolder.failureDetail.map { "\n\nDetails: " + $0 } ?? ""
+            switch cameraFolder.availability {
+            case .denied:
+                return "Files denied access to the saved folder \(name). Select it again from Files to renew permission." + detail
+            case .missing:
+                return "Files cannot find the saved folder \(name). The card may be disconnected or the folder may have moved. Check Files, reconnect the camera, or select its DCIM folder again." + detail
+            case .unavailable:
+                return "Files could not check the saved folder \(name). Muffly cannot tell whether the camera is disconnected, the saved location is inaccessible, or the provider failed. Open Files to check the card, then reconnect or select DCIM again." + detail
+            case .available:
+                return "Files confirmed the saved folder \(name) is accessible. This confirms folder access, not the physical USB connection."
+            case .unchecked:
+                return "Muffly has not yet confirmed access to the saved folder \(name). Keep the camera connected in Mass Storage mode, or select the folder in Files."
+            }
+        }
+        if sourceEvent == .browsing { return "USB discovery is listening, but no supported camera is detected. Check the data cable, camera power and USB mode. If the card appears in Files, choose its DCIM folder." }
+        if sourceEvent == .authorizing { return "Waiting for iOS to authorize camera access." }
+        if let sourceEvent { return sourceEvent.title + (sourceEvent.detail.map { "\n" + $0 } ?? "") }
+        if copying || !copy.sourceName.isEmpty { return copy.sourceName.isEmpty ? "Connecting to camera." : copy.sourceName + " was detected by Muffly." }
+        return "Muffly has not yet confirmed a camera connection. Check the cable or use Files to select a camera folder."
     }
 
     var title: String {

@@ -25,6 +25,8 @@ struct ImportProgress {
     var bursts = 0
     var editsDone = 0
     var edits = 0
+    var rawUploadsInFlight = 0
+    var rawUploadsQueued = 0
     var reviewed = 0
     var picked = 0
     var pending = 0
@@ -125,6 +127,11 @@ final class CameraImport {
         defer {
             self.source?.disconnect()
             self.source = nil
+            if state.rawUploadsInFlight != 0 || state.rawUploadsQueued != 0 {
+                state.rawUploadsInFlight = 0
+                state.rawUploadsQueued = 0
+                update(state)
+            }
             self.update = { _ in }
             available.removeAll()
         }
@@ -229,7 +236,7 @@ final class CameraImport {
 
         count(jobs)
         if jobs.contains(where: \.started) { try await service.resumeTransfers() }
-        var choice = recovery
+        let choice = recovery
         var initial = [UUID: PhotoStatus]()
         if state.safeToUnplug {
             // Give iOS every burst's previews before waiting for a single ranking.
@@ -237,15 +244,155 @@ final class CameraImport {
             jobs.removeAll { $0.issue != nil || $0.copying == true }
             state.pending = jobs.count
         }
-        // Submit all shortlisted originals before waiting on slow edits. A restart
-        // simply reopens each persisted child and checks which uploads made it.
+        // The queue consumer alone mutates the journal. Up to three independent
+        // RAW transfers run in the system background URLSession while the same
+        // consumer polls other ranks/edits and handles completed transfers.
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            let pool = RawPool()
+            defer { pool.close() }
+            for _ in 0..<Self.rawConcurrency {
+                group.addTask { @MainActor [self, pool] in
+                    while let raw = await pool.next() {
+                        let error: Error?
+                        do {
+                            try Task.checkCancellation()
+                            try await service.uploadRAW(raw.url, path: raw.path)
+                            error = nil
+                        } catch let failure { error = failure }
+                        pool.complete(RawResult(job: raw.job, error: error))
+                    }
+                }
+            }
+            try await drain(jobs, initial: initial, recovery: choice, pool: pool)
+            pool.close()
+            try await group.waitForAll()
+        }
+        try Task.checkCancellation()
+        state.current = nil
+        state.selected = nil
+        state.jobID = nil
+        announce(.finished)
+        return state
+    }
+
+    private struct RawUpload: Sendable {
+        let job: PhotoJob
+        let url: URL
+        let path: String
+    }
+
+    private struct RawResult: Sendable {
+        let job: PhotoJob
+        let error: Error?
+    }
+
+    /// Worker slots pull their next file immediately, even while the queue
+    /// consumer is awaiting an unrelated ranking or JPEG download.
+    @MainActor private final class RawPool {
+        private var waiting = [RawUpload]()
+        private var workers = [CheckedContinuation<RawUpload?, Never>]()
+        private var active = Set<UUID>()
+        private var completed = [RawResult]()
+        private var closed = false
+
+        var inFlight: Int { active.count }
+        var queued: Int { waiting.count }
+        var pending: Int { active.count + waiting.count + completed.count }
+        var ids: Set<UUID> {
+            active.union(waiting.map { $0.job.id }).union(completed.map { $0.job.id })
+        }
+
+        func enqueue(_ upload: RawUpload) {
+            guard !closed else { return }
+            if workers.isEmpty { waiting.append(upload) }
+            else {
+                active.insert(upload.job.id)
+                workers.removeFirst().resume(returning: upload)
+            }
+        }
+
+        func next() async -> RawUpload? {
+            guard !closed, !Task.isCancelled else { return nil }
+            if !waiting.isEmpty {
+                let upload = waiting.removeFirst()
+                active.insert(upload.job.id)
+                return upload
+            }
+            return await withCheckedContinuation { workers.append($0) }
+        }
+
+        func complete(_ result: RawResult) {
+            active.remove(result.job.id)
+            completed.append(result)
+        }
+
+        func takeCompleted() -> [RawResult] {
+            defer { completed.removeAll(keepingCapacity: true) }
+            return completed
+        }
+
+        func close() {
+            closed = true
+            waiting.removeAll()
+            workers.forEach { $0.resume(returning: nil) }
+            workers.removeAll()
+        }
+    }
+
+    private static let rawConcurrency = 3
+
+    private func drain(_ input: [PhotoJob], initial statuses: [UUID: PhotoStatus], recovery: Recovery?,
+                       pool: RawPool) async throws {
+        var jobs = Array(input.reversed())
+        var initial = statuses
+        var choice = recovery
         var submitted = [PhotoJob]()
         var submitting = true
-        jobs.reverse()
-        while !jobs.isEmpty || !submitted.isEmpty || addedWork {
+        var rawRetries: [(job: PhotoJob, due: ContinuousClock.Instant)] = []
+        var nextPoll: ContinuousClock.Instant?
+        let tick = max(.milliseconds(10), min(.milliseconds(200), pollInterval))
+
+        while !jobs.isEmpty || !submitted.isEmpty || pool.pending > 0 || !rawRetries.isEmpty || addedWork {
+            try Task.checkCancellation()
+
+            for result in pool.takeCompleted() {
+                try Task.checkCancellation()
+                if let error = result.error {
+                    if recoverJobFailures, let issue = jobIssue(error) {
+                        var job = result.job
+                        job.issue = issue
+                        try await history.store(job)
+                        state.failed += job.shots.count
+                        state.editsDone += 1
+                        await refreshReview?()
+                    } else if retryable(error), let retryDelay {
+                        // The request may have reached Storage despite a lost
+                        // response. Re-enter through photo_status after backoff.
+                        rawRetries.append((result.job, ContinuousClock.now.advanced(by: retryDelay)))
+                        announce(.offline, detail: error.localizedDescription + " RAW queued on this iPhone.")
+                    } else { throw error }
+                } else {
+                    submitted.append(result.job)
+                }
+            }
+            let now = ContinuousClock.now
+            let retry = rawRetries.filter { $0.due <= now }.map(\.job)
+            rawRetries.removeAll { $0.due <= now }
+            jobs.append(contentsOf: retry.reversed())
+
+            let pending = jobs.count + submitted.count + pool.pending + rawRetries.count
+            if state.rawUploadsInFlight != pool.inFlight || state.rawUploadsQueued != pool.queued + rawRetries.count ||
+                state.pending != pending {
+                state.rawUploadsInFlight = pool.inFlight
+                state.rawUploadsQueued = pool.queued + rawRetries.count
+                state.pending = pending
+                update(state)
+            }
+
             if addedWork {
                 addedWork = false
                 let known = Set((jobs + submitted).map(\.id))
+                    .union(pool.ids).union(rawRetries.map { $0.job.id })
                 var extra = try await history.pending().filter { $0.copying != true && $0.issue == nil && !known.contains($0.id) }
                 if !extra.isEmpty {
                     state.canBackground = false
@@ -255,17 +402,33 @@ final class CameraImport {
                     initial.merge(try await submit(&extra)) { _, new in new }
                     extra.removeAll { $0.issue != nil || $0.copying == true }
                     jobs.append(contentsOf: extra.reversed())
-                    state.pending = jobs.count + submitted.count
+                    state.pending = jobs.count + submitted.count + pool.pending + rawRetries.count
                     submitting = true
                 }
-                if jobs.isEmpty && submitted.isEmpty { continue }
             }
+
             if jobs.isEmpty {
-                if !submitting { try await Task.sleep(for: pollInterval) }
+                // Keep the fill loop responsive while uploads run, without
+                // increasing the server's normal status-polling cadence.
+                if submitted.isEmpty {
+                    if pool.pending > 0 || !rawRetries.isEmpty {
+                        try await Task.sleep(for: tick)
+                    }
+                    continue
+                }
+                if !submitting {
+                    nextPoll = nextPoll ?? ContinuousClock.now.advanced(by: pollInterval)
+                    if let nextPoll, nextPoll > ContinuousClock.now {
+                        try await Task.sleep(for: min(tick, ContinuousClock.now.duration(to: nextPoll)))
+                        continue
+                    }
+                }
+                nextPoll = nil
                 jobs = submitted.reversed()
                 submitted.removeAll()
                 submitting = false
             }
+
             var job = jobs.removeLast()
             try Task.checkCancellation()
             state.current = nil
@@ -298,13 +461,16 @@ final class CameraImport {
             }
             guard let outcome else { continue }
             switch outcome {
+            case .raw(let raw):
+                pool.enqueue(raw)
+                choice = nil
+                continue
             case .submitted:
                 submitted.append(job)
                 continue
             case .blocked:
                 // Keep the manifest and files for Retry or Skip. Other jobs continue.
                 if job.selection == nil { state.burstsDone += 1 } else { state.editsDone += 1 }
-                state.pending = jobs.count + submitted.count
                 choice = nil
                 await refreshReview?()
                 continue
@@ -321,15 +487,11 @@ final class CameraImport {
             }
             try? FileManager.default.removeItem(at: directory)
             await refreshReview?()
-            state.pending = jobs.count + submitted.count
             choice = nil
         }
-        try Task.checkCancellation()
-        state.current = nil
-        state.selected = nil
-        state.jobID = nil
-        announce(.finished)
-        return state
+        state.rawUploadsInFlight = 0
+        state.rawUploadsQueued = 0
+        state.pending = 0
     }
 
     private func count(_ jobs: [PhotoJob]) {
@@ -373,14 +535,17 @@ final class CameraImport {
         return PhotoJobIssue(kind: kind, message: error.localizedDescription)
     }
 
-    private func retry(_ error: Error) async throws {
-        try Task.checkCancellation()
-        let transient = (error as? PhotoServiceError)?.retryable == true ||
+    private func retryable(_ error: Error) -> Bool {
+        (error as? PhotoServiceError)?.retryable == true ||
             (error as? URLError).map {
                 [.notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotFindHost, .cancelled,
                  .cannotConnectToHost, .dnsLookupFailed, .dataNotAllowed].contains($0.code)
             } == true
-        guard transient, let retryDelay else { throw error }
+    }
+
+    private func retry(_ error: Error) async throws {
+        try Task.checkCancellation()
+        guard retryable(error), let retryDelay else { throw error }
         announce(.offline, detail: error.localizedDescription + " Queued on this iPhone. Retrying automatically.")
         try await Task.sleep(for: retryDelay)
         // Re-enter through status, even when an upload appeared to fail.
@@ -465,7 +630,7 @@ final class CameraImport {
         }
     }
 
-    private enum Outcome { case children([PhotoJob]), submitted, blocked, finished }
+    private enum Outcome { case children([PhotoJob]), raw(RawUpload), submitted, blocked, finished }
 
     private func process(_ job: inout PhotoJob, recovery: inout Recovery?,
                          initial: PhotoStatus?, submitting: Bool) async throws -> Outcome {
@@ -535,6 +700,10 @@ final class CameraImport {
                         throw ImportFailure.needsCard(file.name)
                     }
                     announce(.uploadingRAW, file, detail: job.selection?.label)
+                    if job.shortlisted {
+                        // Ready child is persisted by open() before transferring.
+                        return .raw(RawUpload(job: job, url: original, path: path))
+                    }
                     try await service.uploadRAW(original, path: path)
                     wait = false
                 } else {

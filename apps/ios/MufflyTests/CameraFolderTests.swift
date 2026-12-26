@@ -98,6 +98,8 @@ struct CameraFolderTests {
             try FileManager.default.removeItem(at: dcim)
             #expect(await folder.nextConnection() == nil)
             #expect(folder.availability == .missing)
+            #expect(folder.failureDetail?.contains("NSCocoaErrorDomain") == true ||
+                    folder.failureDetail?.contains("NSPOSIXErrorDomain") == true)
             #expect(folder.checkCount == 1)
             #expect(folder.checkingSince == nil)
             #expect(folder.lastChecked != nil)
@@ -106,6 +108,7 @@ struct CameraFolderTests {
             try FileManager.default.createDirectory(at: dcim, withIntermediateDirectories: true)
             let reconnected = await folder.nextConnection()
             #expect(folder.availability == .available)
+            #expect(folder.failureDetail == nil)
             #expect(folder.checkCount == 2)
             #expect(reconnected?.resolvingSymlinksInPath().path == dcim.resolvingSymlinksInPath().path)
             #expect(await folder.nextConnection() == nil)

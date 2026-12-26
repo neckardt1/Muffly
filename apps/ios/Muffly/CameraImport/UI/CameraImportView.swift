@@ -17,6 +17,7 @@ struct CameraImportView: View {
     @State private var folderPresented = false
     @State private var folderError: String?
     @State private var previewIndex = 0
+    @State private var cameraDetails = false
     @State private var photos = PHPhotoLibrary.authorizationStatus(for: .addOnly)
 
     private var state: ImportProgress { model.progress }
@@ -30,70 +31,78 @@ struct CameraImportView: View {
     private var photosBlocked: Bool { photos == .denied || photos == .restricted }
     private var presenting: Bool {
         accountPresented || cancelPresented || setupPresented || reviewPresented ||
-            activityPresented || folderPresented || folderError != nil || skipIssue != nil
+            activityPresented || folderPresented || folderError != nil || skipIssue != nil || cameraDetails
     }
 
     private let accent = Color(red: 1, green: 0.48, blue: 0.32)
     private let backdrop = Color(uiColor: .systemGroupedBackground)
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
-                header
-                summary
-                if !model.needsSignIn {
-                    if model.lastReceipt == nil && !sample {
-                        Text("Copies RAWs to this iPhone; uploads small previews and only shortlisted RAWs for Codex edits.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    stages
-                    if !sample { receipt }
-                    if !model.issues.isEmpty { issues }
-                }
-                if let error = model.reviewError { notice(error) }
-                if let first = model.suggestions.first {
-                    Button { reviewPresented = true } label: {
-                        HStack(spacing: 12) {
-                            if let image = UIImage(contentsOfFile: first.preview.path) {
-                                Image(uiImage: image).resizable().scaledToFill()
-                                    .frame(width: 64, height: 54).clipShape(RoundedRectangle(cornerRadius: 8))
-                                    .accessibilityHidden(true)
-                            }
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(model.suggestions.count == 1 ? "Review 1 suggestion" : "Review \(model.suggestions.count) suggestions")
-                                    .font(.headline)
-                                Text("Optional · " + first.frame.rating)
-                                    .foregroundStyle(.secondary).font(.subheadline)
-                            }
-                            Spacer()
-                            Image(systemName: "chevron.right").foregroundStyle(accent)
+        VStack(spacing: 0) {
+            header
+                .padding(.horizontal, 21)
+                .padding(.vertical, 8)
+                .frame(maxWidth: 540)
+                .frame(maxWidth: .infinity)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 22) {
+                    if !model.needsSignIn {
+                        stages
+                        if model.lastReceipt == nil && !sample {
+                            Text("Copies RAWs to this iPhone; uploads small previews and only shortlisted RAWs for Codex edits.")
+                                .font(.caption).foregroundStyle(.secondary)
                         }
-                        .padding(12)
-                        .background(Color.primary.opacity(0.075), in: RoundedRectangle(cornerRadius: 16))
+                    }
+                    summary
+                    if !model.needsSignIn {
+                        if !sample { receipt }
+                        if !model.issues.isEmpty { issues }
+                    }
+                    if let error = model.reviewError { notice(error) }
+                    if let first = model.suggestions.first {
+                        Button { reviewPresented = true } label: {
+                            HStack(spacing: 12) {
+                                if let image = UIImage(contentsOfFile: first.preview.path) {
+                                    Image(uiImage: image).resizable().scaledToFill()
+                                        .frame(width: 64, height: 54).clipShape(RoundedRectangle(cornerRadius: 8))
+                                        .accessibilityHidden(true)
+                                }
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(model.suggestions.count == 1 ? "Review 1 suggestion" : "Review \(model.suggestions.count) suggestions")
+                                        .font(.headline)
+                                    Text("Optional · " + first.frame.rating)
+                                        .foregroundStyle(.secondary).font(.subheadline)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right").foregroundStyle(accent)
+                            }
+                            .padding(12)
+                            .background(Color.primary.opacity(0.075), in: RoundedRectangle(cornerRadius: 16))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!model.canDecide)
+                    }
+                    if folder.saveFailed {
+                        notice("Muffly couldn’t remember this folder. Choose DCIM again to set up automatic import.")
+                    }
+                    if complete && !state.previews.isEmpty {
+                        PhotoStrip(previews: state.previews, index: $previewIndex)
+                    }
+                    actions
+                    Button { activityPresented = true } label: {
+                        RecentActivity(events: model.activity.events)
                     }
                     .buttonStyle(.plain)
-                    .disabled(!model.canDecide)
+                    .accessibilityHint("Show the activity log")
                 }
-                if folder.saveFailed {
-                    notice("Muffly couldn’t remember this folder. Choose DCIM again to set up automatic import.")
-                }
-                if complete && !state.previews.isEmpty {
-                    PhotoStrip(previews: state.previews, index: $previewIndex)
-                }
-                actions
-                Button { activityPresented = true } label: {
-                    RecentActivity(events: model.activity.events)
-                }
-                .buttonStyle(.plain)
-                .accessibilityHint("Show the activity log")
+                .padding(.horizontal, 21)
+                .padding(.top, 12)
+                .padding(.bottom, 26)
+                .frame(maxWidth: 540)
+                .frame(maxWidth: .infinity)
             }
-            .padding(.horizontal, 21)
-            .padding(.top, 12)
-            .padding(.bottom, 26)
-            .frame(maxWidth: 540)
-            .frame(maxWidth: .infinity)
+            .scrollBounceBehavior(.basedOnSize)
         }
-        .scrollBounceBehavior(.basedOnSize)
         .background(backdrop.ignoresSafeArea())
         .onChange(of: command, initial: true) {
             guard let action = command else { return }
@@ -139,6 +148,12 @@ struct CameraImportView: View {
                 folderError = error.localizedDescription
             }
         }
+        .alert("Camera connection", isPresented: $cameraDetails) {
+            if !model.copying {
+                Button("Choose folder") { folderPresented = true }
+            }
+            Button("OK", role: .cancel) {}
+        } message: { Text(model.cameraDiagnostic) }
         .alert("Can’t open folder", isPresented: Binding(
             get: { folderError != nil }, set: { if !$0 { folderError = nil } }
         )) { Button("OK") {} } message: { Text(folderError ?? "") }
@@ -184,9 +199,6 @@ struct CameraImportView: View {
     private var summary: some View {
         TimelineView(.periodic(from: .now, by: 1)) { clock in
             VStack(alignment: .leading, spacing: 8) {
-                if !model.waiting || model.needsSignIn {
-                    Text(model.title).font(.title.bold()).fixedSize(horizontal: false, vertical: true)
-                }
                 if model.needsSignIn {
                     Text("Sign in to copy camera originals, process your picks and review the finished edits.")
                 } else {
@@ -205,6 +217,12 @@ struct CameraImportView: View {
                     } else if model.processing, let note = state.item {
                         Text(note).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
                     }
+                    if model.copying && !sample {
+                        Text("Keep the camera connected until the copy is complete.").foregroundStyle(.secondary)
+                    } else if model.canSwitchApps && !sample {
+                        Text("iOS can pause work. Reopen Muffly to resume after a force quit.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     if let seconds = model.delay(at: clock.date) {
                         notice("No update for \(seconds)s. " + delayHint)
                     }
@@ -219,40 +237,36 @@ struct CameraImportView: View {
         let optional = model.suggestions.filter { $0.edit != nil }.count
         let automatic = max(0, state.picked - model.manualKeeps)
         return VStack(alignment: .leading, spacing: 12) {
-            row("Camera", model.cameraStatus, "camera")
-            if reading || copy.safeToUnplug || model.copyError != nil {
-                if copy.total > 0 {
-                    meter("Originals", copy.copied, copy.total, "tray.and.arrow.down", "photos")
-                } else if reading {
-                    ProgressView().controlSize(.small)
+            HStack(spacing: 8) {
+                row("Camera", model.cameraStatus, "camera")
+                Button { cameraDetails = true } label: {
+                    Image(systemName: "questionmark.circle")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 26, height: 28)
                 }
-                if reading && !sample {
-                    Text("Keep the camera connected and Muffly open.").font(.subheadline.bold())
-                } else if copy.safeToUnplug && !sample {
-                    Label("Safe to unplug", systemImage: "checkmark.circle.fill").foregroundStyle(.green).bold()
-                }
-                if let speed = copy.timing.speed { Text(speed).font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
-            } else if copy.stage == .checking && !sample {
-                Text("No new RAWs").font(.subheadline)
+                .buttonStyle(.plain)
+                .accessibilityLabel("Camera connection details")
             }
+            meter("Originals", copy.copied, copy.total, "tray.and.arrow.down", "photos",
+                  empty: reading ? "Counting" : (copy.stage == .checking ? "No new RAWs" : "Waiting"))
+            row("Camera copy", copy.safeToUnplug && !sample ? "Safe to unplug" :
+                (reading ? "Keep connected" : (model.copyError != nil ? "Interrupted" : "Idle")), "cable.connector")
+                .foregroundStyle(copy.safeToUnplug && !sample ? Color.green : Color.primary)
+            row("Read speed", copy.timing.speed ?? "—", "speedometer")
             Divider()
             meter("Previews", state.previewsSent, state.previewTotal, "arrow.up.circle", "uploaded")
             meter("Shortlist", state.burstsDone, state.bursts, "rectangle.stack", "bursts")
-            if state.burstsDone < state.bursts {
-                row("RAW edits", state.edits == 0 ? "Awaiting shortlist" : "\(state.editsDone) done · \(state.edits - state.editsDone) pending", "slider.horizontal.3")
-            } else {
-                meter("RAW edits", state.editsDone, state.edits, "slider.horizontal.3", "processed")
-            }
-            if model.processing && !reading && !sample {
-                if model.canSwitchApps {
-                    Label("You can switch apps", systemImage: "checkmark.circle").font(.subheadline.bold())
-                    Text("iOS can pause work. Reopen Muffly to resume after a force quit.").font(.caption).foregroundStyle(.secondary)
-                } else {
-                    Text(state.stage == .offline ? "Saved offline · reopen to resume" : "Keep Muffly open while uploads queue.").font(.subheadline)
-                }
-            }
+            row("RAW uploads", state.rawUploadsInFlight > 0 || state.rawUploadsQueued > 0 ?
+                "(state.rawUploadsInFlight) active · (state.rawUploadsQueued) queued" : "None active",
+                "arrow.up.doc")
+            meter("RAW edits", state.editsDone, state.edits, "slider.horizontal.3", "processed",
+                  empty: state.burstsDone < state.bursts ? "Awaiting shortlist" : nil)
+            row("Background", reading ? "Keep Muffly open" :
+                (model.processing ? (model.canSwitchApps ? "Can switch apps" :
+                    (state.stage == .offline ? "Saved offline" : "Queuing uploads")) : "Idle"),
+                "app.badge.checkmark")
             Divider()
-            row("Review", "\(automatic) \(model.previewOnly ? "picked" : "auto-saved") · \(optional) ready", "photo.stack")
+            row("Review", "(automatic) (model.previewOnly ? "picked" : "auto-saved") · (optional) ready", "photo.stack")
             if photosBlocked && !sample { notice("Add to Photos is off. Edits can continue; enable access to save approved photos.") }
         }
         .padding(16).background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 16))
@@ -339,14 +353,13 @@ struct CameraImportView: View {
         }
     }
 
-    @ViewBuilder private func meter(_ name: String, _ done: Int, _ total: Int, _ icon: String, _ unit: String) -> some View {
-        if total > 0 {
-            VStack(spacing: 5) {
-                row(name, "\(done) / \(total) \(unit)", icon)
-                ProgressView(value: Double(done), total: Double(total)).accessibilityLabel(name)
-            }
-        } else {
-            row(name, complete ? "None" : "Waiting", icon)
+    private func meter(_ name: String, _ done: Int, _ total: Int, _ icon: String, _ unit: String,
+                       empty: String? = nil) -> some View {
+        VStack(spacing: 5) {
+            row(name, total > 0 ? "(done) / (total) (unit)" : (empty ?? (complete ? "None" : "Waiting")), icon)
+            ProgressView(value: Double(max(0, min(done, total))), total: Double(max(1, total)))
+                .opacity(total > 0 ? 1 : 0.25)
+                .accessibilityLabel(name)
         }
     }
 
@@ -398,7 +411,8 @@ struct CameraImportView: View {
             Image(systemName: icon).frame(width: 18).foregroundStyle(.secondary).accessibilityHidden(true)
             Text(name).foregroundStyle(.secondary)
             Spacer(minLength: 2)
-            Text(value).fontWeight(.medium).multilineTextAlignment(.trailing).monospacedDigit()
+            Text(value).fontWeight(.medium).lineLimit(1).minimumScaleFactor(0.8)
+                .multilineTextAlignment(.trailing).monospacedDigit()
         }
         .font(.subheadline).accessibilityElement(children: .combine)
     }
