@@ -49,7 +49,38 @@ struct PhotoChoice: Codable, Sendable, Equatable {
 struct EditVerdict: Codable, Sendable, Equatable {
     enum Decision: String, Codable, Sendable { case save, review, reject }
     let decision: Decision
+    // Keep the rounded integer for old app installs; scoreTenths is exact.
     let score: Int
+    let scoreTenths: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case decision, score
+        case scoreTenths = "score_tenths"
+    }
+
+    init(decision: Decision, score: Int, scoreTenths: Int? = nil) {
+        self.decision = decision
+        self.score = score
+        self.scoreTenths = scoreTenths
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        decision = try values.decode(Decision.self, forKey: .decision)
+        score = try values.decode(Int.self, forKey: .score)
+        scoreTenths = try values.decodeIfPresent(Int.self, forKey: .scoreTenths)
+        guard (1...10).contains(score),
+              scoreTenths.map({ (10...100).contains($0) && ($0 + 5) / 10 == score }) ?? true
+        else {
+            throw DecodingError.dataCorruptedError(forKey: .score, in: values, debugDescription: "Invalid edit score")
+        }
+    }
+
+    var rankScore: Int { scoreTenths ?? score * 10 }
+    var scoreText: String {
+        guard let scoreTenths else { return String(score) }
+        return String(scoreTenths / 10) + "." + String(scoreTenths % 10)
+    }
 }
 
 struct PhotoStatus: Codable, Sendable {

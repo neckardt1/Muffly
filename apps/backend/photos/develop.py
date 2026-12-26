@@ -1,5 +1,6 @@
 """Bounded, image-only Codex decisions and darktable renders on the Linux VPS."""
 import json
+from decimal import Decimal
 import math
 from pathlib import Path
 import shutil
@@ -95,12 +96,23 @@ def judge(folder):
     options = ['save','review','reject']
     verdict = ask(folder,['finished.jpg'],
         'Judge this finished edit. Save confident keepers, leave worthwhile personal calls for review, '
-        'and reject misses. Consider the moment as well as image quality. Score the edit out of ten.',
-        dict(decision=dict(type='string',enum=options),score=dict(type='integer',enum=list(range(1,11)))))
+        'and reject misses. Consider the moment as well as image quality. '
+        'Score the finished edit from 1.0 to 10.0 in tenths, such as 8.7. Use a consistent scale '
+        'across bursts; distinguish close calls instead of clustering on whole numbers. '
+        'Decide save, review or reject using your judgment, not a fixed score cutoff.',
+        dict(decision=dict(type='string',enum=options),
+             score=dict(type='number',enum=[i/10 for i in range(10,101)])))
     if (not isinstance(verdict,dict) or set(verdict)!={'decision','score'} or
-        verdict['decision'] not in options or type(verdict['score']) is not int or not 1<=verdict['score']<=10):
+        verdict['decision'] not in options or type(verdict['score']) not in (int,float) or
+        not 1<=verdict['score']<=10):
         raise ValueError('Invalid edit decision')
-    return verdict
+    tenths = Decimal(str(verdict['score'])) * 10
+    if tenths != tenths.to_integral_value():
+        raise ValueError('Invalid edit score precision')
+    tenths = int(tenths)
+    # Older installed clients decode score as an Int. Preserve that contract
+    # while new clients retain the exact decimal score for ranking.
+    return dict(decision=verdict['decision'],score=(tenths+5)//10,score_tenths=tenths)
 
 
 def validate_choices(choices, count):

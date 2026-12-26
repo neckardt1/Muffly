@@ -42,6 +42,44 @@ struct PhotoServiceTests {
         #expect(status.choices == nil)
     }
 
+    @Test func preciseVerdictsPreserveLegacyClientsAndRankAcrossBatches() throws {
+        struct LegacyVerdict: Decodable {
+            let decision: String
+            let score: Int
+        }
+        let decoder = JSONDecoder()
+        let high = try decoder.decode(EditVerdict.self, from: Data(#"{"decision":"review","score":9,"score_tenths":87}"#.utf8))
+        let low = try decoder.decode(EditVerdict.self, from: Data(#"{"decision":"review","score":8,"score_tenths":82}"#.utf8))
+        let old = try decoder.decode(EditVerdict.self, from: Data(#"{"decision":"review","score":8}"#.utf8))
+        #expect(high.scoreText == "8.7" && low.scoreText == "8.2" && old.scoreText == "8")
+        let legacy = try decoder.decode(LegacyVerdict.self, from: JSONEncoder().encode(high))
+        #expect(legacy.decision == "review" && legacy.score == 9)
+        #expect(try decoder.decode(EditVerdict.self, from: JSONEncoder().encode(high)) == high)
+        let frames = [old, low, high].map {
+            RankedFrame(parent: UUID(), rank: 0,
+                        choice: PhotoChoice(pick: 0, score: nil, auto: nil, job: UUID()), verdict: $0)
+        } + [RankedFrame(parent: UUID(), rank: 0,
+                         choice: PhotoChoice(pick: 0, score: 9, auto: false, job: UUID()), verdict: nil)]
+        #expect(frames.sorted { $0.rankScore > $1.rankScore }.map(\.rankScore) == [90, 87, 82, 80])
+        #expect(frames[2].rating == "Edited · 8.7/10")
+    }
+
+    @Test func rejectsInvalidPreciseVerdicts() throws {
+        for data in [
+            #"{"decision":"review","score":9,"score_tenths":101}"#,
+            #"{"decision":"review","score":1,"score_tenths":9}"#,
+            #"{"decision":"review","score":9,"score_tenths":82}"#,
+            #"{"decision":"review","score":8,"score_tenths":82.5}"#,
+            #"{"decision":"review","score":8,"score_tenths":"NaN"}"#,
+            #"{"decision":"review","score":0}"#,
+            #"{"decision":"review","score":8.7}"#
+        ] {
+            #expect(throws: DecodingError.self) {
+                try JSONDecoder().decode(EditVerdict.self, from: Data(data.utf8))
+            }
+        }
+    }
+
     @Test func keepsOriginalBurstIndexAndUsesChildJobForPrivateStorageAndSave() async throws {
         let client = service()
         try await client.uploadPreview(jpeg, job: job, index: 1)

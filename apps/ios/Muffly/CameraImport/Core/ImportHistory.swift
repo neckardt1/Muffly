@@ -6,6 +6,7 @@ struct RankedFrame: Codable, Sendable {
     let rank: Int
     let choice: PhotoChoice
     var verdict: EditVerdict?
+    var rankScore: Int { verdict?.rankScore ?? (choice.score ?? 0) * 10 }
 }
 
 struct PhotoSuggestion: Identifiable, Sendable {
@@ -27,8 +28,7 @@ struct PhotoSuggestion: Identifiable, Sendable {
     static func grouped(_ items: [Self]) -> [Group] {
         Dictionary(grouping: items) { $0.batch ?? $0.frame.parent }.map { id, photos in
             Group(id: id, items: photos.sorted {
-                ($0.frame.verdict?.score ?? $0.frame.choice.score ?? 0) >
-                    ($1.frame.verdict?.score ?? $1.frame.choice.score ?? 0)
+                $0.frame.rankScore > $1.frame.rankScore
             })
         }.sorted { first, second in
             if first.captured == second.captured { return first.id.uuidString < second.id.uuidString }
