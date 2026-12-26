@@ -176,7 +176,7 @@ button:disabled, input:disabled { cursor: not-allowed; opacity: .6; }
   .app-home-name { padding-inline: 2px; }
 }
 
-.experience { display: block; width: 100%; height: calc(100dvh - var(--mobile-nav-height, 4.1rem) - env(safe-area-inset-top)); border: 0; }
+.experience:not([hidden]) { display: block; width: 100%; height: calc(100dvh - var(--mobile-nav-height, 4.1rem) - env(safe-area-inset-top)); border: 0; }
 .experience.native { height: 100dvh; }
 .app-tile-icon.custom { color: #fffbf6; font-size: 1.5rem; background: linear-gradient(155deg, #58977d, #32556c); }
 .app-home-link .app-tile-icon.custom { font-size: .82rem; }

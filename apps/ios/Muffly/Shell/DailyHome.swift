@@ -36,6 +36,7 @@ struct DailyHomeData: Codable {
 struct DailyHomePanel: View {
     let account: PhotoAccount
     let owner: UUID
+    let visible: Bool
     let open: (DailyHomeData.Action) -> Void
     let openPractice: (UUID?) -> Void
     let openTask: (UUID) -> Void
@@ -122,8 +123,9 @@ struct DailyHomePanel: View {
                 Button("All tasks", systemImage: "checklist", action: openTasks)
             }
         }
-        .task(id: owner) {
-            if let data = UserDefaults.standard.data(forKey: cacheKey),
+        .task(id: visible) {
+            guard visible else { return }
+            if plan == nil, let data = UserDefaults.standard.data(forKey: cacheKey),
                let cached = try? JSONDecoder().decode(DailyHomeData.self, from: data),
                cached.day == DailyHomeData.pacificDay() {
                 plan = cached
@@ -134,7 +136,7 @@ struct DailyHomePanel: View {
                 try? await Task.sleep(for: .seconds(60))
             }
         }
-        .onChange(of: phase) { if phase == .active { Task { await refresh() } } }
+        .onChange(of: phase) { if visible && phase == .active { Task { await refresh() } } }
     }
 
     private func taskRow(_ task: DailyHomeData.TaskRef) -> some View {

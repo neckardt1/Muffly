@@ -1,12 +1,12 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Activity, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useLocation, useNavigate } from "react-router";
 import { AccountSignIn } from "./AccountSignIn";
 import { broker, documentFor, readScreen, type Screen } from "./experience-bridge";
 import { inMuffly } from "./muffly";
-import { useRegistry, type Tile } from "./registry";
+import { nativeCovered, useRegistry, type Tile } from "./registry";
 import { useSiteSession } from "./session";
 
-function InteractiveFrame({ owner, screen, title }: {owner: string; screen: Screen; title: string}) {
+function InteractiveFrame({ owner, screen, title, hidden }: {owner: string; screen: Screen; title: string; hidden: boolean}) {
   const frame = useRef<HTMLIFrameElement>(null);
   const {isCurrent} = useSiteSession();
   const {refresh, change} = useRegistry();
@@ -16,46 +16,54 @@ function InteractiveFrame({ owner, screen, title }: {owner: string; screen: Scre
   const source = useMemo(() => documentFor(screen.html, nonce), [screen.html, nonce]);
 
   useEffect(() => {
+    if (hidden || nativeCovered()) return;
     if (change !== previous.current && isCurrent()) {
       frame.current?.contentWindow?.postMessage({mufflyChange: nonce}, "*");
     }
     previous.current = change;
-  }, [change, isCurrent, nonce]);
+  }, [change, isCurrent, nonce, hidden]);
 
   useLayoutEffect(() => {
     let active = true;
-    const current = () => active && isCurrent() && !!frame.current?.isConnected;
+    const current = () => active && isCurrent() && !nativeCovered() && !!frame.current?.isConnected && !frame.current.hidden;
     const handle = broker(owner, screen, current, refresh, navigate);
     const receive = (event: MessageEvent) => void handle(event, frame.current?.contentWindow ?? null, nonce);
     window.addEventListener("message", receive);
     return () => { active = false; window.removeEventListener("message", receive); };
   }, [owner, screen, isCurrent, refresh, navigate, nonce]);
 
-  return <iframe ref={frame} className={"experience" + (inMuffly ? " native" : "")} title={title}
+  return <iframe ref={frame} hidden={hidden} className={"experience" + (inMuffly ? " native" : "")} title={title}
     sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={source} />;
 }
 
-function Published({owner, tile, fallback}: {owner: string; tile: Tile; fallback?: ReactNode}) {
-  const [screen, set] = useState<Screen | null>();
-  const [attempt, retry] = useState(0);
+function Published({owner, tile, fallback}: {owner: string; tile?: Tile | null; fallback?: ReactNode}) {
+  const [loaded, set] = useState<{publication: string; change: number; screen: Screen | null}>();
   const {isCurrent} = useSiteSession();
-  const {refresh} = useRegistry();
+  const {refresh, onStandard, covered, change} = useRegistry();
+  const hidden = covered || (!!fallback && onStandard);
+  const publication = tile ? tile.id + ":" + tile.revision : "";
+  const screen = loaded?.publication === publication
+    && !(inMuffly && loaded.screen === null && loaded.change !== change) ? loaded.screen : undefined;
   useEffect(() => {
+    if (!tile || hidden || nativeCovered() || screen !== undefined) return;
     let active = true;
-    void readScreen(owner, tile).then(result => {
-      if (active && isCurrent()) set(result);
-    }, () => {
-      if (active && isCurrent()) set(null);
-    });
+    function finish(screen: Screen | null) {
+      if (active && isCurrent() && !nativeCovered()) set({publication, change, screen});
+    }
+    void readScreen(owner, tile).then(finish, () => finish(null));
     return () => { active = false; };
-  }, [owner, tile.id, tile.revision, isCurrent, attempt]);
-  if (screen) return <InteractiveFrame owner={owner} screen={screen} title={tile.name} />;
-  if (screen === undefined) return <p className="launcher" role="status">Opening {tile.name}…</p>;
-  return <><section className="launcher" role="alert">
-    <p>Couldn’t open {tile.name}.</p>
-    <button type="button" onClick={() => {set(undefined); retry(n => n + 1); refresh();}}>Retry</button>
-    {!inMuffly && <> · <Link to="/apps/">All apps</Link></>}
-  </section>{fallback}</>;
+  }, [owner, publication, isCurrent, hidden, screen, change]);
+  // Only the authored document belongs to a revision. Standard Home keeps its own Undo.
+  return <>
+    {tile && screen && <InteractiveFrame key={publication} owner={owner} screen={screen} title={tile.name} hidden={hidden}/>}
+    {tile && !hidden && screen === undefined && <p className="launcher" role="status">Opening {tile.name}…</p>}
+    {tile && !hidden && screen === null && <section className="launcher" role="alert">
+      <p>Couldn’t open {tile.name}.</p>
+      <button type="button" onClick={() => {set(undefined); refresh();}}>Retry</button>
+      {!inMuffly && <> · <Link to="/apps/">All apps</Link></>}
+    </section>}
+    {fallback && <Activity mode={!tile || onStandard || screen === null ? "visible" : "hidden"}>{fallback}</Activity>}
+  </>;
 }
 
 export function Experience({ homeFallback }: {homeFallback?: ReactNode}) {
@@ -70,13 +78,11 @@ export function Experience({ homeFallback }: {homeFallback?: ReactNode}) {
   const params = new URLSearchParams(location.search);
   const tile = homeFallback ? home : tiles.find(app =>
     app.revision && params.size === 1 && params.get("id") === app.id && !location.hash);
-  if (!tile || window.top !== window) return homeFallback ?? <section className="launcher">
+  if ((!tile && !homeFallback) || window.top !== window) return homeFallback ?? <section className="launcher">
     <h1>Screen unavailable</h1>
     <p>This screen isn’t available for this account.</p>
     <button type="button" onClick={refresh}>Retry</button>
     {!inMuffly && <> · <Link to="/apps/">All apps</Link></>}
   </section>;
-  // Replace the browsing context itself. A srcdoc edit can retain WindowProxy.
-  return <Published key={[identity, user.id, tile.id, tile.revision].join(":")}
-    owner={user.id} tile={tile} fallback={homeFallback} />;
+  return <Published key={identity} owner={user.id} tile={tile} fallback={homeFallback} />;
 }

@@ -31,8 +31,19 @@ extension Module {
 }
 
 struct MufflyShell: View {
-    private enum Screen: Equatable {
+    enum Screen: Equatable {
         case home, standardHome, experience(String), commands(Module), work(Module), practice, bookManagement
+
+        var isHome: Bool { self == .home || self == .standardHome }
+
+        func homeTap(in catalog: ShellCatalog) -> Self {
+            self == .home && catalog.screen(catalog.home) != nil ? .standardHome : .home
+        }
+
+        func pairedHome(in catalog: ShellCatalog, revision: String?) -> ShellCatalog.Entry? {
+            guard isHome, let home = catalog.screen(catalog.home), home.revision == revision else { return nil }
+            return home
+        }
     }
 
     @Binding var incoming: MufflyLink?
@@ -49,6 +60,7 @@ struct MufflyShell: View {
     @State private var cameraOpened = false
     @State private var photoCommand: CameraImportView.Command?
     @State private var screen = Screen.home
+    @State private var pairedRevision: String?
     @State private var navigationVersion = 0
     @State private var current = Module.tasks
     @State private var dockHeight: CGFloat = 54
@@ -179,6 +191,7 @@ struct MufflyShell: View {
         .onChange(of: screen) {
             PushDevice.shared.cancelPendingTap()
             navigationVersion += 1
+            if !screen.isHome { pairedRevision = nil }
             switch screen {
             case .experience(let id): currentExperience = id
             case .home, .standardHome, .commands(.account), .work(.account): break
@@ -212,6 +225,8 @@ struct MufflyShell: View {
             }
         }
         .onChange(of: account.userID) {
+            pairedRevision = nil
+            if screen == .standardHome { screen = .home }
             currentExperience = nil
             pickerSelection = nil
             deferred = nil
@@ -283,24 +298,27 @@ struct MufflyShell: View {
         phase == .active && !showApps && !showAccount && browser == nil && !replayingIntro
     }
 
-    // Keep stable work mounted separately. A replaced or removed private
-    // experience must not keep executing JavaScript in the background.
+    // Retain both sides of a Home switch only after visiting them. Replacing
+    // the publication, leaving Home or changing accounts drops the hidden page.
     private var foreground: some View {
-        ZStack {
-            if let owner = account.userID, let app = visibleApp {
-                WebModule(account: account, owner: owner, path: app.path, visible: interactive,
+        let paired = screen.pairedHome(in: catalog, revision: pairedRevision)
+        return ZStack {
+            if let owner = account.userID, let app = visibleApp ?? paired {
+                WebModule(account: account, owner: owner, path: app.path, visible: interactive && visibleApp != nil,
                           openExternal: openBrowser, experience: .init(app: app, current: {
                     interactive && account.userID == owner && visibleApp?.id == app.id && visibleApp?.revision == app.revision
                 }, open: accept, refresh: { Task { await store.refresh(account) } }))
                 .id(owner.uuidString + ":" + app.id + ":" + app.revision)
-            } else {
+                .visible(visibleApp != nil)
+            }
+            if visibleApp == nil || paired != nil {
                 switch screen {
                 case .home where !store.ready(for: account.userID):
                     VStack(spacing: 16) {
                         ProgressView("Checking apps…")
                         Button("Standard Home") { screen = .standardHome }
                     }
-                case .home, .standardHome: commands(nil)
+                case .home, .standardHome: commands(nil).visible(visibleApp == nil)
                 case .experience:
                     if store.loading { ProgressView("Opening app…") }
                     else {
@@ -441,7 +459,8 @@ struct MufflyShell: View {
 
     @ViewBuilder private var home: some View {
         if let owner = account.userID {
-            DailyHomePanel(account: account, owner: owner, open: openDailyAction, openPractice: study,
+            DailyHomePanel(account: account, owner: owner, visible: visibleApp == nil,
+                           open: openDailyAction, openPractice: study,
                            openTask: { web(.tasks, "/tasks/?edit=" + $0.uuidString.lowercased()) },
                            openTasks: { openModule(.tasks) })
                 .id(owner)
@@ -850,7 +869,13 @@ struct MufflyShell: View {
             tab("Dot", openingDot ? "hourglass" : "bubble.left", false) { navigate(.dot) }
                 .disabled(openingDot)
             tab("Apps", "square.grid.2x2", showApps, badge: catalog.badge(at: store.now)) { showApps = true }
-            tab("Home", "house", screen == .home || screen == .standardHome) { navigate(.home) }
+            tab("Home", "house", screen.isHome) {
+                if screen.isHome { pairedRevision = catalog.screen(catalog.home)?.revision }
+                if screen.homeTap(in: catalog) == .standardHome { screen = .standardHome }
+                else { navigate(.home) }
+            }
+            .accessibilityHint(screen.isHome && catalog.screen(catalog.home) != nil
+                               ? (screen == .home ? "Show Standard Home" : "Show your published Home") : "")
         }
         .background(.bar)
     }
@@ -881,6 +906,7 @@ struct MufflyShell: View {
             pickerSelection = link
             showApps = false
         }, standard: {
+            if screen == .home { pairedRevision = visibleApp?.revision }
             screen = .standardHome
             showApps = false
         }, read: { id in

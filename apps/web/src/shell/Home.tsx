@@ -1,4 +1,4 @@
-import { Link, useLocation } from "react-router";
+import { Link } from "react-router";
 import { Experience } from "./Experience";
 import { useSiteSession } from "./session";
 import { actionPath, useDailyHome, type DailyAction, type TaskRef } from "./daily-home";
@@ -61,10 +61,8 @@ function DailyHome() {
 
 export function Home() {
   const session=useSiteSession();
-  const standard = useLocation().state?.standardHome;
   if (session.status !== "signed-in" || !session.user) return <section className="launcher">
     <h1 className="visually-hidden">Home</h1><Link className="home-directory-link" to="/apps/">All apps</Link>
   </section>;
-  const daily = <DailyHome key={session.user.id}/>;
-  return standard ? daily : <Experience homeFallback={daily}/>;
+  return <Experience homeFallback={<DailyHome key={session.user.id}/>}/>;
 }

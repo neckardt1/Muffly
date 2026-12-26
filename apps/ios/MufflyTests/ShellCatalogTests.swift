@@ -23,6 +23,27 @@ struct ShellCatalogTests {
         return try ShellCatalog.decode(Data(fixture.utf8))
     }
 
+    @Test func homeButtonTogglesOnlyAnExistingPublicationAndRetainsItsExactRevision() throws {
+        typealias Screen = MufflyShell.Screen
+        let shell = try directory()
+        let home = try #require(shell.screen(shell.home))
+        let first = Screen.work(.tasks).homeTap(in: shell)
+        #expect(first == .home)
+        let standard = first.homeTap(in: shell)
+        #expect(standard == .standardHome)
+        #expect(standard.homeTap(in: shell) == .home)
+        #expect(Screen.experience(slug).homeTap(in: shell) == .home)
+        #expect(Screen.home.homeTap(in: .fallback) == .home)
+        #expect(Screen.standardHome.homeTap(in: .fallback) == .home)
+        #expect(standard.pairedHome(in: shell, revision: nil) == nil)
+        #expect(standard.pairedHome(in: shell, revision: home.revision) == home)
+        #expect(first.pairedHome(in: shell, revision: home.revision) == home)
+        #expect(Screen.commands(.account).pairedHome(in: shell, revision: home.revision) == nil)
+        #expect(standard.pairedHome(in: .fallback, revision: home.revision) == nil)
+        let replacement = try directory(version: UUID().uuidString)
+        #expect(standard.pairedHome(in: replacement, revision: home.revision) == nil)
+    }
+
     @Test func newlyRegisteredHomeRenameRemovalAndBuiltins() throws {
         let directory = try directory()
         let app = try #require(directory.screen(directory.home))

@@ -15,7 +15,7 @@ export async function checkExperience(origin, remote) {
   const session = id => ({ access_token: "fixture-" + id, refresh_token: "fixture", token_type: "bearer",
     expires_at: Math.floor(Date.now()/1000) + 3600, user: {id, aud: "authenticated"} });
   const calls = [], external = [];
-  const gate = Promise.withResolvers();
+  let gate = Promise.withResolvers();
   let hold = false;
   const page = await browser.newPage({viewport: {width: 390, height: 844}, serviceWorkers: "block"});
   page.setDefaultTimeout(7500);
@@ -192,25 +192,73 @@ export async function checkExperience(origin, remote) {
       return true;
     }),true);
     assert.equal(calls.some(c => c.name==="photo_reviews"),false);
-    await foreign.evaluate(() => {location.href="https://blocked.invalid/self";});
-    await page.getByRole("link",{name:"Home",exact:true}).click();
+    const home = page.getByRole("link",{name:"Home",exact:true});
+    const appLink = page.getByRole("link",{name:"Bridges home"});
+    const today = page.getByRole("heading",{name:"Today"});
+    await home.click();
+    await appLink.waitFor({state:"detached"});
     await frame.getByText("Design a bridge").waitFor();
     await frame.getByText("Finished").waitFor();
+    await frame.locator("textarea[data-ready]").fill("Unsent design");
+    const historyLength = await page.evaluate(() => history.length);
+    const published = page.frames()[1];
+    await db.query(`insert into tasks_private.items(list_id,created_by,request_id,title,deadline_date)
+       select id,owner_id,gen_random_uuid(),'Check diagram',current_date-1 from tasks_private.lists where owner_id=$1`,[owner]);
+    hold = true;
+    const reading = page.waitForRequest(r => r.url().endsWith("/rpc/tasks_read") && r.method() === "POST");
+    await published.evaluate(() => {
+      window.pending=muffly("tasks.read").then(()=>"received data",error=>error.message);
+    });
+    await reading;
+    await home.click();
+    await today.waitFor();
+    gate.resolve(); hold = false;
+    assert.equal(await published.evaluate(()=>window.pending),"Screen inactive. Check current state.");
+    assert.equal(await page.locator("iframe.experience").isVisible(),false);
+    assert.equal(await published.evaluate(async () => {
+      try { await muffly("outcome",{kind:"hidden"}); return false; } catch { return true; }
+    }),true);
+    const complete = page.getByRole("button",{name:"Complete Check diagram"});
+    await complete.click();
+    const undo = page.getByRole("button",{name:"Undo last change"});
+    await undo.waitFor();
+    await home.click();
+    await page.locator("iframe.experience").waitFor();
+    assert.equal(await frame.locator("textarea").inputValue(),"Unsent design");
+    assert.equal(page.frames()[1],published);
     await page.getByRole("button",{name:"Apps",exact:true}).click();
     await page.getByText("Standard Home").click();
-    await page.getByRole("heading",{name:"Today"}).waitFor();
-    await page.getByRole("link",{name:"Home",exact:true}).click();
+    await today.waitFor();
+    await undo.click();
+    await complete.click();
+    await undo.waitFor();
+    await home.click();
+    await frame.getByText("Finished").waitFor();
+    assert.equal(await frame.locator("textarea").inputValue(),"Unsent design");
+    assert.equal(await page.evaluate(() => history.length),historyLength);
+    await page.goBack();
+    await page.waitForURL(base + "/experience/?id=bridges");
+    await appLink.waitFor();
+    // Exercise a blocked subframe navigation separately from top-level Back.
+    await frame.getByText("Finished").waitFor();
+    await page.frames()[1].evaluate(() => {location.href="https://blocked.invalid/self";});
+    await home.click();
+    await appLink.waitFor({state:"detached"});
     await frame.getByText("Finished").waitFor();
 
     // Hold an actual read across an account change. The same slug has different work.
     await db.query(`insert into muffly_private.apps(owner_id,id,title,home,html)
       values($1,'bridges','Other',true,'<p>Other workspace</p>')`,[other]);
+    gate = Promise.withResolvers();
     hold = true;
-    const requested = page.waitForRequest(r => r.url().endsWith("/rpc/tasks_read") && r.method() === "POST");
-    await frame.locator("button").first().evaluate(() => {
-      void muffly("tasks.read").then(()=>muffly("outcome",{kind:"late"}));
-    });
-    await requested;
+    await Promise.all([
+      page.waitForRequest(r => r.url().endsWith("/rpc/tasks_read") && r.method() === "POST"),
+      frame.locator("button").first().evaluate(() => {
+        void muffly("tasks.read").then(()=>muffly("outcome",{kind:"late"}));
+      })
+    ]);
+    await home.click();
+    await today.waitFor();
     await switchTo(other);
     await frame.getByText("Other workspace").waitFor();
     await joined(other);
@@ -218,6 +266,7 @@ export async function checkExperience(origin, remote) {
     assert.deepEqual(await page.frames()[1].evaluate(() => muffly("state")),{});
     await switchTo(owner);
     await frame.getByText("Design a bridge").waitFor();
+    assert.equal(await frame.locator("textarea[data-ready]").inputValue(),"Use cables");
     assert.equal(calls.filter(c => c.name==="muffly_outcome").length,2);
 
     const review = `<button>Keep</button><output></output><script>
@@ -242,9 +291,23 @@ export async function checkExperience(origin, remote) {
     await db.query("insert into photos.batches(owner_id,id,parts,phase,directed) values($1,$2,1,'ready',true)",[owner,batch]);
     await db.query(`insert into photos.jobs(owner_id,batch_id,id,frame,formats,stage,direction,edition,verdict)
       values($1,$2,$3,1,'{dng}','ready','{}',1,'{"decision":"review","score_tenths":85}')`,[owner,batch,job]);
+    // Replacing the covered publication removes the old document immediately.
+    await db.query(`insert into tasks_private.items(list_id,created_by,request_id,title,deadline_date)
+       select id,owner_id,gen_random_uuid(),'Check revision',current_date-1 from tasks_private.lists where owner_id=$1`,[owner]);
+    await home.click();
+    await today.waitFor();
+    const revisionTask = page.getByRole("button",{name:"Complete Check revision"});
+    await revisionTask.click();
+    await undo.waitFor();
     await db.query(`update muffly_private.apps set title='A new view',html=$2,photo_batch=$3,
-        capabilities='{photos.list,photos.image,photos.choose,open}' where owner_id=$1`,[owner,review,batch]);
+        capabilities='{photos.list,photos.image,photos.choose,open,tasks.read}' where owner_id=$1`,[owner,review,batch]);
     (await joined(owner)).changed();
+    await page.locator("iframe.experience").waitFor({state:"detached"});
+    await today.waitFor();
+    assert.equal(calls.some(c => c.name==="photo_reviews"),false);
+    await undo.click();
+    await revisionTask.waitFor();
+    await home.click();
     await frame.getByText("available").waitFor();
     assert.equal(await page.locator("iframe").getAttribute("title"), "A new view");
     const invalid = await page.frames()[1].evaluate(async job => {
@@ -262,7 +325,14 @@ export async function checkExperience(origin, remote) {
     const embedded = await browser.newPage();
     const commands = [];
     const nativeJoined = await realtime(embedded);
-    await embedded.route("**/*", intercept);
+    let denyScreen = true, delayRegistry = false;
+    await embedded.route("**/*", async route => {
+      const req = route.request();
+      if (denyScreen && req.method()==="POST" && req.url().endsWith("/rpc/muffly_screen"))
+        return route.fulfill({status:403,headers:{"access-control-allow-origin":origin},json:{message:"Inactive"}});
+      if (delayRegistry && req.method()==="POST" && req.url().endsWith("/rpc/muffly_shell")) await gate.promise;
+      return intercept(route);
+    });
     await embedded.exposeFunction("host", args => {
       assert.equal(args.project,remote);
       if (args.action==="identity") return {id: owner};
@@ -271,12 +341,49 @@ export async function checkExperience(origin, remote) {
       return args.action==="photoChoice" ? {status:"pending"} : {ok:true};
     });
     await embedded.addInitScript(() => {
-      if (window===window.top) window.webkit={messageHandlers:{muffly:{postMessage:window.host}}};
+      if (window===window.top) {
+        window.webkit={messageHandlers:{muffly:{postMessage:window.host}}};
+        window.mufflyCovered=true;
+      }
     });
     await embedded.goto(origin + "/#pages:/experience/?id=bridges");
     const local = embedded.frameLocator("iframe.experience");
-    await local.getByText("available").waitFor();
     await nativeJoined(owner);
+    assert.equal(await embedded.locator("iframe.experience").count(),0);
+    const resume = () => embedded.evaluate(()=>window.dispatchEvent(new Event("mufflyresume")));
+    await resume();
+    await embedded.getByRole("alert").waitFor();
+    denyScreen = false;
+    await resume();
+    await local.getByText("available").waitFor();
+    const nativeFrame = embedded.frames()[1];
+    gate = Promise.withResolvers();
+    hold = true;
+    const delayed = embedded.waitForRequest(r => r.url().endsWith("/rpc/tasks_read") && r.method() === "POST");
+    await nativeFrame.evaluate(() => {
+      window.pending=muffly("tasks.read").then(()=>"received data",error=>error.message);
+    });
+    await delayed;
+    await embedded.evaluate(()=>window.dispatchEvent(new Event("mufflycover")));
+    gate.resolve(); hold=false;
+    assert.equal(await nativeFrame.evaluate(()=>window.pending),"Screen inactive. Check current state.");
+    assert.equal(await nativeFrame.evaluate(()=>muffly("open",{path:"/"}).then(()=>true,()=>false)),false);
+    await local.locator("button").evaluate(button => {
+      button.dataset.draft="retained";
+      window.addEventListener("mufflychange",async()=>button.dataset.feedback=(await muffly("state")).feedback);
+    });
+    await db.query(`update muffly_private.state set value=value||'{"feedback":"Checked"}'
+      where owner_id=$1 and app='bridges'`,[owner]);
+    gate = Promise.withResolvers();
+    delayRegistry = true;
+    const resync = embedded.waitForRequest(r => r.url().endsWith("/rpc/muffly_shell") && r.method() === "POST");
+    await resume();
+    await resync;
+    await embedded.locator("iframe.experience").waitFor();
+    await local.locator('button[data-draft="retained"]').waitFor();
+    delayRegistry = false;
+    gate.resolve();
+    await local.locator('button[data-draft="retained"][data-feedback="Checked"]').waitFor();
     await local.getByText("Keep").click();
     await local.getByText("pending").waitFor();
     await embedded.frames()[1].evaluate(()=>muffly("open",{path:"/photos/review/"}));
@@ -305,7 +412,10 @@ export async function checkExperience(origin, remote) {
     const sync = page.waitForResponse(r=> r.url().endsWith("/rpc/photo_choice") && r.request().method()==="POST");
     await page.context().setOffline(false);
     await sync;
-    await page.getByRole("heading",{name:"Today"}).waitFor();
+    await today.waitFor();
+    await home.click();
+    await today.waitFor();
+    assert.equal(await page.locator("iframe.experience").count(),0);
     const photos = () => sql(owner,"photo_reviews",{p_owner:owner,p_batch:batch});
     assert.equal((await photos())[0].status,"pending");
     assert.equal((await photos())[0].choice,"keep");
