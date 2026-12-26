@@ -63,6 +63,20 @@ struct PhotoIssue: Identifiable, Sendable {
     let issue: PhotoJobIssue
 }
 
+/// One set of jobs per account, spanning overlapping card copies and all their retries.
+struct ImportWorkload: Sendable {
+    var id: UUID?
+    var frames = 0
+    var previews = 0
+    var bursts = 0
+    var ranked = 0
+    var edits = 0
+    var outstanding = Set<UUID>()
+    var edited: Int { edits - outstanding.count }
+    var received = 0
+    var automatic = 0
+}
+
 struct ImportReceipt: Sendable {
     let source: String
     let date: Date
@@ -123,6 +137,17 @@ actor ImportHistory {
             CREATE TABLE IF NOT EXISTS suggestions (id TEXT PRIMARY KEY, captured REAL NOT NULL, manifest BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS review_alerts (id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS burst_decisions (parent TEXT PRIMARY KEY, winner TEXT NOT NULL, rank_score INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS current_import (
+                id TEXT PRIMARY KEY, frames INTEGER NOT NULL, previews INTEGER DEFAULT 0,
+                done INTEGER DEFAULT 0, received INTEGER DEFAULT 0, automatic INTEGER DEFAULT 0
+            );
+            -- Only outstanding manifests have a reliable identity on upgrade.
+            INSERT OR IGNORE INTO current_import(id, frames, done, received, automatic)
+                SELECT id, CASE WHEN json_extract(m,'$.selection') IS NULL THEN json_array_length(m,'$.shots') ELSE 0 END,
+                       delivered, delivered, coalesce(json_extract(m,'$.saved'),0)
+                FROM (SELECT id, CAST(manifest AS TEXT) m, (json_extract(CAST(manifest AS TEXT),'$.saved') OR
+                       json_extract(CAST(manifest AS TEXT),'$.selection.verdict') IS NOT NULL OR
+                       json_extract(CAST(manifest AS TEXT),'$.candidate') IS NOT NULL) delivered FROM pending);
             CREATE TABLE IF NOT EXISTS import_batches (id TEXT PRIMARY KEY, started REAL NOT NULL, source TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS import_facts (job TEXT NOT NULL, kind TEXT NOT NULL, batch TEXT NOT NULL,
                 count INTEGER NOT NULL, PRIMARY KEY(job, kind));
@@ -225,10 +250,63 @@ actor ImportHistory {
         return jobs
     }
 
+    // Membership in current_import is the workload boundary. Rechecking the
+    // same card adds no jobs. A reader joins any unfinished copies or receipts.
+    private func beginIfIdle() throws {
+        try query("DELETE FROM current_import WHERE NOT EXISTS (SELECT 1 FROM pending)")
+    }
+
+    private func include(_ job: PhotoJob) throws {
+        try query("INSERT OR IGNORE INTO current_import(id,frames) VALUES (?,?)",
+                  [job.id.uuidString.lowercased(), String(job.selection == nil ? job.shots.count : 0)])
+    }
+
+    func workload(edited: Set<UUID> = []) throws -> ImportWorkload {
+        if !edited.isEmpty {
+            try transaction {
+                for id in edited { try markEdited(id) }
+            }
+        }
+        var result = ImportWorkload()
+        try query("SELECT id,frames,previews,done,received,automatic FROM current_import ORDER BY rowid") { row in
+            guard let id = UUID(uuidString: String(cString: sqlite3_column_text(row, 0))) else { throw HistoryError() }
+            if result.id == nil { result.id = id }
+            let frames = Int(sqlite3_column_int(row, 1))
+            let done = Int(sqlite3_column_int(row, 3))
+            if frames > 0 {
+                result.frames += frames
+                result.bursts += 1
+                result.ranked += done
+                result.previews += Int(sqlite3_column_int(row, 2))
+            } else {
+                result.edits += 1
+                if done == 0 { result.outstanding.insert(id) }
+            }
+            result.received += Int(sqlite3_column_int(row, 4))
+            result.automatic += Int(sqlite3_column_int(row, 5))
+        }
+        return result
+    }
+
+    func markPreviews(_ job: PhotoJob, sent: Int) throws {
+        try query("UPDATE current_import SET previews=max(previews,min(frames,CAST(? AS INTEGER))) WHERE id=?",
+                  [String(sent), job.id.uuidString.lowercased()])
+    }
+
+    func markEdited(_ id: UUID) throws {
+        try query("UPDATE current_import SET done=1 WHERE id=? AND frames=0 AND done=0", [id.uuidString.lowercased()])
+    }
+
+    func markReceived(_ id: UUID) throws {
+        try query("UPDATE current_import SET received=1 WHERE id=? AND received=0", [id.uuidString.lowercased()])
+    }
+
     func enqueue(_ jobs: [PhotoJob], source: String? = nil, copied: Bool = false) throws {
         guard !jobs.isEmpty else { return }
         try transaction {
+            try beginIfIdle()
             for job in jobs {
+                try include(job)
                 try store(job)
                 if let source, let batch = job.batch, job.selection == nil {
                     try query("INSERT OR IGNORE INTO import_batches VALUES (?, ?, ?)",
@@ -343,6 +421,7 @@ actor ImportHistory {
                     var child = PhotoJob(id: choice.job, shots: [job.shots[choice.pick]], selection: frame, batch: job.batch)
                     if shortlist && singleAutoPerBurst { child.singleAutoPerBurst = true }
                     if shortlist || choice.auto == true {
+                        try include(child)
                         try store(child)
                         keepers.append(child)
                     } else {
@@ -476,6 +555,8 @@ actor ImportHistory {
         try transaction {
             guard let job = try jobs("SELECT manifest FROM suggestions WHERE id=?", key).first else { return }
             if keep && !job.delivered {
+                try beginIfIdle()
+                try include(job)
                 try query("INSERT OR IGNORE INTO pending SELECT id, manifest FROM suggestions WHERE id=?", key)
             } else {
                 if keep { try fact(job, kind: "saved", count: 1) }
@@ -524,9 +605,15 @@ actor ImportHistory {
             """, [job.id.uuidString.lowercased()], data)
     }
 
-    func remove(_ job: PhotoJob) throws {
+    func remove(_ job: PhotoJob, discarded: Bool = false) throws {
         try transaction {
-            if job.saved { try fact(job, kind: "saved", count: 1) }
+            if discarded {
+                try query("DELETE FROM current_import WHERE id=?", [job.id.uuidString.lowercased()])
+            }
+            if job.saved {
+                try fact(job, kind: "saved", count: 1)
+                try query("UPDATE current_import SET automatic=1 WHERE id=?", [job.id.uuidString.lowercased()])
+            }
             try deletePending(job)
         }
         release(job)
@@ -535,6 +622,7 @@ actor ImportHistory {
     }
 
     private func deletePending(_ job: PhotoJob) throws {
+        try query("UPDATE current_import SET done=1,previews=frames WHERE id=?", [job.id.uuidString.lowercased()])
         try query("DELETE FROM pending WHERE id=?", [job.id.uuidString.lowercased()])
     }
 

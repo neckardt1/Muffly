@@ -9,6 +9,7 @@ struct CameraImportView: View {
     enum Command { case activity, setup, review, folder }
     let model: ImportModel
     @Binding var command: Command?
+    var presented = true
     @State private var accountPresented = false
     @State private var cancelPresented = false
     @State private var skipIssue: PhotoIssue?
@@ -23,6 +24,8 @@ struct CameraImportView: View {
     @State private var photos = PHPhotoLibrary.authorizationStatus(for: .addOnly)
 
     private var state: ImportProgress { model.progress }
+    private var work: ImportWorkload { model.workload }
+    private var watchingEdits: Bool { presented && scenePhase == .active && !sample && model.signedIn }
     private var folder: CameraFolder { model.cameraFolder }
     private var watchFolder: Bool {
         scenePhase == .active && !folderPresented && !accountPresented && !setupPresented && folder.name != nil
@@ -170,6 +173,13 @@ struct CameraImportView: View {
             if new == .connecting || old == .finished { previewIndex = 0 }
             if old == .authorizingPhotos { photos = PHPhotoLibrary.authorizationStatus(for: .addOnly) }
         }
+        .task(id: watchingEdits) {
+            guard watchingEdits else { return }
+            while !Task.isCancelled {
+                await model.refreshEditQueue()
+                do { try await Task.sleep(for: .seconds(3)) } catch { break }
+            }
+        }
         .task(id: watchFolder) {
             if watchFolder { await model.watchFolder() }
         }
@@ -240,7 +250,7 @@ struct CameraImportView: View {
         let copy = sample ? state : model.copy
         let reading = sample ? !state.safeToUnplug && working : model.copying
         let optional = model.suggestions.filter { $0.edit != nil }.count
-        let automatic = max(0, state.picked - model.manualKeeps)
+        let automatic = sample ? max(0, state.picked - model.manualKeeps) : work.automatic
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 row("Camera", model.cameraStatus, "camera")
@@ -297,33 +307,58 @@ struct CameraImportView: View {
     private var serverColor: Color { scheme == .dark ? .orange : Color(red: 0.52, green: 0.31, blue: 0) }
     private var doneColor: Color { scheme == .dark ? .green : Color(red: 0.12, green: 0.40, blue: 0.20) }
 
+    private var queueStatus: String {
+        if model.queueCurrent { return "\(model.queuedEdits) queued · \(model.activeEdits) active" }
+        if model.waitingForWiFi { return "Waiting for Wi-Fi" }
+        return model.queueUnavailable ? "Queue unavailable" : "Checking queue…"
+    }
+
+    private var editDetail: String {
+        let summary = model.queueCurrent && !work.outstanding.isEmpty
+            ? "\(model.waitingEdits) waiting for RAW · \(model.blockedEdits) blocked. " : ""
+        return summary + "New cards join unfinished imports. The total grows with the shortlist. Only uploaded RAWs queue. Active edits have a server worker. Rejected edits need no download."
+    }
+
     @ViewBuilder private var transferStages: some View {
+        let bursts = sample ? state.bursts : work.bursts
+        let ranked = sample ? state.burstsDone : work.ranked
+        let edits = sample ? state.edits : work.edits
+        let edited = sample ? state.serverEditsDone : work.edited
+        let received = sample ? state.jpegDownloadsDone : work.received
         expandable("Previews", detail: "\(state.previewBurstsInFlight) active · \(state.previewBurstsQueued) queued. Up to two bursts upload small JPEGs from this phone at once. \(bytes(state.usage.previewUploaded)) sent of \(bytes(state.plannedPreviewBytes)) planned.") {
-            meter("Upload previews", state.previewsSent, state.previewTotal, "arrow.up.circle.fill", "",
+            meter("Upload previews", sample ? state.previewsSent : work.previews, sample ? state.previewTotal : work.frames, "arrow.up.circle.fill", "",
                   rate: dataRate(state.rates.previews), color: uploadColor)
         }
         expandable("Shortlist", detail: "On the server, Codex checks each burst’s previews. Only shortlisted RAWs need to upload.") {
-            meter("Shortlist", state.burstsDone, state.bursts, "server.rack", "bursts",
+            meter("Shortlist", ranked, bursts, "server.rack", "bursts",
                   rate: countRate(state.rates.shortlists), color: serverColor)
         }
         expandable("RAW uploads", detail: "\(state.rawUploadsInFlight) active · \(state.rawUploadsQueued) queued. Up to three RAWs upload at once. \(bytes(state.usage.rawUploaded)) sent of \(bytes(state.plannedRAWBytes)) planned.") {
             row("RAW uploads", transferStatus(state.rawUploadsInFlight, state.rawUploadsQueued, rate: state.rates.raws),
                 "arrow.up.circle.fill", color: uploadColor)
         }
-        expandable("RAW edits", detail: "On the server, darktable develops each RAW and Codex assesses the edit. Rejected edits count here and need no download.") {
-            meter("Server edits", state.serverEditsDone, state.edits, "server.rack", "results",
-                  empty: state.burstsDone < state.bursts ? "Awaiting shortlist" : nil,
-                  rate: countRate(state.rates.edits), color: serverColor)
+        expandable("RAW edits", detail: editDetail) {
+            VStack(alignment: .leading, spacing: 4) {
+                meter("Server edits", edited, edits, "server.rack", "edited",
+                      empty: ranked < bursts ? "Awaiting shortlist" : nil,
+                      rate: sample || model.queueCurrent ? countRate(sample ? state.rates.edits : model.editRate) : nil, color: serverColor)
+                if !sample && edited < edits {
+                    Text(queueStatus)
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+            }
         }
-        expandable("JPEG downloads", detail: "\(state.jpegDownloadsInFlight) active · \(state.jpegDownloadsQueued) queued. Up to two finished JPEGs download to this phone at once. \(state.jpegDownloadsDone) received · \(bytes(state.usage.downloaded)) this run.") {
-            row("JPEG downloads", transferStatus(state.jpegDownloadsInFlight, state.jpegDownloadsQueued,
-                rate: state.rates.downloads, received: state.jpegDownloadsDone), "arrow.down.circle.fill", color: downloadColor)
+        expandable("JPEG downloads", detail: "\(state.jpegDownloadsInFlight) active · \(state.jpegDownloadsQueued) queued on this phone. Up to two at once. \(bytes(state.usage.downloaded)) received this run.") {
+            let transferring = state.jpegDownloadsInFlight + state.jpegDownloadsQueued > 0
+            let detail = transferring ? " · " + transferStatus(state.jpegDownloadsInFlight, state.jpegDownloadsQueued,
+                                                               rate: state.rates.downloads) : ""
+            row("JPEG downloads", "\(received) received" + detail, "arrow.down.circle.fill", color: downloadColor)
         }
     }
 
-    private func transferStatus(_ active: Int, _ queued: Int, rate: RollingRate, received: Int = 0) -> String {
+    private func transferStatus(_ active: Int, _ queued: Int, rate: RollingRate) -> String {
         if active + queued > 0 && model.waitingForWiFi { return "Waiting for Wi-Fi" }
-        let idle = received > 0 ? "\(received) received" : "Idle"
+        let idle = "Idle"
         return withRate(active > 0 ? "\(active) active" : (queued > 0 ? "\(queued) queued" : idle), dataRate(rate))
     }
 

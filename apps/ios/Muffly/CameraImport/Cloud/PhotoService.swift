@@ -44,6 +44,10 @@ final class PhotoConnectivity {
     #endif
 }
 
+enum PhotoEditState: String, Codable, Sendable {
+    case waiting, queued, active, edited, blocked
+}
+
 struct PreviewUpload: Sendable {
     let job: UUID
     let index: Int
@@ -56,6 +60,7 @@ protocol PhotoService: AnyObject {
     var usage: PhotoTransferUsage { get }
     var onUsage: (@MainActor () -> Void)? { get set }
     func resumeTransfers() async throws
+    func editQueue(_ jobs: Set<UUID>) async throws -> [UUID: PhotoEditState]
     func begin(job: UUID, formats: [String]) async throws -> PhotoStatus
     func keep(job: UUID, pick: Int) async throws -> PhotoStatus
     func status(job: UUID) async throws -> PhotoStatus
@@ -71,6 +76,7 @@ extension PhotoService {
     var usage: PhotoTransferUsage { PhotoTransferUsage() }
     var onUsage: (@MainActor () -> Void)? { get { nil } set {} }
     func resumeTransfers() async throws {}
+    func editQueue(_ jobs: Set<UUID>) async throws -> [UUID: PhotoEditState] { [:] }
 
     func uploadPreviews(_ files: [PreviewUpload], uploaded: @escaping @MainActor () -> Void,
                         queued: @escaping @MainActor () -> Void) async throws {
@@ -229,6 +235,18 @@ final class SupabasePhotoService: PhotoService {
 
     func keep(job: UUID, pick: Int) async throws -> PhotoStatus {
         try await rpc("keep", job: job, parameters: ["p_pick": pick])
+    }
+
+    func editQueue(_ jobs: Set<UUID>) async throws -> [UUID: PhotoEditState] {
+        guard !jobs.isEmpty else { return [:] }
+        let body = try JSONSerialization.data(withJSONObject: ["p_jobs": jobs.map { $0.uuidString.lowercased() }])
+        let data = try await send("rest/v1/rpc/photo_edit_queue", type: "application/json", body: body)
+        var result = [UUID: PhotoEditState]()
+        for (key, value) in try JSONDecoder().decode([String: PhotoEditState].self, from: data) {
+            guard let id = UUID(uuidString: key), jobs.contains(id) else { throw PhotoServiceError.invalidResponse }
+            result[id] = value
+        }
+        return result
     }
 
     func status(job: UUID) async throws -> PhotoStatus {

@@ -103,7 +103,7 @@ struct MufflyShell: View {
                         .visible(screen == .work(.books))
                 }
                 if cameraOpened {
-                    CameraImportView(model: camera, command: $photoCommand)
+                    CameraImportView(model: camera, command: $photoCommand, presented: screen == .work(.photos))
                         .visible(screen == .work(.photos))
                 }
                 switch screen {

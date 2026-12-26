@@ -748,12 +748,15 @@ struct ImportTests {
         try await until { model.progress.jpegDownloadsInFlight == 2 && model.progress.jpegDownloadsQueued == 1 }
         #expect(model.progress.serverEditsDone == 3 && model.progress.editsDone == 0)
         #expect(model.progress.jpegDownloadsDone == 0 && model.suggestions.isEmpty)
+        await model.refreshEditQueue()
+        #expect(model.workload.edited == 3 && model.workload.received == 0)
         release = true
         try await until { !model.isRunning }
         #expect(model.error == nil && model.progress.serverEditsDone == 3)
         #expect(model.progress.jpegDownloadsQueued == 0 && model.progress.jpegDownloadsInFlight == 0)
         #expect(model.progress.jpegDownloadsDone == 3 && model.progress.usage.downloaded > 0)
         #expect(model.suggestions.count == 3 && library.dates.isEmpty)
+        #expect(model.workload.edited == 3 && model.workload.received == 3)
     }
 
     @Test func resumedSlowTransferDoesNotGateReadyEditAndNoGlobalBarrierIsCalled() async throws {
@@ -1176,6 +1179,7 @@ struct ImportTests {
         first.read(.camera, source: Card())
         try await until { !first.isRunning }
         #expect(first.issues.map(\.id) == [failed.job])
+        #expect(first.workload.edits == 2 && first.workload.edited == 1 && first.workload.automatic == 1)
         #expect(library.dates.count == 1 && service.receipts == [saved.job])
         #expect(first.suggestions.isEmpty)
         let recovered = ImportModel(service: service, library: library, root: root)
@@ -1185,6 +1189,8 @@ struct ImportTests {
         recovered.resolveIssue(issue, recovery: .retry)
         try await until { !recovered.processing }
         #expect(retried && recovered.error == nil && recovered.issues.isEmpty)
+        #expect(recovered.workload.id == first.workload.id)
+        #expect(recovered.workload.edited == 2 && recovered.workload.received == 2 && recovered.workload.automatic == 1)
         #expect(recovered.suggestions.map(\.id) == [failed.job])
         #expect(recovered.suggestions.first?.savedWinner?.id == saved.job)
         #expect(service.rawPaths.count == 2 && Set(service.rawPaths).count == 2)
@@ -1276,6 +1282,87 @@ struct ImportTests {
         let result = try await enough.run(source: card, copyOnly: true) { _ in }
         #expect(result.safeToUnplug && card.downloads.count == 2)
         #expect(try await db.lastReceipt()?.copied == 2)
+    }
+
+    @Test func serverWorkloadSurvivesPauseReplugAndRelaunchUntilFreshWorkArrives() async throws {
+        defer { clean() }
+        let model = ImportModel(service: service, library: library, root: root)
+        let card = Card()
+        card.files = (0..<4).flatMap { [file("shot\($0).ARW", 5), file("shot\($0).JPG", 5)] }
+        let picks = (0..<4).map { PhotoChoice(pick: $0, score: nil, auto: nil, job: UUID()) }
+        let first = picks[0].job, active = picks[1].job, queued = picks[2].job, waiting = picks[3].job
+        service.shortlist = true
+        service.choices = picks
+        var finish = false
+        service.onRaw = { id in
+            if id == waiting { while !finish { try await Task.sleep(for: .milliseconds(5)) } }
+        }
+        service.onStatus = { [service] id in
+            if id == service.jobs.first { return PhotoStatus(stage: .ranked, choices: picks, shortlist: true) }
+            if id == first {
+                return PhotoStatus(stage: .ready, pick: 0, result: "\(service.userID)/\(id)/result.jpg".lowercased(),
+                                   verdict: EditVerdict(decision: .review, score: 9))
+            }
+            if finish { return PhotoStatus(stage: .rejected) }
+            if id == waiting && !service.rawCompleted.contains(id) {
+                return PhotoStatus(stage: .needRaw, pick: 0, raw: "\(service.userID)/\(id)/raw/0.arw".lowercased())
+            }
+            return PhotoStatus(stage: id == active ? .developing : .needRaw, pick: 0)
+        }
+        defer { model.stop(); service.onStatus = nil; service.onRaw = nil }
+        model.read(.camera, source: card)
+        try await until { model.suggestions.count == 1 && service.receipts == [first] && service.rawActive == 1 }
+        service.queueSnapshot = [first: .edited, active: .active, queued: .queued, waiting: .waiting, UUID(): .active]
+        await model.refreshEditQueue()
+        let group = try #require(model.workload.id)
+        #expect(model.queueCurrent && model.queuedEdits == 1 && model.activeEdits == 1)
+        #expect(model.waitingEdits == 1 && model.blockedEdits == 0)
+        #expect(model.workload.edited == 1 && model.workload.edits == 4 && model.workload.received == 1)
+        #expect(service.queueQueries.last == Set([active, queued, waiting]))
+        model.stop()
+        try await until { !model.isRunning }
+        let resumed = ImportModel(service: service, library: library, root: root)
+        defer { resumed.stop() }
+        await resumed.resumeSaved()
+        #expect(resumed.stopped && resumed.workload.id == group && resumed.workload.edited == 1)
+        #expect(resumed.workload.ranked == 1 && resumed.workload.previews == 4)
+        service.queueSnapshot[active] = .edited
+        await resumed.refreshEditQueue()
+        await resumed.refreshEditQueue()
+        #expect(!resumed.processing && resumed.activeEdits == 0 && resumed.queuedEdits == 1)
+        #expect(resumed.workload.edited == 2 && resumed.workload.received == 1)
+        service.offline = true
+        await resumed.refreshEditQueue()
+        #expect(!resumed.queueCurrent && resumed.queueUnavailable && resumed.workload.edited == 2 && resumed.workload.id == group)
+        service.offline = false
+        let again = ImportModel(service: service, library: library, root: root)
+        defer { again.stop() }
+        await again.resumeSaved()
+        #expect(again.workload.edited == 2 && again.workload.edits == 4 && again.workload.received == 1)
+        let other = try ImportHistory(root: root, owner: UUID())
+        #expect(try await other.workload().id == nil)
+        again.start(.camera, restored: true)
+        try await until { service.rawActive == 1 }
+        let second = Card()
+        second.files = card.files + [file("added.ARW", 50), file("added.JPG", 50)]
+        again.read(.camera, source: second)
+        try await until { !again.copying && service.jobs.count == 2 }
+        #expect(second.downloads == ["added.ARW"])
+        #expect(again.workload.id == group && again.workload.bursts == 2 && again.workload.frames == 5)
+        finish = true
+        try await until { !again.isRunning }
+        #expect(again.error == nil && again.workload.edited == 4 && again.workload.edits == 4)
+        #expect(again.workload.received == 1 && again.workload.ranked == 2)
+        again.read(.camera, source: second)
+        try await until { !again.copying }
+        #expect(again.workload.id == group && again.workload.edited == 4)
+        let fresh = Card()
+        fresh.files = [file("fresh.ARW", 80), file("fresh.JPG", 80)]
+        again.read(.camera, source: fresh)
+        try await until { !again.isRunning && service.jobs.count == 3 }
+        #expect(again.workload.id != group && again.workload.edits == 0 && again.workload.received == 0)
+        #expect(again.workload.ranked == 1 && again.workload.frames == 1)
+        #expect(again.suggestions.map(\.id) == [first] && service.receipts == [first])
     }
 
     @Test func explicitPauseSurvivesRelaunchAndResumeDoesNotReupload() async throws {
@@ -1418,6 +1505,13 @@ private final class Server: PhotoService {
     var dropRaw = false
     var dropReceipt = false
     var brokenJPEG = false
+    var queueSnapshot = [UUID: PhotoEditState]()
+    var queueQueries = [Set<UUID>]()
+    func editQueue(_ jobs: Set<UUID>) async throws -> [UUID: PhotoEditState] {
+        queueQueries.append(jobs)
+        if offline { throw URLError(.notConnectedToInternet) }
+        return queueSnapshot.filter { jobs.contains($0.key) }
+    }
     var onBegin: (() -> Void)?
     var onStatus: ((UUID) throws -> PhotoStatus)?
     var onKeep: ((UUID, Int) -> PhotoStatus)?
