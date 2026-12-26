@@ -47,3 +47,183 @@ struct WakeTests {
         #expect(!scene.matches(nil, candidate: UUID(), named: "Unrelated"))
     }
 }
+
+#if canImport(AlarmKit)
+@available(iOS 26.0, *)
+@Suite(.serialized)
+@MainActor
+struct WakeDeviceTests {
+    private enum Failed: Error { case schedule, cancel, list }
+
+    @MainActor private final class Phone {
+        var alarms: [WakeSound]
+        var scheduled = [UUID]()
+        var canceled = [UUID]()
+        var failSchedule = false
+        var failCancel = false
+        var failList = false
+
+        init(_ alarms: [WakeSound]) { self.alarms = alarms }
+
+        var access: WakeSoundAccess {
+            WakeSoundAccess(list: {
+                if self.failList { throw Failed.list }
+                return self.alarms
+            }, authorize: { true }, schedule: { id, date in
+                if self.failSchedule { throw Failed.schedule }
+                self.scheduled.append(id)
+                self.alarms.append(WakeSound(id: id, date: date))
+            }, cancel: { id in
+                if self.failCancel { throw Failed.cancel }
+                self.canceled.append(id)
+                self.alarms.removeAll { $0.id == id }
+            })
+        }
+    }
+
+    private func fixture() -> (UserDefaults, String) {
+        let name = "Muffly.WakeDeviceTests." + UUID().uuidString
+        return (UserDefaults(suiteName: name)!, name)
+    }
+
+    private func alarm() -> WakeSound { WakeSound(id: UUID(), date: Date.now.addingTimeInterval(7200)) }
+
+    private func clock(_ owner: UUID?, _ phone: Phone, _ defaults: UserDefaults) -> WakeClock {
+        WakeClock(owner: owner, defaults: defaults, sound: phone.access, makeHomeManager: { nil })
+    }
+
+    private func sunrise(_ owner: UUID, _ alarm: WakeSound, _ defaults: UserDefaults) throws -> (String, Data) {
+        var plan = WakePlan(time: alarm.date)
+        plan.sunrise = true
+        plan.home = UUID()
+        plan.lights = [UUID()]
+        var receipt = WakeReceipt(alarm: alarm.id, plan: plan)
+        receipt.ready = true
+        receipt.scenes = [.init(name: "Muffly fixture", trigger: UUID())]
+        let key = "muffly.wake." + owner.uuidString
+        let data = try JSONEncoder().encode(receipt)
+        defaults.set(data, forKey: key)
+        return (key, data)
+    }
+
+    @Test func switchedAccountAndSignedOutCanManagePhysicalAlarm() async throws {
+        let (defaults, name) = fixture()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let original = alarm(), phone = Phone([original])
+        let (key, data) = try sunrise(UUID(), original, defaults)
+        let other = clock(UUID(), phone, defaults)
+        other.refresh()
+        #expect(other.alarms == [original])
+        #expect(other.selected == original.id)
+        #expect(other.otherSunrise)
+        #expect(other.receipt.scenes.isEmpty)
+        other.draft.time = original.date.addingTimeInterval(3600)
+        await other.apply()
+        #expect(phone.alarms.count == 1)
+        #expect(phone.canceled == [original.id])
+        #expect(defaults.data(forKey: key) == data)
+
+        let signedOut = clock(nil, phone, defaults)
+        signedOut.refresh()
+        #expect(signedOut.alarms == phone.alarms)
+        #expect(signedOut.otherSunrise)
+        let armed = try #require(phone.alarms.first)
+        await signedOut.cancel(armed.id)
+        #expect(phone.alarms.isEmpty)
+        #expect(defaults.data(forKey: key) == data)
+    }
+
+    @Test func rescheduleAndCancelWorkWithUnavailableHomeButKeepCleanupReceipt() async throws {
+        let (defaults, name) = fixture()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let owner = UUID(), original = alarm(), phone = Phone([original])
+        let (key, data) = try sunrise(owner, original, defaults)
+        let prior = try JSONDecoder().decode(WakeReceipt.self, from: data)
+        let active = clock(owner, phone, defaults)
+        active.refresh()
+        #expect(active.sunriseArmed)
+        active.draft.time = original.date.addingTimeInterval(3600)
+        await active.apply()
+        #expect(phone.alarms.count == 1)
+        #expect(phone.canceled == [original.id])
+        #expect(active.receipt.alarm == original.id)
+        #expect(active.receipt.scenes.map(\.trigger) == prior.scenes.map(\.trigger))
+        #expect(!active.sunriseArmed)
+        #expect(active.message?.contains("Alarm set") == true)
+        let armed = try #require(phone.alarms.first)
+        await active.cancel(armed.id)
+        #expect(phone.alarms.isEmpty)
+        #expect(defaults.data(forKey: key) != nil)
+        let restored = clock(owner, phone, defaults)
+        restored.refresh()
+        #expect(restored.receipt.scenes.count == 1)
+        await restored.clearSunrise()
+        #expect(restored.receipt.scenes.count == 1)
+    }
+
+    @Test func cancelOwnAlarmBeforeFailedSunriseCleanup() async throws {
+        let (defaults, name) = fixture()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let owner = UUID(), original = alarm(), phone = Phone([original])
+        _ = try sunrise(owner, original, defaults)
+        let active = clock(owner, phone, defaults)
+        active.refresh()
+        await active.cancel(original.id)
+        #expect(phone.alarms.isEmpty)
+        #expect(active.receipt.scenes.count == 1)
+        #expect(active.message?.contains("Alarm canceled") == true)
+    }
+
+    @Test func failedReplacementNeverCancelsOldAlarm() async {
+        let (defaults, name) = fixture()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let original = alarm(), phone = Phone([original])
+        let active = clock(nil, phone, defaults)
+        active.refresh()
+        phone.failSchedule = true
+        active.draft.time = original.date.addingTimeInterval(3600)
+        await active.apply()
+        #expect(phone.alarms == [original])
+        #expect(phone.canceled.isEmpty)
+        #expect(active.message?.contains("Alarm not changed") == true)
+    }
+
+    @Test func oldCancellationFailureAndMultipleAlarmsRemainVisible() async {
+        let (defaults, name) = fixture()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let original = alarm(), phone = Phone([original])
+        let active = clock(nil, phone, defaults)
+        active.refresh()
+        phone.failCancel = true
+        active.draft.time = original.date.addingTimeInterval(3600)
+        await active.apply()
+        #expect(active.alarms?.count == 2)
+        #expect(active.message?.contains("previous alarm may still be armed") == true)
+        let restored = clock(nil, phone, defaults)
+        restored.refresh()
+        #expect(restored.selected == nil)
+        await restored.apply()
+        #expect(phone.alarms.count == 2)
+        #expect(phone.scheduled.count == 1)
+        phone.failCancel = false
+        restored.select(original)
+        restored.draft.time = original.date.addingTimeInterval(7200)
+        await restored.apply()
+        #expect(phone.alarms.count == 2)
+        #expect(phone.canceled == [original.id])
+    }
+
+    @Test func unknownStatusIsNotAnEmptyList() async {
+        let (defaults, name) = fixture()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let original = alarm(), phone = Phone([original])
+        phone.failList = true
+        let active = clock(nil, phone, defaults)
+        active.refresh()
+        #expect(active.alarms == nil)
+        await active.apply()
+        #expect(phone.alarms == [original])
+        #expect(phone.scheduled.isEmpty)
+    }
+}
+#endif
