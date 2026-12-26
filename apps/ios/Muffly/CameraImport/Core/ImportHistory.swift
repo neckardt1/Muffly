@@ -9,6 +9,17 @@ struct RankedFrame: Codable, Sendable {
     var rankScore: Int { verdict?.rankScore ?? (choice.score ?? 0) * 10 }
 }
 
+struct SavedBurstWinner: Sendable {
+    let id: UUID
+    let preview: URL
+    let rankScore: Int
+}
+
+struct BurstDecision: Sendable {
+    let winner: UUID?
+    let rankScore: Int
+}
+
 struct PhotoSuggestion: Identifiable, Sendable {
     let frame: RankedFrame
     let shot: Shot
@@ -16,6 +27,7 @@ struct PhotoSuggestion: Identifiable, Sendable {
     let edit: URL?
     let onPhone: Bool
     let batch: UUID?
+    var savedWinner: SavedBurstWinner? = nil
     var id: UUID { frame.choice.job }
     var inspectorURL: URL { edit ?? preview }
 
@@ -73,6 +85,10 @@ struct PhotoJob: Codable, Sendable {
     var copying: Bool?
     var batch: UUID?
     var issue: PhotoJobIssue?
+    // New ranked children elect one automatic keeper after the burst's
+    // finished-edit judgments are available. Old manifests remain independent.
+    var singleAutoPerBurst: Bool?
+    var candidate: EditVerdict?
     var shortlisted: Bool { selection != nil && selection?.choice.auto == nil }
     var delivered: Bool { saved || selection?.verdict?.decision == .review }
 
@@ -106,6 +122,7 @@ actor ImportHistory {
             CREATE TABLE IF NOT EXISTS pending (id TEXT PRIMARY KEY, manifest BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS suggestions (id TEXT PRIMARY KEY, captured REAL NOT NULL, manifest BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS review_alerts (id TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS burst_decisions (parent TEXT PRIMARY KEY, winner TEXT NOT NULL, rank_score INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS import_batches (id TEXT PRIMARY KEY, started REAL NOT NULL, source TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS import_facts (job TEXT NOT NULL, kind TEXT NOT NULL, batch TEXT NOT NULL,
                 count INTEGER NOT NULL, PRIMARY KEY(job, kind));
@@ -150,7 +167,8 @@ actor ImportHistory {
             guard let frame = job.selection, let shot = job.shots.first else { throw HistoryError() }
             let edit = frame.verdict == nil ? nil : editURL(job.id)
             return PhotoSuggestion(frame: frame, shot: shot, preview: previewURL(job.id), edit: edit,
-                                   onPhone: edit != nil || staged(job, 0) != nil, batch: job.batch)
+                                   onPhone: edit != nil || staged(job, 0) != nil, batch: job.batch,
+                                   savedWinner: try savedWinner(for: job))
         }
         return items.sorted { $0.precedes($1) }
     }
@@ -302,7 +320,8 @@ actor ImportHistory {
     }
 
     /// Replace a burst atomically. Only legacy rankings can create unedited options.
-    func rank(_ job: PhotoJob, choices: [PhotoChoice], shortlist: Bool = false) throws -> [PhotoJob] {
+    func rank(_ job: PhotoJob, choices: [PhotoChoice], shortlist: Bool = false,
+              singleAutoPerBurst: Bool = false) throws -> [PhotoJob] {
         guard job.selection == nil, !job.saved, !choices.isEmpty,
               Set(choices.map(\.pick)).count == choices.count,
               Set(choices.map(\.job)).count == choices.count,
@@ -321,7 +340,8 @@ actor ImportHistory {
                     try query("SELECT id FROM pending WHERE id=? UNION ALL SELECT id FROM suggestions WHERE id=?",
                               [id, id]) { _ in throw PhotoServiceError.invalidResponse }
                     let frame = RankedFrame(parent: job.id, rank: index + 1, choice: choice)
-                    let child = PhotoJob(id: choice.job, shots: [job.shots[choice.pick]], selection: frame, batch: job.batch)
+                    var child = PhotoJob(id: choice.job, shots: [job.shots[choice.pick]], selection: frame, batch: job.batch)
+                    if shortlist && singleAutoPerBurst { child.singleAutoPerBurst = true }
                     if shortlist || choice.auto == true {
                         try store(child)
                         keepers.append(child)
@@ -343,6 +363,87 @@ actor ImportHistory {
             for url in copies { try? FileManager.default.removeItem(at: url) }
             throw error
         }
+    }
+
+    // All shortlisted children are inserted atomically by rank(). The
+    // journal is the arbiter: one durable decision survives interruptions,
+    // retries and the winner's pending row being removed on acknowledgement.
+    private func burstMembers(_ parent: UUID, suggestions: Bool = false) throws -> [PhotoJob] {
+        let table = suggestions ? "suggestions" : "pending"
+        return try jobs("SELECT manifest FROM " + table +
+                        " WHERE lower(json_extract(CAST(manifest AS TEXT), '$.selection.parent'))=?",
+                        [parent.uuidString.lowercased()])
+    }
+
+    private func existingBurstDecision(_ parent: UUID) throws -> BurstDecision? {
+        var result: BurstDecision?
+        try query("SELECT winner,rank_score FROM burst_decisions WHERE parent=?", [parent.uuidString.lowercased()]) { row in
+            let winner = UUID(uuidString: String(cString: sqlite3_column_text(row, 0)))
+            result = BurstDecision(winner: winner, rankScore: Int(sqlite3_column_int(row, 1)))
+        }
+        return result
+    }
+
+    /// Nil means other children can still yield a better automatic keeper.
+    /// A decision whose winner is nil means none was worthy of autosave.
+    func burstDecision(for job: PhotoJob) throws -> BurstDecision? {
+        guard job.singleAutoPerBurst == true, let parent = job.selection?.parent,
+              job.candidate?.decision == .save else { throw HistoryError() }
+        if let existing = try existingBurstDecision(parent) { return existing }
+        let members = try burstMembers(parent)
+        guard members.contains(where: { $0.id == job.id }),
+              members.allSatisfy({ $0.candidate != nil || $0.delivered || $0.issue != nil || $0.copying == true })
+        else { return nil }
+        let ranked = members.filter {
+            $0.singleAutoPerBurst == true && $0.candidate?.decision == .save &&
+                $0.issue == nil && $0.copying != true
+        }.sorted { lhs, rhs in
+            let a = lhs.candidate?.rankScore ?? 0, b = rhs.candidate?.rankScore ?? 0
+            if a != b { return a > b }
+            let x = lhs.selection?.rank ?? 0, y = rhs.selection?.rank ?? 0
+            if x != y { return x < y }
+            return lhs.id.uuidString < rhs.id.uuidString
+        }
+        let winner = ranked.first
+        let decision = BurstDecision(winner: winner?.id, rankScore: winner?.candidate?.rankScore ?? 0)
+        try query("INSERT INTO burst_decisions VALUES (?,?,?)",
+                  [parent.uuidString.lowercased(), decision.winner?.uuidString.lowercased() ?? "", String(decision.rankScore)])
+        return decision
+    }
+
+    private func winnerPreview(_ parent: UUID) -> URL {
+        directory.appendingPathComponent(parent.uuidString.lowercased() + "-winner.jpg")
+    }
+
+    // Called only after PhotoKit's actual save and after the durable save
+    // receipt. An unavailable/failed thumbnail must not repeat the Photos write.
+    func cacheSavedWinner(_ job: PhotoJob, preview: Data) throws {
+        guard job.saved, job.singleAutoPerBurst == true, let parent = job.selection?.parent,
+              try existingBurstDecision(parent)?.winner == job.id else { return }
+        try preview.write(to: winnerPreview(parent), options: .atomic)
+    }
+
+    func missingWinnerPreview(for job: PhotoJob) throws -> Bool {
+        guard job.saved, job.singleAutoPerBurst == true, let parent = job.selection?.parent,
+              try existingBurstDecision(parent)?.winner == job.id else { return false }
+        return !FileManager.default.fileExists(atPath: winnerPreview(parent).path)
+    }
+
+    private func savedWinner(for job: PhotoJob) throws -> SavedBurstWinner? {
+        guard job.singleAutoPerBurst == true, let parent = job.selection?.parent,
+              let decision = try existingBurstDecision(parent), let winner = decision.winner, winner != job.id
+        else { return nil }
+        let preview = winnerPreview(parent)
+        guard FileManager.default.fileExists(atPath: preview.path) else { return nil }
+        return SavedBurstWinner(id: winner, preview: preview, rankScore: decision.rankScore)
+    }
+
+    private func pruneBurstReference(_ job: PhotoJob) throws {
+        guard job.singleAutoPerBurst == true, let parent = job.selection?.parent,
+              try burstMembers(parent).isEmpty, try burstMembers(parent, suggestions: true).isEmpty
+        else { return }
+        try query("DELETE FROM burst_decisions WHERE parent=?", [parent.uuidString.lowercased()])
+        try? FileManager.default.removeItem(at: winnerPreview(parent))
     }
 
     /// Publish the validated edit, its review image and the pending delivery receipt together.
@@ -383,7 +484,10 @@ actor ImportHistory {
             try query("DELETE FROM suggestions WHERE id=?", key)
             try query("DELETE FROM review_alerts WHERE id=?", key)
         }
-        if let dismissed { release(dismissed) }
+        if let dismissed {
+            release(dismissed)
+            try? pruneBurstReference(dismissed)
+        }
         try? FileManager.default.removeItem(at: previewURL(id))
         try? FileManager.default.removeItem(at: editURL(id))
     }
@@ -427,6 +531,7 @@ actor ImportHistory {
         }
         release(job)
         try? FileManager.default.removeItem(at: deliveryURL(job.id))
+        try? pruneBurstReference(job)
     }
 
     private func deletePending(_ job: PhotoJob) throws {

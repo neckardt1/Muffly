@@ -1045,6 +1045,157 @@ struct ImportTests {
         #expect(try await db.lastReceipt()?.issues == 0)
     }
 
+    @Test func onlyBestFinishedAutosaveWinsWhileOtherBurstsAndReviewContinue() async throws {
+        defer { clean() }
+        let model = ImportModel(service: service, library: library, root: root)
+        defer { model.stop() }
+        let card = Card()
+        card.files = []
+        for i in 0..<3 {
+            card.files += [file("burst\(i).ARW", 100 + Double(i) * 0.2),
+                           file("burst\(i).JPG", 100 + Double(i) * 0.2)]
+        }
+        card.files += [file("other.ARW", 50), file("other.JPG", 50)]
+        let burst = (0..<3).map { PhotoChoice(pick: $0, score: nil, auto: nil, job: UUID()) }
+        let other = PhotoChoice(pick: 0, score: nil, auto: nil, job: UUID())
+        let low = burst[0].job, high = burst[1].job, review = burst[2].job
+        var releaseHigh = false
+        service.shortlist = true
+        service.onKeep = { [service] parent, pick in
+            let choice = service.formatsByJob[parent]?.count == 3 ? burst[pick] : other
+            return PhotoStatus(stage: .needRaw, pick: 0, raw: "\(service.userID)/\(choice.job)/raw/0.arw".lowercased())
+        }
+        service.onStatus = { [service] id in
+            if let formats = service.formatsByJob[id] {
+                return PhotoStatus(stage: .ranked, choices: formats.count == 3 ? burst : [other], shortlist: true)
+            }
+            if !service.rawCompleted.contains(id) {
+                return PhotoStatus(stage: .needRaw, pick: 0, raw: "\(service.userID)/\(id)/raw/0.arw".lowercased())
+            }
+            let verdict: EditVerdict
+            if id == low { verdict = EditVerdict(decision: .save, score: 8, scoreTenths: 82) }
+            else if id == high { verdict = EditVerdict(decision: .save, score: 9, scoreTenths: 87) }
+            else if id == review { verdict = EditVerdict(decision: .review, score: 9, scoreTenths: 91) }
+            else { verdict = EditVerdict(decision: .review, score: 8) } // Old integer, no worthy automatic pick.
+            return PhotoStatus(stage: .ready, pick: 0, result: "\(service.userID)/\(id)/result.jpg".lowercased(), verdict: verdict)
+        }
+        service.onRaw = { id in
+            if id == high { while !releaseHigh { try await Task.sleep(for: .milliseconds(10)) } }
+        }
+        defer { releaseHigh = true; service.onKeep = nil; service.onStatus = nil; service.onRaw = nil }
+        model.read(.camera, source: card)
+        let db = try history()
+        try await until {
+            Set(model.suggestions.map(\.id)) == Set([review, other.job]) &&
+                FileManager.default.fileExists(atPath: db.deliveryURL(low).path)
+        }
+        #expect(library.dates.isEmpty && model.processing)
+        #expect(model.suggestions.allSatisfy { $0.savedWinner == nil })
+        // The slower, higher-rated automatic candidate is not allowed to
+        // replace an early save. Nothing has reached Photos yet.
+        releaseHigh = true
+        try await until { !model.processing }
+        #expect(model.error == nil)
+        #expect(library.dates == [Date(timeIntervalSince1970: 100.2)])
+        #expect(model.suggestions.map(\.id) == [review, low, other.job])
+        let comparison = try #require(model.suggestions.first?.savedWinner)
+        #expect(comparison.id == high && comparison.rankScore == 87)
+        #expect(model.suggestions[1].savedWinner?.id == high && model.suggestions[2].savedWinner == nil)
+        #expect(FileManager.default.fileExists(atPath: comparison.preview.path))
+        #expect(try await db.pending().isEmpty)
+        #expect(service.receipts.count == 4 && Set(service.receipts) == Set([low, high, review, other.job]))
+        await model.decide(model.suggestions[0], keep: false)
+        #expect(FileManager.default.fileExists(atPath: comparison.preview.path))
+        await model.decide(try #require(model.suggestions.first(where: { $0.id == low })), keep: false)
+        #expect(!FileManager.default.fileExists(atPath: comparison.preview.path))
+        #expect(model.suggestions.map(\.id) == [other.job])
+        #expect(library.dates.count == 1)
+    }
+
+    @Test func isolatedFailureAndRelaunchCannotElectASecondWinner() async throws {
+        defer { clean() }
+        let db = try history()
+        let parent = UUID()
+        let shots = Shot.unprocessed([file("a.ARW", 100), file("b.ARW", 100), file("c.ARW", 100)], excluding: [])
+        func candidate(_ index: Int, _ verdict: EditVerdict) -> PhotoJob {
+            let choice = PhotoChoice(pick: index, score: nil, auto: nil, job: UUID())
+            var job = PhotoJob(id: choice.job, shots: [shots[index]],
+                               selection: RankedFrame(parent: parent, rank: index + 1, choice: choice))
+            job.singleAutoPerBurst = true
+            job.candidate = verdict
+            return job
+        }
+        let first = candidate(0, EditVerdict(decision: .save, score: 8))
+        var failed = candidate(1, EditVerdict(decision: .save, score: 10, scoreTenths: 98))
+        let second = candidate(2, EditVerdict(decision: .save, score: 8, scoreTenths: 82))
+        failed.issue = PhotoJobIssue(kind: .processing, message: "Synthetic edit failure")
+        var unfinished = second
+        unfinished.candidate = nil
+        try await db.enqueue([first, failed, unfinished])
+        #expect(try await db.burstDecision(for: first) == nil)
+        try await db.store(second)
+        let elected = try #require(try await db.burstDecision(for: first))
+        #expect(elected.winner == second.id && elected.rankScore == 82)
+        // A late retry is better, but the decision was already made and
+        // persisted before a Photos operation. Do not elect it as a second auto.
+        let reopened = try history()
+        failed.issue = nil
+        try await reopened.store(failed)
+        #expect(try await reopened.burstDecision(for: failed)?.winner == second.id)
+        #expect(try await reopened.burstDecision(for: first)?.rankScore == 82)
+        let other = try ImportHistory(root: root, owner: UUID())
+        try await other.enqueue([failed])
+        #expect(try await other.burstDecision(for: failed)?.winner == failed.id)
+        #expect(try await reopened.burstDecision(for: failed)?.winner == second.id)
+    }
+
+    @Test func retryAfterRestartOffersTheHigherScoringFailedEditWithoutSavingTwice() async throws {
+        defer { clean() }
+        let first = ImportModel(service: service, library: library, root: root)
+        defer { first.stop() }
+        let saved = PhotoChoice(pick: 0, score: nil, auto: nil, job: UUID())
+        let failed = PhotoChoice(pick: 1, score: nil, auto: nil, job: UUID())
+        var retried = false
+        service.shortlist = true
+        service.choices = [saved, failed]
+        service.onStatus = { [service] id in
+            if id == service.jobs.first {
+                return PhotoStatus(stage: .ranked, choices: [saved, failed], shortlist: true)
+            }
+            if id == failed.job && !retried { return PhotoStatus(stage: .failed, detail: "Synthetic failure") }
+            let score = id == failed.job ? 9 : 8
+            return PhotoStatus(stage: .ready, pick: 0, result: "\(service.userID)/\(id)/result.jpg".lowercased(),
+                               verdict: EditVerdict(decision: .save, score: score))
+        }
+        service.onRetry = { id in
+            #expect(id == failed.job && !retried)
+            retried = true
+            return PhotoStatus(stage: .developing, pick: 0)
+        }
+        defer { service.onStatus = nil; service.onRetry = nil }
+        first.read(.camera, source: Card())
+        try await until { !first.isRunning }
+        #expect(first.issues.map(\.id) == [failed.job])
+        #expect(library.dates.count == 1 && service.receipts == [saved.job])
+        #expect(first.suggestions.isEmpty)
+        let recovered = ImportModel(service: service, library: library, root: root)
+        defer { recovered.stop() }
+        await recovered.resumeSaved()
+        let issue = try #require(recovered.issues.first)
+        recovered.resolveIssue(issue, recovery: .retry)
+        try await until { !recovered.processing }
+        #expect(retried && recovered.error == nil && recovered.issues.isEmpty)
+        #expect(recovered.suggestions.map(\.id) == [failed.job])
+        #expect(recovered.suggestions.first?.savedWinner?.id == saved.job)
+        #expect(service.rawPaths.count == 2 && Set(service.rawPaths).count == 2)
+        #expect(service.receipts == [saved.job, failed.job])
+        #expect(library.dates.count == 1)
+        let db = try history()
+        #expect(try await db.pending().isEmpty)
+        #expect(try await db.suggestions().first?.savedWinner?.id == saved.job)
+        #expect(try await ImportHistory(root: root, owner: UUID()).suggestions().isEmpty)
+    }
+
     @Test func photosPermissionDoesNotBlockOptionalReviewAndCachedSaveNeedsNoDownload() async throws {
         defer { clean() }
         let model = ImportModel(service: service, library: library, root: root)
@@ -1069,6 +1220,7 @@ struct ImportTests {
         let issue = try #require(model.issues.first)
         #expect(issue.id == approved.job && issue.issue.kind == .photos)
         #expect(model.suggestions.map(\.id) == [review.job])
+        #expect(model.suggestions.first?.savedWinner == nil)
         #expect(library.dates.isEmpty && service.receipts == [review.job])
         let db = try history()
         #expect(FileManager.default.fileExists(atPath: db.deliveryURL(approved.job).path))
@@ -1078,6 +1230,7 @@ struct ImportTests {
         model.resolveIssue(issue, recovery: .retry)
         try await until { !model.processing }
         #expect(model.issues.isEmpty)
+        #expect(model.suggestions.first?.savedWinner?.id == approved.job)
         #expect(library.dates.count == 1 && service.receipts == [review.job, approved.job])
         #expect(service.events.count(where: { $0 == "download" }) == downloads)
         #expect(!FileManager.default.fileExists(atPath: db.deliveryURL(approved.job).path))
@@ -1276,6 +1429,7 @@ private final class Server: PhotoService {
     var usage = PhotoTransferUsage()
     var onDownload: ((String) async throws -> Void)?
     var onReceipt: (() async throws -> Void)?
+    var onRetry: ((UUID) -> PhotoStatus)?
 
     func resumeTransfers() async throws {
         resumeCalls += 1
@@ -1368,7 +1522,7 @@ private final class Server: PhotoService {
             try await onReceipt?()
             if dropReceipt { throw URLError(.networkConnectionLost) }
             return PhotoStatus(stage: receiptStage)
-        case .retry: return PhotoStatus(stage: .rejected)
+        case .retry: return onRetry?(job) ?? PhotoStatus(stage: .rejected)
         case .cancelled:
             cancelled.append(job)
             return PhotoStatus(stage: .cancelled)

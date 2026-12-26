@@ -896,7 +896,8 @@ final class CameraImport {
                     try await history.record(job.ids)
                     return .finished
                 }
-                let children = try await history.rank(job, choices: choices, shortlist: status.shortlist == true)
+                let children = try await history.rank(job, choices: choices, shortlist: status.shortlist == true,
+                                                      singleAutoPerBurst: recoverJobFailures)
                 for child in children {
                     if let file = child.shots.first?.original { planRAW(child, file: file) }
                 }
@@ -943,7 +944,37 @@ final class CameraImport {
                             return .transfer(TransferWork(job: job, kind: .jpeg(cached, result)))
                         }
                     }
-                    job = try await receive(result, for: picked, job: job, verdict: status.verdict)
+                    var verdict = status.verdict
+                    if job.singleAutoPerBurst == true, let judged = verdict {
+                        // Only hold confident autosave candidates. Optional
+                        // review-only edits are available immediately and never
+                        // compete with the automatic winner.
+                        if job.candidate != judged {
+                            let file = history.deliveryURL(job.id)
+                            do { try await processor.validateJPEG(file) }
+                            catch PhotoProcessor.ProcessingError.invalidResult {
+                                try? FileManager.default.removeItem(at: file)
+                                throw PhotoProcessor.ProcessingError.invalidResult
+                            }
+                            job.candidate = judged
+                            try await history.store(job)
+                        }
+                        if judged.decision == .save {
+                            guard let elected = try await history.burstDecision(for: job) else {
+                                announce(.queued, picked.original, detail: "Comparing finished burst edits")
+                                return .submitted
+                            }
+                            if elected.winner != job.id {
+                                verdict = EditVerdict(decision: .review, score: judged.score, scoreTenths: judged.scoreTenths)
+                            }
+                        }
+                    }
+                    job = try await receive(result, for: picked, job: job, verdict: verdict)
+                } else if destination != nil, (try? await history.missingWinnerPreview(for: job)) == true,
+                          let thumbnail = try? await processor.preview(history.deliveryURL(job.id)) {
+                    // A crash after the Photos receipt but before the thumbnail
+                    // write can recover the comparison without another save.
+                    try? await history.cacheSavedWinner(job, preview: thumbnail)
                 }
                 try await history.record(job.ids)
                 try Task.checkCancellation()
@@ -1004,7 +1035,8 @@ final class CameraImport {
             announce(.recording, file)
             return delivered
         }
-        let thumbnail = state.previews.count < 12 ? try? await processor.preview(output) : nil
+        let thumbnail = state.previews.count < 12 || job.singleAutoPerBurst == true ?
+            try? await processor.preview(output) : nil
         try Task.checkCancellation()
         if let destination {
             announce(.authorizingPhotos)
@@ -1020,9 +1052,13 @@ final class CameraImport {
         // Checkpoint immediately, even if Stop was tapped while PhotoKit was writing.
         delivered.saved = true
         state.picked += 1
-        if let thumbnail { state.previews.append(PickPreview(data: thumbnail, selection: state.selected)) }
+        if let thumbnail, state.previews.count < 12 { state.previews.append(PickPreview(data: thumbnail, selection: state.selected)) }
         announce(.recording, file)
         try await history.store(delivered)
+        // Never claim a comparison was saved for a simulated result or an
+        // unsuccessful PhotoKit write. The save receipt above is independent
+        // of best-effort comparison-cache storage.
+        if destination != nil, let thumbnail { try? await history.cacheSavedWinner(delivered, preview: thumbnail) }
         return delivered
     }
 
