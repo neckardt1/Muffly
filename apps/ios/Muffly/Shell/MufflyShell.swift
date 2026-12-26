@@ -758,7 +758,9 @@ private struct ExternalBrowser: UIViewControllerRepresentable {
     @MainActor final class Coordinator: NSObject, SFSafariViewControllerDelegate {
         let finish: () -> Void
         init(finish: @escaping () -> Void) { self.finish = finish }
-        func safariViewControllerDidFinish(_ controller: SFSafariViewController) { finish() }
+        nonisolated func safariViewControllerDidFinish(_ controller: SFSafariViewController) {
+            Task { @MainActor [weak self] in self?.finish() }
+        }
     }
 }
 
