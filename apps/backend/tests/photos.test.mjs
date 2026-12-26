@@ -206,6 +206,11 @@ develop.ask=ask
 with tempfile.TemporaryDirectory() as folder:
     worker.process(job,Path(folder))
 `],{cwd:new URL("../photos/",import.meta.url),input:JSON.stringify([job,decision,delivered]),encoding:"utf8"});
+    if (job.batch_edit && delivered) {
+      assert.match(sql,/^update photos.jobs set rendered=true/);
+      await db.exec(sql);
+      return;
+    }
     const progress=sql.split(";")[0];
     assert.match(progress,/until_at=now\(\)\+interval '30 minutes'/);
     await db.query("update photos.jobs set until_at=now()+interval '5 seconds' where ticket=$1",[job.ticket]);
@@ -283,6 +288,133 @@ with tempfile.TemporaryDirectory() as folder:
   assert.deepEqual(await editQueue(a,candidates.map(c=>c.job)),Object.fromEntries(candidates.map(c=>[c.job,"edited"])));
   assert.equal((await db.query("select photo_ready from muffly_push.devices")).rows[0].photo_ready,null);
   assert.equal(await claim(),undefined);
+  await t.test("a whole import chooses across bursts independently of another card and another owner",async()=>{
+    const batchClaim = await readFile(new URL("../photos/batch.sql",import.meta.url),"utf8");
+    const nextBatch = async ()=>(await db.query(batchClaim)).rows[0]?.json_build_object;
+    const publish = async (job,picks)=>(await db.query("select photos.finish_batch($1,$2) ok",
+      [job.ticket,JSON.stringify(picks)])).rows[0].ok;
+    const card=randomUUID(),other=randomUUID(),left=randomUUID(),right=randomUUID();
+    const begin=async(job,group,part,count=2)=>{
+      id=job;
+      await rpc(a,"begin_batch",formats,group,part,count);
+      for (const index of [0,1]) await put(a,"preview/"+index+".jpg");
+    };
+    await begin(left,card,0);
+    assert.equal(await nextBatch(),undefined);
+    assert.equal(await claim(),undefined);
+    await assert.rejects(rpc(a,"begin_batch",formats,other,0,2),/Batch changed/);
+    await assert.rejects(rpc(a,"begin_batch",formats,card,0,3),/Batch changed/);
+    await assert.rejects(rpc(b,"status"),/unavailable/);
+    assert.deepEqual((await rpc(a,"begin_batch",formats,card,0,2)).missing,[]);
+    await begin(randomUUID(),other,0,1);
+    const independent=await nextBatch();
+    assert.equal(independent.batch,other);
+    assert.equal(await publish(independent,[]),true);
+    await cleanJob();
+    await begin(right,card,1);
+    const first=await nextBatch();
+    assert.equal(first.phase,"previews");
+    assert.deepEqual(first.members.map(m=>m.prefix),[left,right].map(job=>a+"/"+job+"/"));
+    assert.equal((await worker(first.members[0].ticket,read)).length,2);
+    assert.equal(await nextBatch(),undefined);
+    await db.query("update photos.batches set until_at=now()-interval '1 second' where id=$1",[card]);
+    const retry=await nextBatch();
+    assert.equal(await publish(first,[]),false);
+    assert.deepEqual(await worker(first.members[0].ticket,read),[]);
+    // Frames 1 and 3 are similar in different bursts. Frame 4 has a
+    // different expression. Frame 2 did not make the preview cut.
+    assert.equal(await publish(retry,[1,3,4].map(frame=>({frame}))),true);
+    assert.equal(await publish(retry,[]),false);
+    assert.equal(await nextBatch(),undefined);
+    await cleanJob(); await cleanJob();
+    const shortlist=[];
+    for (const parent of [left,right]) {
+      id=parent;
+      const result = await rpc(a,"status");
+      assert.deepEqual(result.choices.map(c=>c.pick),parent===left?[0]:[0,1]);
+      if (parent===left) await assert.rejects(rpc(a,"keep",1),/Choice unavailable/);
+      for (const choice of result.choices) {
+        id=parent;
+        const raw=await rpc(a,"keep",choice.pick);
+        id=choice.job;
+        shortlist.push(id);
+        await put(a,raw.raw.split(id+"/")[1]);
+        const job=await claim();
+        assert.equal(job.batch_edit,true);
+        await worker(job.ticket,insert,[job.prefix+"result.jpg"]);
+        await processJob(job,"no per-image verdict");
+        assert.equal((await rpc(a,"status")).stage,"developing");
+        assert.equal((await rpc(a,"status")).result,null);
+        if (shortlist.length<3) assert.equal(await nextBatch(),undefined);
+      }
+    }
+    const compare=await nextBatch();
+    assert.equal(compare.phase,"edits");
+    assert.deepEqual(compare.members.map(m=>m.frame),[1,3,4]);
+    assert.equal(await nextBatch(),undefined);
+    assert.deepEqual(await editQueue(a,shortlist),Object.fromEntries(shortlist.map(id=>[id,"edited"])));
+    await db.query("select photos.fail_batch($1)",[compare.ticket]);
+    assert.equal(await nextBatch(),undefined);
+    id=shortlist[0];
+    assert.equal((await rpc(a,"status")).stage,"failed");
+    await rpc(a,"action","retry");
+    await processJob(await claim(),"no duplicate export",true);
+    const again=await nextBatch();
+    assert.equal(await publish(compare,[]),false);
+
+    // No remote endpoint. Capture the post in the isolated database.
+    await db.exec(`
+      create schema vault; create table vault.decrypted_secrets(name text,decrypted_secret text);
+      insert into vault.decrypted_secrets values ('habit_notify_dispatch_url','https://test.supabase.co/functions/v1/neckardt-apps-mcp/deliver'),
+        ('habit_notify_dispatch_secret',repeat('x',32));
+      create schema net; create table net.sent(body jsonb);
+      create function net.http_post(url text,body jsonb,headers jsonb,timeout_milliseconds integer)
+        returns void language sql as $$insert into net.sent values($2)$$;
+      create table auth.oauth_clients(id uuid, deleted_at timestamptz,redirect_uris text,registration_type text,
+        client_type text,token_endpoint_auth_method text);
+      create table auth.oauth_consents(id uuid default gen_random_uuid(),user_id uuid,client_id uuid,revoked_at timestamptz);
+    `);
+    const client=randomUUID(),session=randomUUID();
+    await db.query("insert into neckardt_mcp.clients(client_id,display_name,callback_url,subscriptions) values ($1,'fixture','https://test.invalid/ok',true)",[client]);
+    await db.query("insert into auth.oauth_clients values ($1,null,'https://test.invalid/ok','manual','public','none')",[client]);
+    await db.query("insert into auth.sessions(id,user_id,oauth_client_id) values ($1,$2,$3)",[session,a,client]);
+    await db.query("insert into auth.oauth_consents(user_id,client_id) values ($1,$2)",[a,client]);
+    const notify=async(action,payload)=>(await db.query("select public.photo_notify($1,$2) answer",[action,JSON.stringify(payload)])).rows[0].answer;
+    const listener={owner_id:a,client_id:client,session_id:session,id:"sub_photo",url:"https://test.invalid/webhook",
+      secret:"synthetic",expires_at:new Date(Date.now()+60000).toISOString()};
+    await assert.rejects(notify("subscribe",{...listener,owner_id:b}),/Inactive/);
+    await assert.rejects(run(a,"select public.photo_notify('subscribe','{}')"),/permission/);
+    await notify("subscribe",listener);
+    assert.equal(await publish(again,[{frame:3,decision:"save",score_tenths:87},{frame:4,decision:"review",score_tenths:84}]),true);
+    const posts=(await db.query("select body from net.sent")).rows;
+    assert.equal(posts.length,1);
+    const receipt={delivery_id:posts[0].body.photo_delivery_id};
+    const summary=await notify("claim",receipt);
+    assert.deepEqual([summary.batch_id,summary.shortlisted,summary.keepers,summary.alternatives],[card,3,1,1]);
+    assert.equal(await notify("claim",receipt),null);
+    await notify("ack",{...receipt,http_status:204});
+    for (const [index,expected] of ["rejected","save","review"].entries()) {
+      id=shortlist[index];
+      const result=await rpc(a,"status");
+      assert.equal(result.verdict?.decision??result.stage,expected);
+      if (index) await rpc(a,"action","saved");
+      await cleanJob();
+    }
+    await db.query("update photos.batches set focus=array[$1::uuid] where owner_id=$2 and id=$3",[shortlist[2],a,card]);
+    const focus=async owner=>(await run(owner,"select public.photo_batch_focus($1) focus",[[card,other]]))[0].focus;
+    assert.deepEqual(await focus(a),{[card]:[shortlist[2]]});
+    assert.deepEqual(await focus(b),{});
+    assert.equal((await rpc(a,"status")).stage,"saved");
+    await begin(randomUUID(),randomUUID(),0,1);
+    await publish(await nextBatch(),[]);
+    const later=(await db.query("select delivery_id from photos.batches where delivery='pending'")).rows[0];
+    await db.exec("update auth.oauth_consents set revoked_at=now()");
+    assert.equal(await notify("claim",later),null);
+    await assert.rejects(notify("subscribe",listener),/Inactive/);
+    await cleanJob();
+    assert.equal(await claim(),undefined);
+    assert.equal(await nextBatch(),undefined);
+  });
 });
 
 test("reject malformed Codex choices before writing a ranking", () => {
@@ -327,6 +459,7 @@ downloads = threading.Barrier(4,timeout=5)
 proofs = threading.Barrier(2,timeout=5)
 
 def db(sql):
+    if sql == worker.BATCH: return ''
     if sql == worker.CLAIM:
         assert len(active) < worker.MAX_JOBS
         ticket = next(jobs,None)
@@ -451,6 +584,7 @@ sent=iter(['a','b','','c'])
 more=threading.Event()
 seen=[]
 def db(sql):
+    if sql == worker.BATCH: return ''
     assert sql==worker.CLAIM
     return next(sent,'')
 def handle(row):
@@ -467,4 +601,53 @@ worker.db,worker.run_job,worker.wait=db,handle,wait
 worker.drain()
 assert sorted(seen)==list('abc')
 `],{cwd:new URL("../photos/",import.meta.url),timeout:15000});
+});
+
+// The CLI sees one ordered catalog, with the same frame numbers in both passes.
+test("batch catalog accepts sparse picks, rejects out-of-scope frames and keeps the other card private", () => {
+  execFileSync("python3",["-B","-c",`
+import editorial as e, develop, json, tempfile, os, time
+from pathlib import Path
+from uuid import uuid4
+a,b,batch,lease=[str(uuid4()) for _ in range(4)]
+parts=[dict(count=2,frame=None,prefix='first/',ticket='x'),
+       dict(count=2,frame=None,prefix='skipped/',ticket=None),
+       dict(count=2,frame=None,prefix='next/',ticket='z')]
+job=dict(owner=a,batch=batch,ticket=lease,phase='previews',members=parts)
+assert [n for n,m,path in e.frames(job)]==[1,2,5,6]
+def fake_catalog(folder,entries,storage):
+    assert [n for n,m,path in entries]==[1,2,5,6]
+    (folder/'sheet-0001.jpg').write_bytes(b'synthetic')
+    return ['sheet-0001.jpg']
+e.catalog=fake_catalog
+def ask(folder,pictures,prompt,schema,whole):
+    assert whole and pictures==['sheet-0001.jpg'] and set(schema)=={'frames'}
+    return dict(frames=[1,5,6])
+develop.ask=ask
+queries=[]
+with tempfile.TemporaryDirectory() as tmp:
+    root=Path(tmp)
+    e.CATALOGS=root/'catalogs'
+    assert e.process(job,root,None,lambda sql:queries.append(sql) or 't') is None
+    assert json.loads(queries[0].split("'")[3])==[dict(frame=n) for n in [1,5,6]]
+    assert not e.directory(b,batch).exists()
+    stored=next(e.directory(a,batch).glob("*.jpg"))
+    os.utime(stored,(time.time()-e.WEEK-10,)*2)
+    e.expire()
+    assert not stored.exists()
+# Keep one of two similar smiles across parts, plus a distinct expression.
+develop.ask=lambda *_:dict(keepers=[dict(frame=5,score=8.7)],alternatives=[dict(frame=6,score=8.3)])
+assert e.choose(None,[],[1,5,6],True)==[dict(frame=5,decision='save',score_tenths=87),
+                                     dict(frame=6,decision='review',score_tenths=83)]
+for invalid in [dict(frames=[1,1]),dict(frames=[3]),dict(frames=[True]),dict(frames=[0])]:
+    develop.ask=lambda *_:invalid
+    try: e.choose(None,[],[1,2,5,6],False)
+    except ValueError: continue
+    raise AssertionError(invalid)
+for invalid in [dict(frame=1,score=8.25),dict(frame=1,score=False),dict(frame=17,score=5)]:
+    develop.ask=lambda *_:dict(keepers=[invalid],alternatives=[])
+    try: e.choose(None,[],[1,5,6],True)
+    except ValueError: continue
+    raise AssertionError(invalid)
+`],{cwd:new URL("../photos/",import.meta.url)});
 });

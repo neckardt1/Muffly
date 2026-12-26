@@ -20,8 +20,9 @@ select json_build_object(
   'ready for edit',count(*) filter(where stage='need_raw' and exists
       (select 1 from storage.objects where bucket_id='photos' and name=photos.raw_path(j))),
   'active shortlist',count(*) filter(where stage='selecting' and until_at>now()),
-  'active edit',count(*) filter(where stage='developing' and until_at>now()),
-  'awaiting reclaim',count(*) filter(where stage in ('selecting','developing') and (until_at is null or until_at<=now())),
+  'active edit',count(*) filter(where stage='developing' and not rendered and until_at>now()),
+  'awaiting comparison',count(*) filter(where stage='developing' and rendered),
+  'awaiting reclaim',count(*) filter(where not rendered and stage in ('selecting','developing') and (until_at is null or until_at<=now())),
   'awaiting phone',count(*) filter(where stage='ready'),
   'failed',count(*) filter(where stage='failed')
 ) from photos.jobs j where not cleaned;

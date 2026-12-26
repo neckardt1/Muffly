@@ -48,6 +48,11 @@ enum PhotoEditState: String, Codable, Sendable {
     case waiting, queued, active, edited, blocked
 }
 
+struct PhotoBatchPart: Codable, Sendable, Equatable {
+    let index: Int
+    let count: Int
+}
+
 struct PreviewUpload: Sendable {
     let job: UUID
     let index: Int
@@ -62,6 +67,8 @@ protocol PhotoService: AnyObject {
     func resumeTransfers() async throws
     func editQueue(_ jobs: Set<UUID>) async throws -> [UUID: PhotoEditState]
     func begin(job: UUID, formats: [String]) async throws -> PhotoStatus
+    func beginBatch(job: UUID, formats: [String], batch: UUID, part: PhotoBatchPart) async throws -> PhotoStatus
+    func reviewFocus(_ batches: Set<UUID>) async throws -> [UUID: [UUID]]
     func keep(job: UUID, pick: Int) async throws -> PhotoStatus
     func status(job: UUID) async throws -> PhotoStatus
     func action(job: UUID, action: PhotoAction) async throws -> PhotoStatus
@@ -76,6 +83,10 @@ extension PhotoService {
     var usage: PhotoTransferUsage { PhotoTransferUsage() }
     var onUsage: (@MainActor () -> Void)? { get { nil } set {} }
     func resumeTransfers() async throws {}
+    func beginBatch(job: UUID, formats: [String], batch: UUID, part: PhotoBatchPart) async throws -> PhotoStatus {
+        try await begin(job: job, formats: formats)
+    }
+    func reviewFocus(_ batches: Set<UUID>) async throws -> [UUID: [UUID]] { [:] }
     func editQueue(_ jobs: Set<UUID>) async throws -> [UUID: PhotoEditState] { [:] }
 
     func uploadPreviews(_ files: [PreviewUpload], uploaded: @escaping @MainActor () -> Void,
@@ -231,6 +242,24 @@ final class SupabasePhotoService: PhotoService {
             throw PhotoServiceError.invalidPreview
         }
         return try await rpc("begin_shortlist", job: job, parameters: ["p_formats": formats])
+    }
+
+    func beginBatch(job: UUID, formats: [String], batch: UUID, part: PhotoBatchPart) async throws -> PhotoStatus {
+        guard (0..<part.count).contains(part.index), (1...20).contains(formats.count),
+              formats.allSatisfy({ $0 == "arw" || $0 == "dng" }) else { throw PhotoServiceError.invalidPreview }
+        return try await rpc("begin_batch", job: job, parameters: [
+            "p_formats": formats, "p_batch": batch.uuidString.lowercased(), "p_part": part.index, "p_count": part.count])
+    }
+
+    func reviewFocus(_ batches: Set<UUID>) async throws -> [UUID: [UUID]] {
+        let body = try JSONSerialization.data(withJSONObject: ["p_batches": batches.map { $0.uuidString.lowercased() }])
+        let data = try await send("rest/v1/rpc/photo_batch_focus", type: "application/json", body: body)
+        var focus = [UUID: [UUID]]()
+        for (key, ids) in try JSONDecoder().decode([String: [UUID]].self, from: data) {
+            guard let batch = UUID(uuidString: key), batches.contains(batch) else { throw PhotoServiceError.invalidResponse }
+            focus[batch] = ids
+        }
+        return focus
     }
 
     func keep(job: UUID, pick: Int) async throws -> PhotoStatus {

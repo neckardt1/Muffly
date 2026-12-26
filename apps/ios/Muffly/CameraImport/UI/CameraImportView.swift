@@ -316,7 +316,7 @@ struct CameraImportView: View {
     private var editDetail: String {
         let summary = model.queueCurrent && !work.outstanding.isEmpty
             ? "\(model.waitingEdits) waiting for RAW · \(model.blockedEdits) blocked. " : ""
-        return summary + "New cards join unfinished imports. The total grows with the shortlist. Only uploaded RAWs queue. Active edits have a server worker. Rejected edits need no download."
+        return summary + "New cards join unfinished imports. The total grows with the shortlist. Only uploaded RAWs queue. After editing, Codex compares the finished batch before any JPEG downloads."
     }
 
     @ViewBuilder private var transferStages: some View {
@@ -329,7 +329,7 @@ struct CameraImportView: View {
             meter("Upload previews", sample ? state.previewsSent : work.previews, sample ? state.previewTotal : work.frames, "arrow.up.circle.fill", "",
                   rate: dataRate(state.rates.previews), color: uploadColor)
         }
-        expandable("Shortlist", detail: "On the server, Codex checks each burst’s previews. Only shortlisted RAWs need to upload.") {
+        expandable("Shortlist", detail: "Codex compares previews across one card import at a time. Only shortlisted RAWs upload.") {
             meter("Shortlist", ranked, bursts, "server.rack", "bursts",
                   rate: countRate(state.rates.shortlists), color: serverColor)
         }
@@ -473,11 +473,11 @@ struct CameraImportView: View {
             HStack {
                 if issue.issue.kind == .processing {
                     Button("Retry") { model.resolveIssue(issue, recovery: .retry) }
-                        .disabled(model.processing || model.stopped || model.isStopping)
+                        .disabled(model.stopped || model.isStopping)
                 }
                 Spacer()
                 Button("Skip", role: .destructive) { skipIssue = issue }
-                    .disabled(model.processing || model.stopped || model.isStopping)
+                    .disabled(model.stopped || model.isStopping)
             }.font(.subheadline.bold())
         }
     }

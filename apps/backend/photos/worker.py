@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 import urllib.request
 from uuid import uuid4
 
+import editorial
 from develop import select, develop, judge
 from metrics import attempt, failure, timed
 
@@ -22,6 +23,7 @@ def db(sql):
 
 
 # A lost process is reclaimable after the lease. Inputs and results are immutable.
+BATCH = Path(__file__).with_name('batch.sql').read_text()
 CLAIM = Path(__file__).with_name('claim.sql').read_text()
 
 
@@ -89,7 +91,9 @@ def process(job, folder):
                 progress('Uploading JPEG')
                 with timed('jpeg_upload', bytes=jpeg.stat().st_size):
                     storage(job,dest,'POST',jpeg.read_bytes())
-            if job.get('shortlist'):
+            if job.get('batch_edit'):
+                update("rendered=true,detail='Waiting for the batch comparison'",True)
+            elif job.get('shortlist'):
                 progress('Choosing from the finished edit')
                 # If a previous upload lost its response, use that exact export.
                 jpeg = folder/'result.jpg'
@@ -121,6 +125,16 @@ def process(job, folder):
 
 def run_job(row):
     job = json.loads(row)
+    if 'phase' in job:
+        with attempt('batch_'+job['phase'],job.get('age_s'),job['retry']) as event:
+            try:
+                with TemporaryDirectory(prefix='batch-') as folder:
+                    error = editorial.process(job,Path(folder),storage,db)
+                    if error:
+                        event['error'] = error
+            except Exception as error:
+                event['error'] = failure(error)
+        return
     kind = {'selecting':'shortlist', 'developing':'edit'}.get(job['stage'], 'cleanup')
     with attempt(kind, job.get('age_s'), job.get('retry',False)) as event:
         with TemporaryDirectory(prefix='photo-') as folder:
@@ -134,7 +148,7 @@ def drain():
     active = set()
     with ThreadPoolExecutor(max_workers=MAX_JOBS) as jobs:
         while True:
-            if len(active)<MAX_JOBS and (row := db(CLAIM)):
+            if len(active)<MAX_JOBS and (row := db(BATCH) or db(CLAIM)):
                 active.add(jobs.submit(run_job,row))
                 continue
             if not active:
@@ -155,4 +169,5 @@ def configure_database():
 if __name__ == '__main__':
     os.umask(0o077)
     configure_database()
+    editorial.expire()
     drain()

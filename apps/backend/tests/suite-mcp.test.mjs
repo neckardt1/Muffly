@@ -88,9 +88,19 @@ test("the suite MCP resource requires a signed grant for its own audience and OA
     const emitted = [];
     let subscribed;
     let pending = true;
+    let photo, sent = false;
+    const batch = randomUUID();
     const events = createEvents(async (action, payload) => {
       requests.push([action,payload]);
       if (action === "subscribe" || action === "subscribe_automatic") subscribed = payload;
+      if (action === "photo_subscribe") photo = payload;
+      if (action === "photo_claim") {
+        if (sent) return null;
+        sent = true;
+        return {delivery_id:deliveryId,url,secret,subscription_id:photo.id,batch_id:batch,
+          finished_at:"2026-12-26T00:00:00Z",shortlisted:7,keepers:1,alternatives:2,
+          owner_id:claims.sub,image:"private",path:"private"};
+      }
       if (action === "claim") {
         if (!pending) return null;
         pending = false;
@@ -116,7 +126,9 @@ test("the suite MCP resource requires a signed grant for its own audience and OA
     assert.deepEqual((await call("initialize",{protocolVersion:"2025-11-25",capabilities:{},
       clientInfo:{name:"fixture",version:"1"}})).result.capabilities.events,{});
     assert.ok((await call("server/discover",{})).result.capabilities.events);
-    const [definition] = (await call("events/list", {})).result.events;
+    const [definition,camera] = (await call("events/list", {})).result.events;
+    assert.equal(camera.name,"photo.batch.ready");
+    assert.deepEqual(camera.inputSchema.properties,{});
     assert.equal(definition.name, name);
     const item = definition.payloadSchema.properties.items.items;
     assert.deepEqual(item.required.sort(), ["answer","answered_at","back","card_id","card_name","due_at",
@@ -169,6 +181,24 @@ test("the suite MCP resource requires a signed grant for its own audience and OA
     const unsub = await call("events/unsubscribe",{...params,delivery:{mode:"webhook",url}},auth);
     assert.deepEqual(unsub.result,{});
     assert.deepEqual(requests.at(-1),["unsubscribe",{owner_id:claims.sub,id:registered.id}]);
+    const cameraParams = {...params,name:camera.name};
+    assert.ok((await call("events/subscribe",cameraParams,pilot)).error);
+    assert.ok((await call("events/subscribe",{...cameraParams,arguments:{owner_id:randomUUID()}},auth)).error);
+    const receipt = (await call("events/subscribe",cameraParams,auth)).result;
+    assert.notEqual(receipt.id,registered.id);
+    assert.deepEqual([photo.client_id,photo.session_id,photo.owner_id],[clientId,claims.session_id,claims.sub]);
+    const finish = key => serve(new Request(endpoint+"/deliver",{method:"POST",
+      headers:{Authorization:"Bearer "+key,"Content-Type":"application/json"},
+      body:JSON.stringify({photo_delivery_id:deliveryId})}));
+    assert.equal((await finish(auth)).status,401);
+    assert.equal((await finish(dispatch)).status,204);
+    assert.equal((await finish(dispatch)).status,204);
+    assert.equal(emitted.length,2);
+    assert.deepEqual(emitted[1],{eventId:deliveryId,name:camera.name,timestamp:"2026-12-26T00:00:00Z",cursor:null,
+      data:{batch_id:batch,finished_at:"2026-12-26T00:00:00Z",shortlisted:7,keepers:1,alternatives:2}});
+    assert.deepEqual(requests.filter(([name])=>name==="photo_ack"),[["photo_ack",{delivery_id:deliveryId,http_status:200}]]);
+    assert.deepEqual((await call("events/unsubscribe",cameraParams,auth)).result,{});
+    assert.equal(requests.at(-1)[0],"photo_unsubscribe");
   });
 
 });

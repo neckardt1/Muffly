@@ -28,6 +28,7 @@ final class ImportModel {
     private(set) var manualKeeps = 0
     private(set) var workload = ImportWorkload()
     private(set) var editRate = RollingRate()
+    private var reviewPins = [UUID: [UUID]]()
     private var queueSnapshot = [UUID: PhotoEditState]()
     private var queueChecked: Date?
     private(set) var queueUnavailable = false
@@ -123,6 +124,7 @@ final class ImportModel {
         cameraFolder = CameraFolder(owner: account.userID)
         history = nil
         suggestions = []
+        reviewPins = [:]
         issues = []
         lastReceipt = nil
         workingBytes = 0
@@ -358,6 +360,28 @@ final class ImportModel {
         }
     }
 
+    private func focused(_ items: [PhotoSuggestion]) -> [PhotoSuggestion] {
+        items.map { item in
+            var next = item
+            next.highlighted = item.batch.flatMap { reviewPins[$0]?.contains(item.id) } == true
+            return next
+        }.sorted { $0.precedes($1) }
+    }
+
+    // Recommendations can reorder existing alternatives only. Local Keep
+    // and Dismiss remain final even when a delayed response arrives.
+    func refreshFocus() async {
+        let batches = Set(suggestions.compactMap(\.batch))
+        guard !batches.isEmpty, input != .sample, let db = history,
+              db.owner == (testService?.userID ?? account.userID), !changingPhotoNetwork,
+              testService != nil || !PhotoNetworkPolicy.waitsForWiFi(
+                allowsCellular: allowsCellularPhotos, wifiOrWired: PhotoConnectivity.shared.wifiOrWired)
+        else { return }
+        guard let pins = try? await service().reviewFocus(batches), db === history, !Task.isCancelled else { return }
+        reviewPins = pins
+        suggestions = focused(suggestions)
+    }
+
     private func refreshSuggestions(_ id: UUID, storage: Bool = false) async {
         guard id == runID, let history else { return }
         do {
@@ -368,7 +392,7 @@ final class ImportModel {
             let current = try await history.workload()
             guard id == runID else { return }
             showWorkload(current)
-            suggestions = items
+            suggestions = focused(items)
             issues = failed
             lastReceipt = receipt
             workingBytes = bytes
@@ -531,8 +555,9 @@ final class ImportModel {
     }
 
     func resolveIssue(_ issue: PhotoIssue, recovery: CameraImport.Recovery) {
-        guard !processing, !isStopping, !stopped, issues.contains(where: { $0.id == issue.id }) else { return }
-        drain(recovery: recovery, target: issue.id)
+        guard !isStopping, !stopped, issues.contains(where: { $0.id == issue.id }) else { return }
+        if processing { consumer?.resolve(issue.id, recovery) }
+        else { drain(recovery: recovery, target: issue.id) }
     }
 
     func start(_ input: Input, restored: Bool = false, recovery: CameraImport.Recovery? = nil) {

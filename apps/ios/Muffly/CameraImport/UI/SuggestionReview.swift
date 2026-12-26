@@ -4,6 +4,7 @@ import UIKit
 struct SuggestionReview: View {
     let model: ImportModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @State private var inspecting: PhotoSuggestion?
 
     var body: some View {
@@ -13,7 +14,7 @@ struct SuggestionReview: View {
                        "Tap to inspect. Keep saves the edit to Photos. Dismiss removes the local copy.")
                     .font(.subheadline).foregroundStyle(.secondary)
                 if let error = model.reviewError { Text(error).foregroundStyle(.orange) }
-                Section("Highest scores first") {
+                Section(model.suggestions.contains(where: \.highlighted) ? "Dot’s picks first" : "Highest scores first") {
                     ForEach(model.suggestions) { item in
                         VStack(alignment: .leading, spacing: 10) {
                             Button { inspecting = item } label: {
@@ -25,6 +26,7 @@ struct SuggestionReview: View {
                                     } else { Image(systemName: "photo.badge.exclamationmark") }
                                     VStack(alignment: .leading, spacing: 4) {
                                         Text(item.frame.rating).font(.subheadline.bold())
+                                        if item.highlighted { Label("Dot’s pick", systemImage: "star.fill").font(.caption) }
                                         if let winner = item.savedWinner {
                                             Label(winner.rankScore > item.frame.rankScore ? "Higher score saved" : "Saved winner available",
                                                   systemImage: "checkmark.circle")
@@ -52,6 +54,13 @@ struct SuggestionReview: View {
             .navigationTitle("Suggestions")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done") { dismiss() } }
+        }
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
+            while !Task.isCancelled {
+                await model.refreshFocus()
+                do { try await Task.sleep(for: .seconds(20)) } catch { break }
+            }
         }
         .fullScreenCover(item: $inspecting, onDismiss: {
             if model.suggestions.isEmpty { dismiss() }

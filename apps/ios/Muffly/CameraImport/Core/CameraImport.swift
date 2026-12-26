@@ -133,6 +133,13 @@ final class CameraImport {
 
     // Only the one queue consumer reads this flag. IDs and files live in SQLite.
     var addedWork = false
+    private var issueRequests = [UUID: Recovery]()
+
+    func resolve(_ id: UUID, _ recovery: Recovery) {
+        issueRequests[id] = recovery
+        addedWork = true
+    }
+
     var refreshReview: (() async -> Void)?
     var copiedWork: (() -> Void)?
     private let processor = PhotoProcessor()
@@ -269,10 +276,16 @@ final class CameraImport {
             jobs += files.jobs
             if copyOnly {
                 try await checkSpace(jobs)
+                // Reconnected parts keep their own original import. Only new shots
+                // from this scan join the new editorial batch.
                 let batch = UUID()
+                let firstNew = jobs.count - files.jobs.count
                 for i in jobs.indices {
                     jobs[i].copying = true
-                    if jobs[i].batch == nil { jobs[i].batch = batch }
+                    if i >= firstNew {
+                        jobs[i].batch = batch
+                        jobs[i].part = PhotoBatchPart(index: i - firstNew, count: files.jobs.count)
+                    }
                 }
                 try await history.enqueue(jobs, source: catalog.name)
             } else {
@@ -483,7 +496,7 @@ final class CameraImport {
         var nextPoll: ContinuousClock.Instant?
         let tick = max(.milliseconds(10), min(.milliseconds(200), pollInterval))
 
-        while !jobs.isEmpty || !submitted.isEmpty || rawPool.pending > 0 || previews.pending > 0 || downloads.pending > 0 || !retries.isEmpty || addedWork {
+        while !jobs.isEmpty || !submitted.isEmpty || rawPool.pending > 0 || previews.pending > 0 || downloads.pending > 0 || !retries.isEmpty || addedWork || !issueRequests.isEmpty {
             try Task.checkCancellation()
 
             for result in rawPool.takeCompleted() + previews.takeCompleted() + downloads.takeCompleted() {
@@ -550,6 +563,20 @@ final class CameraImport {
                     jobs.append(contentsOf: extra.reversed())
                     state.pending = jobs.count + submitted.count + rawPool.pending + previews.pending + downloads.pending + retries.count
                     submitting = true
+                }
+            }
+
+            // A failed comparison can hold the other parts of its own import.
+            // Resolve the actual blocked job without stopping unrelated transfers.
+            if choice == nil, let request = issueRequests.first {
+                issueRequests.removeValue(forKey: request.key)
+                if var blocked = try await history.pending().first(where: { $0.id == request.key && $0.issue != nil }) {
+                    if request.value == .retry {
+                        blocked.issue = nil
+                        try await history.store(blocked)
+                    }
+                    jobs.append(blocked)
+                    choice = request.value
                 }
             }
 
@@ -756,6 +783,8 @@ final class CameraImport {
         let status: PhotoStatus
         if let selected = job.selection {
             status = try await service.keep(job: selected.parent, pick: selected.choice.pick)
+        } else if let batch = job.batch, let part = job.part {
+            status = try await service.beginBatch(job: job.id, formats: job.formats, batch: batch, part: part)
         } else {
             status = try await service.begin(job: job.id, formats: job.formats)
         }
@@ -835,7 +864,7 @@ final class CameraImport {
     private func process(_ job: inout PhotoJob, recovery: inout Recovery?,
                          initial: PhotoStatus?, submitting: Bool) async throws -> Outcome {
         announce(.checking, job.selection == nil ? nil : job.shots.first?.original, detail: job.selection?.label)
-        if recovery?.discards == true, job.copying == true, !job.started {
+        if recovery?.discards == true, job.copying == true, !job.started, job.part == nil {
             state.skipped += job.shots.count
             return .finished
         }
@@ -844,7 +873,7 @@ final class CameraImport {
         else { status = try await open(&job) }
         if recovery?.discards == true, !job.delivered {
             // Ranking may have finished while the phone was offline. That parent is already terminal.
-            if status.stage == .ranked {
+            if status.stage == .ranked && job.part == nil {
                 state.skipped += job.shots.count
                 return .finished
             }
@@ -885,7 +914,8 @@ final class CameraImport {
             switch status.stage {
             case .previews:
                 if status.missing.isEmpty {
-                    announce(.queued, detail: "All previews received. Waiting for a shortlist.")
+                    announce(.queued, detail: job.part != nil ? "Waiting for the batch shortlist." :
+                             "All previews received. Waiting for a shortlist.")
                 } else {
                     let files = try previews(job, missing: status.missing)
                     planPreview(files)

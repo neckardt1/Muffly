@@ -36,6 +36,16 @@ struct PhotoServiceTests {
         #expect(status.choices == [])
     }
 
+    @Test func bindsNewPartsAndReviewHighlightsToTheirImportOnly() async throws {
+        let client = service()
+        let batch = try #require(UUID(uuidString: keeper))
+        let part = PhotoBatchPart(index: 1, count: 3)
+        let status = try await client.beginBatch(job: job, formats: ["arw"], batch: batch, part: part)
+        #expect(status.stage == .previews && status.missing == [0])
+        #expect(try await client.reviewFocus([batch]) == [batch: [job]])
+        await #expect(throws: PhotoServiceError.self) { _ = try await client.reviewFocus([self.job]) }
+    }
+
     @Test func readsOnlyRequestedEditStatesAndValidatesIDs() async throws {
         let client = service()
         let id = try #require(UUID(uuidString: keeper))
@@ -241,6 +251,12 @@ private final class PhotoProtocol: URLProtocol {
         default: return respond(403)
         }
         switch (request.httpMethod, request.url?.path) {
+        case ("POST", "/rest/v1/rpc/photo_begin_batch")
+            where matches(["p_job": burst, "p_batch": keeper, "p_formats": ["arw"], "p_part": 1, "p_count": 3]):
+            respond(200, #"{"stage":"previews","missing":[0]}"#)
+        case ("POST", "/rest/v1/rpc/photo_batch_focus")
+            where matches(["p_batches": [keeper]]) || matches(["p_batches": [burst]]):
+            respond(200, #"{"\#(keeper)":["\#(burst)"]}"#)
         case ("POST", "/rest/v1/rpc/photo_begin_shortlist") where matches(["p_job": burst, "p_formats": ["arw", "dng"]]):
             respond(200, #"{"stage":"previews","missing":[1],"choices":[]}"#)
         case ("POST", "/rest/v1/rpc/photo_edit_queue")

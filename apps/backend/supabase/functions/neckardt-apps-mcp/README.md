@@ -25,6 +25,11 @@ receipts to a service-only RPC. Each app checks card ownership, task list member
 The [Habit Practice completion event](apps/habit-practice/events.ts), `habit.practice.round.completed`,
 accepts `{"automatic":true}` to send counts when a new round completes. Also setting `share_items: true` includes card-level results for that destination until unsubscribe. Empty arguments retain the original one-round scope.
 
+The [camera import event](apps/photos/events.ts), `photo.batch.ready`, takes empty arguments.
+It uses a separate session-bound subscription. A finalized batch sends an opaque batch ID,
+finish time and counts of shortlisted frames, keeper recommendations and alternatives.
+No image, filename or download URL is delivered. Acknowledgement records HTTP acceptance.
+
 ## Adding a feature
 
 For Habit Practice, put UI changes in the [frontend](../../../../web/src/apps/habit-practice/),
