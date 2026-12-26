@@ -73,3 +73,6 @@
 .books .resume-book { width:100%; text-align:left; display:block; }
 .books .resume-book small, .books .book span small { display:block; margin-top:3px; }
 .books .book span { min-width:0; overflow-wrap:anywhere; }
+
+.books .now-playing { display:flex; align-items:center; gap:.5rem; }
+.books .now-playing button:first-child { flex:1; min-width:0; display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }

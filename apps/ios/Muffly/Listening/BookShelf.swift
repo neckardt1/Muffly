@@ -10,6 +10,12 @@ private final class AudioNetwork {
 @MainActor @Observable
 final class BookShelf {
     let api: AccountAPI
+    private var rates: ListeningRates
+    func speed(_ book: Book) -> Int { rates.speed(book.slug) }
+    func choose(_ speed: Int, for book: Book) {
+        rates.choices[book.slug] = speed
+        UserDefaults.standard.set(rates.choices, forKey: "Listening.rates." + api.id)
+    }
     private let root: URL
     private(set) var books: [Book] = []
     private(set) var logs: [String: ListeningLog] = [:]
@@ -91,6 +97,8 @@ final class BookShelf {
 
     init(api: AccountAPI) {
         self.api = api
+        rates = ListeningRates(choices: UserDefaults.standard.dictionary(forKey: "Listening.rates." + api.id) as? [String:Int] ?? [:],
+                               fallback: UserDefaults.standard.integer(forKey: "Listening.speed." + api.id))
         cellular = UserDefaults.standard.bool(forKey: "Listening.cellular." + api.id)
         automatic = UserDefaults.standard.object(forKey: "Listening.auto." + api.id) as? Bool ?? true
         root = URL.applicationSupportDirectory.appending(path: "Listening/" + api.id)

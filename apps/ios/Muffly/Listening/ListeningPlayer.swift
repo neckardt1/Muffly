@@ -19,7 +19,9 @@ final class ListeningPlayer {
     }
     private(set) var playing = false
     private(set) var preparing = false
-    private(set) var speed: Int
+    var browsing = true
+    var proposed: Book?
+    private(set) var speed = 100
     private(set) var singleDuration = 0.0
     var error: String?
     var book: Book? { shelf.books.first { $0.slug == slug } }
@@ -33,15 +35,13 @@ final class ListeningPlayer {
 
     init(shelf: BookShelf) {
         self.shelf = shelf
-        let api = shelf.api
-        speed = UserDefaults.standard.integer(forKey: "Listening.speed." + api.id)
-        if !(50...300).contains(speed) { speed = 100 }
+
     }
 
     private var selection: String?
 
     func select(_ id: String) {
-        if let item = shelf.books.first(where: { $0.slug == id }) { open(item); return }
+        if let item = shelf.books.first(where: { $0.slug == id }) { browse(item); return }
         selection = id
         Task {
             await shelf.refresh()
@@ -50,14 +50,26 @@ final class ListeningPlayer {
     }
 
     func openSelection() {
-        if let selection, let item = shelf.books.first(where: { $0.slug == selection }) { open(item) }
+        if let selection, let item = shelf.books.first(where: { $0.slug == selection }) { self.selection = nil; browse(item) }
+    }
+
+    func browse(_ book: Book) {
+        if (playing || preparing) && book.slug != slug { proposed = book }
+        else { open(book) }
+    }
+
+    func resume(_ book: Book) {
+        open(book)
+        if !playing && !preparing { play() }
     }
 
     func open(_ book: Book) {
+        browsing = false
         selection = nil
         guard book.slug != slug else { return }
         close()
         slug = book.slug
+        speed = shelf.speed(book)
         position = moments.first { $0.listener == shelf.api.owner }?.seconds ?? 0
         index = book.locate(position)
         lastCheckpoint = position
@@ -91,7 +103,7 @@ final class ListeningPlayer {
 
     func changeSpeed(_ delta: Int) {
         speed = min(300, max(50, speed + delta))
-        UserDefaults.standard.set(speed, forKey: "Listening.speed." + shelf.api.id)
+        if let book { shelf.choose(speed, for: book) }
         if playing { player.rate = Float(speed) / 100 }
         publish()
     }

@@ -15,20 +15,18 @@ struct ListeningView: View {
                     Text(message).foregroundStyle(.secondary)
                     Button("Retry") { Task { await shelf.refresh() } }
                 }
-                if let book = player.book {
+                if !player.browsing, let book = player.book {
                     controls(book)
                 } else {
-                    ContinueBooks(shelf: shelf, speed: player.speed) { book in
-                        player.open(book)
-                        player.play()
-                    }
+                    NowListening(player: player)
+                    ContinueBooks(shelf: shelf, resume: player.resume)
                     Section { OfflineAudio(shelf: shelf) }
                     Section("Library") {
                         ForEach(shelf.books) { book in
-                            Button { player.open(book) } label: {
+                            Button { player.browse(book) } label: {
                                 VStack(alignment: .leading) {
                                     Text(book.title).foregroundStyle(.primary)
-                                    Text(shelf.progress(book, speed: player.speed)).font(.subheadline)
+                                    Text(shelf.progress(book, speed: shelf.speed(book))).font(.subheadline)
                                     Text((book.household == true ? "Shared library" : book.owner_id == shelf.api.owner ? "Mine" : "Shared with me") + " · " + shelf.storage(book.slug))
                                         .font(.caption).foregroundStyle(.secondary)
                                 }
@@ -38,10 +36,15 @@ struct ListeningView: View {
                     }
                 }
             }
-            .navigationTitle(player.book?.title ?? "Audiobooks")
+            .navigationTitle(player.browsing ? "Audiobooks" : (player.book?.title ?? "Audiobooks"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if player.book != nil { ToolbarItem(placement: .topBarLeading) { Button("Library") { player.close() } } }
+                if !player.browsing && player.book != nil { ToolbarItem(placement: .topBarLeading) { Button("Library") { player.browsing = true } } }
+            }
+            .confirmationDialog("Switch audiobook?", isPresented: Binding(get: { player.proposed != nil },
+                set: { if !$0 { player.proposed = nil } }), presenting: player.proposed) { book in
+                Button("Play " + book.title) { player.resume(book) }
+                Button("Keep listening", role: .cancel) {}
             }
             .refreshable { await shelf.refresh() }
         }
@@ -293,7 +296,6 @@ private struct ListeningContents: View {
 
 struct ContinueBooks: View {
     let shelf: BookShelf
-    let speed: Int
     let resume: (Book) -> Void
 
     var body: some View {
@@ -306,12 +308,35 @@ struct ContinueBooks: View {
                             Image(systemName: "play.circle.fill").font(.title2)
                             VStack(alignment: .leading) {
                                 Text(book.title).lineLimit(1).foregroundStyle(.primary)
-                                Text(shelf.progress(book, speed: speed)).font(.caption).foregroundStyle(.secondary)
+                                Text(shelf.progress(book, speed: shelf.speed(book))).font(.caption).foregroundStyle(.secondary)
                             }
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+struct NowListening: View {
+    let player: ListeningPlayer
+    var body: some View {
+        if let book = player.book {
+            HStack {
+                Button { player.browsing = false } label: {
+                    VStack(alignment: .leading) {
+                        Text("Now Playing").font(.caption)
+                        Text(book.title).lineLimit(1)
+                    }
+                }
+                Spacer()
+                Button {
+                    if player.playing || player.preparing { player.pause() } else { player.play() }
+                } label: {
+                    Image(systemName: player.playing || player.preparing ? "pause.circle.fill" : "play.circle.fill")
+                        .font(.title).accessibilityLabel(player.playing || player.preparing ? "Pause" : "Resume")
+                }
+            }.buttonStyle(.borderless)
         }
     }
 }

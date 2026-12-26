@@ -330,17 +330,23 @@ struct MufflyShell: View {
                 if !importing { row("Try sample import", "play.circle", .secondary) { photos(sample: true) } }
             }
         case .books:
-            let rate = listener?.speed ?? (offlineShelf.map { max(0, UserDefaults.standard.integer(forKey: "Listening.speed." + $0.api.id)) } ?? 0)
-            let speed = (50...300).contains(rate) ? rate : 100
             if let shelf = offlineShelf {
-                ContinueBooks(shelf: shelf, speed: speed) { book in
-                    listen(book.slug)
-                    if listener?.playing == false && listener?.preparing == false { listener?.play() }
+                ContinueBooks(shelf: shelf) { book in
+                    let player = listener ?? ListeningPlayer(shelf: shelf)
+                    listener = player
+                    player.resume(book)
+                    screen = .work(.books)
                 }
             }
             Section {
-                if listener?.book != nil {
-                    row("Open player", "headphones", app.color) { screen = .work(.books) }
+                if let listener, let book = listener.book {
+                    HStack {
+                        Button("Now Playing · " + book.title) { listener.browsing = false; screen = .work(.books) }
+                        Spacer()
+                        Button(listener.playing || listener.preparing ? "Pause" : "Resume") {
+                            if listener.playing || listener.preparing { listener.pause() } else { listener.play() }
+                        }
+                    }.buttonStyle(.borderless)
                 }
                 if let shelf = offlineShelf { OfflineAudio(shelf: shelf) }
                 row("Book library", app.icon, app.color, data.books.map { "\($0.count)" }) { listen() }
@@ -353,7 +359,7 @@ struct MufflyShell: View {
                             VStack(alignment: .leading) {
                                 Text(entry.title)
                                 if let shelf = offlineShelf, let book = shelf.books.first(where: { $0.slug == entry.slug }) {
-                                    Text(shelf.progress(book, speed: speed) + " · " + shelf.storage(book.slug))
+                                    Text(shelf.progress(book, speed: shelf.speed(book)) + " · " + shelf.storage(book.slug))
                                         .font(.caption).foregroundStyle(.secondary)
                                 }
                             }
@@ -497,7 +503,7 @@ struct MufflyShell: View {
         let player = listener ?? ListeningPlayer(shelf: library(owner))
         listener = player
         screen = .work(.books)
-        if let slug { player.select(slug) } else { player.close() }
+        if let slug { player.select(slug) } else { player.browsing = true }
     }
 
     private func photos(_ action: CameraImportView.Command? = nil, sample: Bool = false) {

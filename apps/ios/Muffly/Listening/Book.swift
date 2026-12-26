@@ -1,5 +1,16 @@
 import Foundation
 
+struct ListeningRates {
+    var choices: [String: Int]
+    let fallback: Int
+    func speed(_ slug: String) -> Int {
+        if let chosen = choices[slug] { return chosen }
+        guard !choices.isEmpty else { return (50...300).contains(fallback) ? fallback : 100 }
+        let mean = Double(choices.values.reduce(0,+)) / Double(choices.count)
+        return Int((mean / 5).rounded()) * 5
+    }
+}
+
 struct Book: Codable, Identifiable {
     struct Segment: Codable {
         let title: String
