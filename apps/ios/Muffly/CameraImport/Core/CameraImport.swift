@@ -24,6 +24,12 @@ struct ImportProgress {
     var burstsDone = 0
     var bursts = 0
     var editsDone = 0
+    var serverEditsDone = 0
+    var previewBurstsInFlight = 0
+    var previewBurstsQueued = 0
+    var jpegDownloadsInFlight = 0
+    var jpegDownloadsQueued = 0
+    var jpegDownloadsDone = 0
     var edits = 0
     var rawUploadsInFlight = 0
     var rawUploadsQueued = 0
@@ -82,7 +88,7 @@ struct ImportRates: Sendable {
         raws.observe(state.usage.rawUploaded, at: now)
         downloads.observe(state.usage.downloaded, at: now)
         shortlists.observe(Int64(state.burstsDone), at: now)
-        edits.observe(Int64(state.editsDone), at: now)
+        edits.observe(Int64(state.serverEditsDone), at: now)
     }
 }
 
@@ -140,6 +146,7 @@ final class CameraImport {
     private var stageIssues: [UUID: PhotoJobIssue] = [:]
     private var missingCards = Set<UUID>()
     private var previewProgress = [UUID: Int]()
+    private var editResults = Set<UUID>()
     private var uploadPlan = [String: Int64]()
     private var releasedCopies = Set<UUID>()
     private var completeCopyReads = [UUID: PhotoJob]()
@@ -178,6 +185,7 @@ final class CameraImport {
         stageIssues.removeAll()
         missingCards.removeAll()
         previewProgress.removeAll()
+        editResults.removeAll()
         uploadPlan.removeAll()
         releasedCopies.removeAll()
         completeCopyReads.removeAll()
@@ -195,7 +203,13 @@ final class CameraImport {
         defer {
             self.source?.disconnect()
             self.source = nil
-            if state.rawUploadsInFlight != 0 || state.rawUploadsQueued != 0 {
+            if state.rawUploadsInFlight != 0 || state.rawUploadsQueued != 0 ||
+                state.previewBurstsInFlight != 0 || state.previewBurstsQueued != 0 ||
+                state.jpegDownloadsInFlight != 0 || state.jpegDownloadsQueued != 0 {
+                state.previewBurstsInFlight = 0
+                state.previewBurstsQueued = 0
+                state.jpegDownloadsInFlight = 0
+                state.jpegDownloadsQueued = 0
                 state.rawUploadsInFlight = 0
                 state.rawUploadsQueued = 0
                 publish()
@@ -489,6 +503,7 @@ final class CameraImport {
                         announce(.offline, detail: error.localizedDescription + " Transfer queued on this iPhone.")
                     } else { throw error }
                 } else {
+                    if result.work.isJPEG { state.jpegDownloadsDone += 1 }
                     submitted.append(result.work.job)
                 }
             }
@@ -500,7 +515,13 @@ final class CameraImport {
             let pending = jobs.count + submitted.count + rawPool.pending + previews.pending + downloads.pending + retries.count
             let rawQueued = rawPool.queued + retries.count(where: \.raw)
             if state.rawUploadsInFlight != rawPool.inFlight || state.rawUploadsQueued != rawQueued ||
+                state.previewBurstsInFlight != previews.inFlight || state.previewBurstsQueued != previews.queued ||
+                state.jpegDownloadsInFlight != downloads.inFlight || state.jpegDownloadsQueued != downloads.queued ||
                 state.pending != pending {
+                state.previewBurstsInFlight = previews.inFlight
+                state.previewBurstsQueued = previews.queued
+                state.jpegDownloadsInFlight = downloads.inFlight
+                state.jpegDownloadsQueued = downloads.queued
                 state.rawUploadsInFlight = rawPool.inFlight
                 state.rawUploadsQueued = rawQueued
                 state.pending = pending
@@ -831,6 +852,11 @@ final class CameraImport {
             try Task.checkCancellation()
             if job.selection != nil && [.ranked, .previews, .selecting].contains(status.stage) {
                 throw PhotoServiceError.invalidResponse
+            }
+            // A server decision precedes download, Photos permission and the delivery receipt.
+            if job.selection != nil, [.ready, .saved, .rejected].contains(status.stage) {
+                editResults.insert(job.id)
+                state.serverEditsDone = editResults.count
             }
             if recoverJobFailures && job.selection == nil {
                 switch status.stage {

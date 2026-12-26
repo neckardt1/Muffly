@@ -556,11 +556,11 @@ final class ImportModel {
                 let service = try service()
                 let db = try queue(service.userID)
                 let capture = CameraImport(service: service, destination: nil, history: db)
-                capture.copiedWork = { [weak self] in
-                    guard let self, id == readerID, !stopped else { return }
-                    if testService == nil { PhotoBackground.schedule() }
-                    if processing { consumer?.addedWork = true }
-                    else if error == nil && !changingPhotoNetwork { Task { await self.resumeSaved() } }
+                capture.copiedWork = { [weak model = self] in
+                    guard let model, id == model.readerID, !model.stopped else { return }
+                    if model.testService == nil { PhotoBackground.schedule() }
+                    if model.processing { model.consumer?.addedWork = true }
+                    else if model.error == nil && !model.changingPhotoNetwork { Task { await model.resumeSaved() } }
                 }
                 let device = source ?? self.source(for: input, id: id)
                 let result = try await capture.run(source: device, copyOnly: true) { [self] state in
