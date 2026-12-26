@@ -14,11 +14,13 @@ private let jpeg = Data([0xff, 0xd8, 0xff, 0xd9])
 struct PhotoServiceTests {
     let job = UUID(uuidString: burst)!
 
-    private func service(token: @escaping @MainActor (Bool) -> String = { _ in "test" }) -> SupabasePhotoService {
+    private func service(allowCellular: @escaping @MainActor () -> Bool = { false },
+                         wifiOrWired: @escaping @MainActor () -> Bool? = { nil },
+                         token: @escaping @MainActor (Bool) -> String = { _ in "test" }) -> SupabasePhotoService {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [PhotoProtocol.self]
         return SupabasePhotoService(userID: UUID(uuidString: owner)!, session: URLSession(configuration: config),
-                                    token: token)
+                                    allowCellular: allowCellular, wifiOrWired: wifiOrWired, token: token)
     }
 
     @Test func sendsOnlyJobAndFormatsThenRefreshesExpiredSessionOnce() async throws {
@@ -62,8 +64,37 @@ struct PhotoServiceTests {
         try await client.uploadRAW(file, path: #require(status.raw))
         try await client.download(path: "\(child)/result.jpg", to: file)
         #expect(try Data(contentsOf: file) == jpeg)
+        #expect(client.usage.previewUploaded == Int64(jpeg.count))
+        #expect(client.usage.rawUploaded == Int64("raw bytes".utf8.count))
+        #expect(client.usage.downloaded == Int64(jpeg.count))
+        #expect(client.usage.completedJPEGs == 1)
         let saved = try await client.action(job: choice.job, action: .saved)
         #expect(saved.stage == .saved)
+    }
+
+    @Test func wifiPolicyGatesEveryPhotoRequestUntilExplicitCellularOptIn() async throws {
+        var cellular = false
+        var calls = 0
+        let client = service(allowCellular: { cellular }, wifiOrWired: { false }) { _ in
+            calls += 1
+            return cellular ? "cellular-enabled" : "wifi-only"
+        }
+        let waiting = Task { try await client.uploadPreview(jpeg, job: job, index: 1) }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(calls == 0)
+        waiting.cancel()
+        await #expect(throws: CancellationError.self) { try await waiting.value }
+        cellular = true
+        try await client.uploadPreview(jpeg, job: job, index: 1)
+        #expect(calls == 1)
+        let wifi = service(allowCellular: { false }, wifiOrWired: { true }) { _ in "wifi-only" }
+        _ = try await wifi.status(job: job)
+        try await wifi.uploadPreview(jpeg, job: job, index: 1)
+        var request = URLRequest(url: PhotoProject.url)
+        PhotoNetworkPolicy.apply(&request, allowsCellular: false)
+        #expect(!request.allowsCellularAccess)
+        PhotoNetworkPolicy.apply(&request, allowsCellular: true)
+        #expect(request.allowsCellularAccess)
     }
 
     @Test func rejectsUnexpectedPathsAndSizesBeforeRequestingToken() async throws {
@@ -132,6 +163,10 @@ private final class PhotoProtocol: URLProtocol {
                                            headerFields: ["Location": url.absoluteString])!
             client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: url), redirectResponse: response)
             return respond(307)
+        case "Bearer wifi-only":
+            guard !request.allowsCellularAccess else { return respond(403) }
+        case "Bearer cellular-enabled":
+            guard request.allowsCellularAccess else { return respond(403) }
         case "Bearer test": break
         default: return respond(403)
         }

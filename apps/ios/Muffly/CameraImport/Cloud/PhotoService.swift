@@ -1,4 +1,48 @@
 import Foundation
+import Observation
+#if canImport(Network)
+import Network
+#endif
+
+struct PhotoTransferUsage: Sendable, Equatable {
+    var previewUploaded: Int64 = 0
+    var rawUploaded: Int64 = 0
+    var uploaded: Int64 { previewUploaded + rawUploaded }
+    var downloaded: Int64 = 0
+    var completedJPEGs = 0
+    var completedJPEGBytes: Int64 = 0
+}
+
+enum PhotoNetworkPolicy {
+    static func waitsForWiFi(allowsCellular: Bool, wifiOrWired: Bool?) -> Bool {
+        !allowsCellular && wifiOrWired == false
+    }
+
+    static func apply(_ request: inout URLRequest, allowsCellular: Bool) {
+        // The request restriction survives a change of interface and applies
+        // to tasks owned by the background URLSession, not just NWPathMonitor.
+        request.allowsCellularAccess = allowsCellular
+    }
+}
+
+@MainActor @Observable
+final class PhotoConnectivity {
+    static let shared = PhotoConnectivity()
+    private(set) var wifiOrWired: Bool?
+    #if canImport(Network)
+    private let monitor = NWPathMonitor()
+    private init() {
+        monitor.pathUpdateHandler = { [weak self] path in
+            let available = path.status == .satisfied &&
+                (path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet))
+            Task { @MainActor in self?.wifiOrWired = available }
+        }
+        monitor.start(queue: DispatchQueue(label: "muffly.photo-connectivity"))
+    }
+    #else
+    private init() {}
+    #endif
+}
 
 struct PreviewUpload: Sendable {
     let job: UUID
@@ -9,6 +53,8 @@ struct PreviewUpload: Sendable {
 @MainActor
 protocol PhotoService: AnyObject {
     var userID: UUID { get }
+    var usage: PhotoTransferUsage { get }
+    var onUsage: (@MainActor () -> Void)? { get set }
     func resumeTransfers() async throws
     func begin(job: UUID, formats: [String]) async throws -> PhotoStatus
     func keep(job: UUID, pick: Int) async throws -> PhotoStatus
@@ -22,6 +68,8 @@ protocol PhotoService: AnyObject {
 }
 
 extension PhotoService {
+    var usage: PhotoTransferUsage { PhotoTransferUsage() }
+    var onUsage: (@MainActor () -> Void)? { get { nil } set {} }
     func resumeTransfers() async throws {}
 
     func uploadPreviews(_ files: [PreviewUpload], uploaded: @escaping @MainActor () -> Void,
@@ -83,9 +131,10 @@ struct PhotoStatus: Codable, Sendable {
 }
 
 enum PhotoServiceError: LocalizedError {
-    case invalidResponse, invalidPreview, invalidRAW, http(Int)
+    case invalidResponse, invalidPreview, invalidRAW, transferSettled, http(Int)
 
     var retryable: Bool {
+        if case .transferSettled = self { return true }
         if case .http(let code) = self {
             return [408, 409, 429].contains(code) || (500...599).contains(code)
         }
@@ -97,6 +146,7 @@ enum PhotoServiceError: LocalizedError {
         case .invalidResponse: "The photo service returned an unexpected response. Try again."
         case .invalidPreview: "Each burst needs 1–20 RAW frames with JPEG previews up to 2 MB each."
         case .invalidRAW: "Select an ARW or DNG file up to 50 MB."
+        case .transferSettled: "A previous transfer has finished. Checking its result."
         case .http(401), .http(403): "Sign in again with the account that started this import."
         case .http(409): "The photo may already be uploaded. Checking the job again."
         case .http(413): "The photo is too large to upload."
@@ -111,19 +161,32 @@ final class SupabasePhotoService: PhotoService {
     private let token: @MainActor (Bool) async throws -> String
     private let session: URLSession
     private let transfers: PhotoTransfers?
+    private let allowCellular: @MainActor () -> Bool
+    private let wifiOrWired: @MainActor () -> Bool?
+    private(set) var usage = PhotoTransferUsage() { didSet { onUsage?() } }
+    var onUsage: (@MainActor () -> Void)?
     private var owner: String { userID.uuidString.lowercased() }
 
     init(userID: UUID, session: URLSession = URLSession(configuration: .ephemeral),
          transfers: PhotoTransfers? = nil,
+         allowCellular: @escaping @MainActor () -> Bool = { false },
+         wifiOrWired: @escaping @MainActor () -> Bool? = { nil },
          token: @escaping @MainActor (_ forceRefresh: Bool) async throws -> String) {
         self.userID = userID
         self.session = session
         self.transfers = transfers
         self.token = token
+        self.allowCellular = allowCellular
+        self.wifiOrWired = wifiOrWired
     }
 
-    func resumeTransfers() async throws {
-        try await transfers?.settle(owner: userID)
+    // There is intentionally no owner-wide barrier. The background session
+    // reconciles only the exact storage request about to be (re)attempted.
+    private func waitForNetwork() async throws {
+        while PhotoNetworkPolicy.waitsForWiFi(allowsCellular: allowCellular(), wifiOrWired: wifiOrWired()) {
+            try await Task.sleep(for: .seconds(1))
+        }
+        try Task.checkCancellation()
     }
 
     func begin(job: UUID, formats: [String]) async throws -> PhotoStatus {
@@ -205,6 +268,11 @@ final class SupabasePhotoService: PhotoService {
         else { throw PhotoServiceError.invalidResponse }
     }
 
+    private func countUpload(_ bytes: Int64, path: String) {
+        if path.contains("/raw/") { usage.rawUploaded += bytes }
+        else { usage.previewUploaded += bytes }
+    }
+
     @discardableResult
     private func send(_ path: String, type: String? = nil, body: Data? = nil,
                       upload: URL? = nil, download: URL? = nil,
@@ -217,21 +285,33 @@ final class SupabasePhotoService: PhotoService {
 
         // Only replay after authentication fails. A lost upload must go through photo_status first.
         for refresh in [false, true] {
+            try await waitForNetwork()
             request.setValue("Bearer \(try await token(refresh))", forHTTPHeaderField: "Authorization")
+            try Task.checkCancellation()
+            PhotoNetworkPolicy.apply(&request, allowsCellular: allowCellular())
             var data = Data()
             let response: URLResponse
             var temporary: URL?
             defer { if let temporary { try? FileManager.default.removeItem(at: temporary) } }
             if let upload, let transfers {
-                (data, response) = try await transfers.upload(request, file: upload) {
+                (data, response) = try await transfers.upload(request, file: upload, queued: {
                     if !refresh { queued() }
-                }
+                }, sent: { [self] delta in countUpload(delta, path: path) })
             } else if let upload {
                 (data, response) = try await session.upload(for: request, fromFile: upload, delegate: PhotoRedirectBlocker.shared)
+                countUpload(Int64((try? upload.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0), path: path)
+            } else if let download, let transfers {
+                response = try await transfers.download(request, to: download) { [self] bytes in
+                    usage.downloaded += bytes
+                }
             } else if download != nil {
                 (temporary, response) = try await session.download(for: request, delegate: PhotoRedirectBlocker.shared)
+                if let temporary {
+                    usage.downloaded += Int64((try? temporary.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                }
             } else {
                 (data, response) = try await session.data(for: request, delegate: PhotoRedirectBlocker.shared)
+                if type == "image/jpeg" { countUpload(Int64(body?.count ?? 0), path: path) }
             }
             guard let code = (response as? HTTPURLResponse)?.statusCode else {
                 throw PhotoServiceError.invalidResponse
@@ -242,14 +322,21 @@ final class SupabasePhotoService: PhotoService {
                 throw PhotoServiceError.http(409)
             }
             guard (200...299).contains(code) else { throw PhotoServiceError.http(code) }
-            if let temporary, let download {
+            if let download {
                 guard response.mimeType == "image/jpeg" else { throw PhotoServiceError.invalidResponse }
-                let files = FileManager.default
-                if files.fileExists(atPath: download.path) {
-                    _ = try files.replaceItemAt(download, withItemAt: temporary)
-                } else {
-                    try files.moveItem(at: temporary, to: download)
+                if let temporary {
+                    let files = FileManager.default
+                    if files.fileExists(atPath: download.path) {
+                        _ = try files.replaceItemAt(download, withItemAt: temporary)
+                    } else {
+                        try files.moveItem(at: temporary, to: download)
+                    }
                 }
+                guard let size = try download.resourceValues(forKeys: [.fileSizeKey]).fileSize else {
+                    throw PhotoServiceError.invalidResponse
+                }
+                usage.completedJPEGs += 1
+                usage.completedJPEGBytes += Int64(size)
             }
             return data
         }
