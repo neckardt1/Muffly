@@ -45,10 +45,13 @@ export function AppTileGrid({ onSelect }: { onSelect?: () => void }) {
       <span>{app.name}</span>
     </Link>)}
   </div>;
-  const secondary = tiles.filter(tile => tile.secondary);
+  const primary = tiles.filter(tile => tile.tier === "primary");
+  const more = tiles.filter(tile => tile.tier === "secondary");
+  const fallback = tiles.filter(tile => tile.tier === "fallback");
   return <>
-    {group(tiles.filter(tile => !tile.secondary))}
-    {!!secondary.length && <><h2 className="other-tools">Other tools</h2>{group(secondary)}</>}
+    {!!primary.length && group(primary)}
+    {!!more.length && <><h2 className="other-tools">More</h2>{group(more)}</>}
+    {!!fallback.length && <><h2 className="other-tools">Other tools</h2>{group(fallback)}</>}
     {home && <Link className="all-apps-link" to="/" state={{standardHome: true}} onClick={onSelect}>Standard Home</Link>}
   </>;
 }

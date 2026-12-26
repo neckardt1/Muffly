@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import SafariServices
 
@@ -50,6 +51,7 @@ struct MufflyShell: View {
     @State private var screen = Screen.home
     @State private var navigationVersion = 0
     @State private var current = Module.tasks
+    @State private var dockHeight: CGFloat = 54
     @State private var showApps = false
     @State private var pickerSelection: MufflyLink?
     @State private var currentExperience: String?
@@ -76,7 +78,7 @@ struct MufflyShell: View {
         return camera.deciding || (camera.isRunning && !camera.waiting)
     }
 
-    var body: some View {
+    private var workspace: some View {
         VStack(spacing: 0) {
             ZStack {
                 // Keep live pages mounted while switching, including forms, scroll and playback.
@@ -114,8 +116,28 @@ struct MufflyShell: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             deferredBanner
             nowPlayingBar
-            Divider()
-            dock
+        }
+    }
+
+    var body: some View {
+        GeometryReader { viewport in
+            // A floating keyboard doesn't consume the bottom safe area. Keep
+            // the dock above short hardware-keyboard accessory bars as well.
+            let covered = viewport.safeAreaInsets.bottom > 100
+            workspace
+                .padding(.bottom, covered ? 0 : dockHeight)
+                .overlay {
+                    VStack(spacing: 0) {
+                        Divider()
+                        dock
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { dockHeight = $0 }
+                    .frame(maxHeight: .infinity, alignment: .bottom)
+                    .ignoresSafeArea(.keyboard, edges: covered ? .bottom : [])
+                    .allowsHitTesting(!covered)
+                    .accessibilityHidden(covered)
+                }
         }
         .allowsHitTesting(!replayingIntro)
         .accessibilityHidden(replayingIntro)
@@ -151,6 +173,7 @@ struct MufflyShell: View {
         } message: {
             Text("Check your connection and your private Dot link in Account → Edit profile.")
         }
+        .environment(store)
         .onChange(of: incoming, initial: true) { followLink() }
         .onChange(of: replayingIntro) { if !replayingIntro { followLink() } }
         .onChange(of: screen) {
@@ -163,8 +186,14 @@ struct MufflyShell: View {
             }
             UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         }
-        .onChange(of: PushDevice.shared.destination, initial: true) {
-            guard let destination = PushDevice.shared.destination else { return }
+        .onChange(of: phase == .active ? PushDevice.shared.pendingTap?.id : nil, initial: true) {
+            resumeNotification()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+            resumeNotification()
+        }
+        .onChange(of: phase == .active ? PushDevice.shared.destination : nil, initial: true) {
+            guard phase == .active, let destination = PushDevice.shared.destination else { return }
             PushDevice.shared.destination = nil
             guard destination.owner == account.userID else { return }
             if let notice = destination.notice {
@@ -417,17 +446,25 @@ struct MufflyShell: View {
                            openTasks: { openModule(.tasks) })
                 .id(owner)
         }
-        Section {
-            WakeHomeRow { center(.alarm) }
-            if !camera.suggestions.isEmpty {
-                row("Review suggestions", "photo.stack", .orange, "\(camera.suggestions.count)") { photos(.review) }
+        let primary = catalog.primary
+        let showAlarm = primary.contains { $0.module == .alarm }
+        let showReview = !camera.suggestions.isEmpty && catalog.showsShortcut(.photos)
+        if showAlarm || showReview {
+            Section {
+                if showAlarm { WakeHomeRow { center(.alarm) } }
+                if showReview {
+                    row("Review suggestions", "photo.stack", .orange, "\(camera.suggestions.count)") { photos(.review) }
+                }
             }
         }
-        Section("Apps") {
-            ForEach(catalog.apps.filter { $0.module != .alarm }) { item in
-                let detail = item.module == .photos && !camera.activity.events.isEmpty ? camera.title : nil
-                row(item.title, item.icon, item.color, item.badge > 0 ? String(item.badge) : detail) {
-                    navigate(item.link)
+        let apps = primary.filter { $0.module != .alarm }
+        if !apps.isEmpty {
+            Section("Apps") {
+                ForEach(apps) { item in
+                    let detail = item.module == .photos && !camera.activity.events.isEmpty ? camera.title : nil
+                    row(item.title, item.icon, item.color, item.badge > 0 ? String(item.badge) : detail) {
+                        navigate(item.link)
+                    }
                 }
             }
         }
@@ -554,26 +591,15 @@ struct MufflyShell: View {
                 }
             }
         case .account:
+            Section {
+                PermissionsLink(account: account)
+            }
             if let email = account.email {
                 Section(email) {
                     row("Edit profile", "person.crop.circle", .blue) { web(app, "/profile") }
                     row("Sharing", "person.2", .blue) { web(app, "/settings/sharing") }
-                    row("Device settings & sign out", "gear", .secondary) { showAccount = true }
+                    row("Sign out", "rectangle.portrait.and.arrow.right", .secondary) { showAccount = true }
                         .disabled(importing)
-                }
-                Section {
-                    Toggle("Dot alerts and app icon badges", isOn: Binding(
-                        get: { store.alertsEnabled },
-                        set: { store.allowAlerts($0, account: account) }
-                    ))
-                } footer: {
-                    if PushDevice.configured && PushDevice.shared.syncPending(for: account.userID) {
-                        Text("Server sync pending. Previous alerts may still arrive. Reopen Muffly online to retry.")
-                    } else if PushDevice.configured {
-                        Text("Allow notifications in Device settings. This iPhone receives generic alerts from Dot. Messages stay in Apps.")
-                    } else {
-                        Text("Allow notifications in Device settings. This iPhone checks for updates when you use Muffly and schedules upcoming alerts locally. Messages stay in Apps.")
-                    }
                 }
             }
         }
@@ -633,6 +659,11 @@ struct MufflyShell: View {
         case .nounly: nounly()
         case .sites: web(.sites, "/sites/")
         }
+    }
+
+    private func resumeNotification() {
+        guard phase == .active, let id = PushDevice.shared.pendingTap?.id else { return }
+        Task { await PushDevice.shared.resolvePendingTap(id) }
     }
 
     private func followLink() {
@@ -807,9 +838,9 @@ struct MufflyShell: View {
     private var dock: some View {
         HStack(spacing: 0) {
             tab("Account", Module.account.icon, screen == .commands(.account) || screen == .work(.account)) { center(.account) }
-            if let app = catalog.screen(currentExperience) {
+            if let app = catalog.screen(currentExperience), app.tier != .link {
                 tab(app.title, app.icon, screen == .experience(app.id)) { navigate(app.link) }
-            } else {
+            } else if catalog.showsShortcut(current) {
                 tab(current.rawValue, current.icon, screen == .commands(current) || screen == .work(current) || screen == .practice || screen == .bookManagement) {
                     if screen == .work(current) || screen == .practice || screen == .bookManagement { center(current) }
                     else { openModule(current) }

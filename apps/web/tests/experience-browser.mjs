@@ -320,6 +320,50 @@ export async function checkExperience(origin, remote) {
     await page.getByRole("button",{name:"Add task"}).waitFor();
     await page.goto(base + "/experience/?id=bridges");
     await page.getByText("Screen unavailable").waitFor();
+
+    // Early-sorted tools outside the primary tier must not move the familiar tiles.
+    await page.getByRole("link",{name:"All apps"}).click();
+    const primary = () => page.locator("main .app-tile-grid").first().locator("a")
+      .evaluateAll(links => links.map(a => [a.pathname,a.offsetLeft,a.offsetTop]));
+    await page.getByRole("link",{name:"Tasks",exact:true}).waitFor();
+    const positions = await primary();
+    await db.query(`insert into muffly_private.apps(owner_id,id,title,html,tier,position,badge)
+      values($1,'sketch','Sketch','<p>Draw here</p>',null,1,2),
+            ($1,'draft','Draft','<p>Private draft</p>','link',0,91)`,[owner]);
+    (await joined(owner)).changed();
+    await page.getByRole("heading",{name:"More",exact:true}).waitFor();
+    assert.deepEqual(await primary(),positions);
+    assert.equal(await page.locator("main .app-tile-grid").nth(1).getByText("Sketch").count(),1);
+    assert.equal(await page.locator("main .app-tile").getByText("Draft").count(),0);
+    assert.equal(await page.locator(".apps-toggle .app-badge").textContent(),"2");
+    await page.goto(base + "/experience/?id=draft");
+    await frame.getByText("Private draft").waitFor();
+    await page.getByRole("button",{name:"Apps",exact:true}).click();
+    const menu = page.getByRole("dialog",{name:"Apps"});
+    await menu.getByRole("heading",{name:"More",exact:true}).waitFor();
+    assert.equal(await menu.getByText("Draft").count(),0);
+    await menu.getByText("Sketch").click();
+    await frame.getByText("Draw here").waitFor();
+    await page.goBack();
+    await frame.getByText("Private draft").waitFor();
+    await switchTo(other);
+    await page.getByText("Screen unavailable").waitFor();
+    assert.equal(await page.locator(".apps-toggle .app-badge").count(),0);
+    await switchTo(owner);
+    await frame.getByText("Private draft").waitFor();
+    await page.getByRole("button",{name:"Apps",exact:true}).click();
+    await menu.getByRole("link",{name:"All apps"}).click();
+    await page.getByRole("heading",{name:"More",exact:true}).waitFor();
+    assert.deepEqual(await primary(),positions);
+    // A targeted notice still opens a link-only screen and counts only the notice.
+    await db.query("update muffly_private.apps set tier='link' where owner_id=$1 and id='sketch'",[owner]);
+    await db.query("insert into muffly_private.notifications(owner_id,title,target) values($1,'Continue writing','draft')",[owner]);
+    (await joined(owner)).changed();
+    await page.getByText("Continue writing").waitFor();
+    assert.equal(await page.getByRole("heading",{name:"More",exact:true}).count(),0);
+    assert.equal(await page.locator(".apps-toggle .app-badge").textContent(),"1");
+    await page.getByText("Continue writing").click();
+    await frame.getByText("Private draft").waitFor();
     assert.deepEqual(external,[]);
   } finally {
     gate.resolve();

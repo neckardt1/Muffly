@@ -1,10 +1,11 @@
 // Single VPS process. Device tokens, provider credentials and payloads stay out of logs and argv.
-import {execFileSync} from 'node:child_process';
+import {execFileSync,spawn} from 'node:child_process';
 import {sign} from 'node:crypto';
+import {once} from 'node:events';
 import {readFileSync, statSync} from 'node:fs';
 import {connect} from 'node:http2';
 import {homedir} from 'node:os';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 import {setTimeout as sleep} from 'node:timers/promises';
 
 const state = homedir() + '/db-release-state/';
@@ -14,13 +15,31 @@ function privateFile(file) {
   return readFileSync(path, 'utf8');
 }
 
-function query(sql) {
+function databaseEnv() {
   const cfg = JSON.parse(privateFile('config.json'));
+  return {...process.env,PGHOST:cfg.host,PGPORT:String(cfg.port),PGDATABASE:cfg.database,PGUSER:cfg.user,
+    PGPASSFILE:cfg.passfile,PGSSLMODE:'verify-full',PGSSLROOTCERT:state+'root.crt'};
+}
+
+function query(sql) {
   return execFileSync('psql', ['-XAtq', '-v', 'ON_ERROR_STOP=1'], {
-    input:sql, encoding:'utf8', timeout:30000, stdio:['pipe','pipe','pipe'],
-    env:{...process.env,PGHOST:cfg.host,PGPORT:String(cfg.port),PGDATABASE:cfg.database,PGUSER:cfg.user,
-      PGPASSFILE:cfg.passfile,PGSSLMODE:'verify-full',PGSSLROOTCERT:state+'root.crt'}
+    input:sql, encoding:'utf8', timeout:30000, stdio:['pipe','pipe','pipe'], env:databaseEnv()
   });
+}
+
+async function listen(wake) {
+  const script = fileURLToPath(new URL('./muffly-push-listen.py',import.meta.url));
+  for (;;) {
+    try {
+      const child = spawn('/usr/bin/python3',[script],{env:databaseEnv(),stdio:['pipe','pipe','ignore']});
+      child.stdout.on('data',async () => {
+        if (await wake()) console.log('Push signal checked.');
+      });
+      await once(child,'close');
+    } catch { /* Child errors can contain connection details. */ }
+    console.error('Push listener unavailable. Continuing minute checks and retrying the listener.');
+    await sleep(60000);
+  }
 }
 
 export function provider({team,keyId}, key) {
@@ -100,19 +119,43 @@ export async function sendDue(row,bearer,run=query,open=connect) {
   await run(acknowledge(row,await deliver(row,bearer(),open)));
 }
 
+// Wakeups are hints. One consumer drains the durable queue, checking again
+// after a notification during delivery, once the previous receipts are stored.
+export function pushWorker(load,send) {
+  let busy=false, again=false;
+  const failed = new Set();
+  return async function wake(retry=false) {
+    if (retry) failed.clear();
+    if (busy) { again=true; return false; }
+    busy=true;
+    let checked=false;
+    do {
+      again=false;
+      try {
+        for (const row of await load()) {
+          const id = [row.installation,row.binding,row.kind,row.stamp].join('/');
+          if (failed.has(id)) continue;
+          try { await send(row); }
+          catch {
+            failed.add(id);
+            console.error('APNs delivery failed. Retrying on the next minute check.');
+          }
+        }
+        checked=true;
+      } catch { console.error('Push queue unavailable.'); }
+    } while (again);
+    busy=false;
+    return checked;
+  };
+}
+
 async function main() {
   const bearer = provider(JSON.parse(privateFile('apns.json')),privateFile('apns.p8'));
   bearer();
-  for (;;) {
-    try {
-      const rows = JSON.parse(query(queue));
-      for (const row of rows) {
-        try { await sendDue(row,bearer); }
-        catch { console.error('APNs delivery failed. Retrying on the next pass.'); }
-      }
-    } catch { console.error('Push queue unavailable.'); }
-    await sleep(60000);
-  }
+  const wake = pushWorker(() => JSON.parse(query(queue)),row => sendDue(row,bearer));
+  void listen(wake);
+  setInterval(() => wake(true),60000);
+  await wake();
 }
 if (process.argv[1] && pathToFileURL(process.argv[1]).href===import.meta.url) {
   main().catch(() => { console.error('Check the private APNs configuration.'); process.exitCode=1; });
