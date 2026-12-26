@@ -176,8 +176,13 @@ button:disabled, input:disabled { cursor: not-allowed; opacity: .6; }
   .app-home-name { padding-inline: 2px; }
 }
 
-.experience:not([hidden]) { display: block; width: 100%; height: calc(100dvh - var(--mobile-nav-height, 4.1rem) - env(safe-area-inset-top)); border: 0; }
-.experience.native { height: 100dvh; }
+/* Let a published page own its scroll. Size it below any real web chrome.
+   In the app, SwiftUI has already made room for the dock and safe areas. */
+.site-page:has(.experience:not([hidden])) { display: flex; flex-direction: column; height: 100dvh; min-height: 0; }
+.site-main:has(.experience:not([hidden])) { flex: 1; min-height: 0; }
+.experience:not([hidden]) { display: block; width: 100%; height: 100%; border: 0; }
+.site-page:has(.experience.native) { padding: 0; }
+:root:has(.experience.native:not([hidden])) { scroll-padding-bottom: 0; overscroll-behavior-y: none; }
 .app-tile-icon.custom { color: #fffbf6; font-size: 1.5rem; background: linear-gradient(155deg, #58977d, #32556c); }
 .app-home-link .app-tile-icon.custom { font-size: .82rem; }
 .app-home-name { max-width: min(18rem, 35vw); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
