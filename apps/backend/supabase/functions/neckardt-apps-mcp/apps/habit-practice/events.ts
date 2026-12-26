@@ -1,3 +1,4 @@
+import { workEvent, workSummary } from "../muffly/events.ts";
 import { photoEvent, photoSummary } from "../photos/events.ts";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
@@ -83,14 +84,14 @@ export { capabilities };
 
 export function createEvents(db:Rpc, dispatchSecret:string | undefined, send:Sender = sendCallback as Sender) {
   async function handle(method:string, params:unknown, owner:string | null, session?: {client:string; session:string} | null) {
-    if (method === "events/list") return { events:[event, photoEvent] };
+    if (method === "events/list") return { events:[event, photoEvent, workEvent] };
     if (method !== "events/subscribe" && method !== "events/unsubscribe")
       throw new McpError(ErrorCode.MethodNotFound, "Method not found");
     if (!owner) throw new McpError(-32001, "Connect Neckardt Apps to subscribe");
     if (!dict(params) || !dict(params.arguments)) throw invalid();
-    const photo = params.name === photoEvent.name;
-    if (photo ? (!session || Object.keys(params.arguments).length) : params.name !== eventName) throw invalid();
-    const binding = photo ? { client_id:session!.client, session_id:session!.session } : {};
+    const scoped = params.name === photoEvent.name ? "photo_" : params.name === workEvent.name ? "work_" : "";
+    if (scoped ? (!session || Object.keys(params.arguments).length) : params.name !== eventName) throw invalid();
+    const binding = scoped ? { client_id:session!.client, session_id:session!.session } : {};
     if (
         Object.keys(params.arguments).some(key => key !== "automatic" && key !== "share_items") ||
         (params.arguments.share_items !== undefined && typeof params.arguments.share_items !== "boolean") ||
@@ -101,12 +102,12 @@ export function createEvents(db:Rpc, dispatchSecret:string | undefined, send:Sen
     try { url = checkedUrl(params.delivery.url); } catch { throw invalid(); }
     const automatic = params.arguments.automatic === true;
     const details = params.arguments.share_items === true;
-    const identity = photo ? [owner,photoEvent.name,session!.client,url.href] : [owner,eventName,url.href];
+    const identity = scoped ? [owner,String(params.name),session!.client,url.href] : [owner,eventName,url.href];
     if (automatic) identity.push("automatic");
     if (details) identity.push("share_items");
     const id = "sub_" + digest(JSON.stringify(identity)).toString("hex").slice(0,40);
     if (method === "events/unsubscribe") {
-      await db(photo ? "photo_unsubscribe" : "unsubscribe", { owner_id:owner,id,...binding });
+      await db(scoped + "unsubscribe", { owner_id:owner,id,...binding });
       return {};
     }
     const ttl = params.ttlMs ?? 3600000;
@@ -118,7 +119,7 @@ export function createEvents(db:Rpc, dispatchSecret:string | undefined, send:Sen
     try { valid = await verifyCallback(url,id,secret,send); } catch { /* fail closed */ }
     if (!valid) throw new McpError(-32015, "CallbackEndpointError", { reason:"challenge_failed" });
     const expires = new Date(Date.now() + Math.min(ttl,86400000)).toISOString();
-    await db(photo ? "photo_subscribe" : automatic ? "subscribe_automatic" : "subscribe", { owner_id:owner,id,url:url.href,secret,expires_at:expires,...binding,
+    await db(automatic ? "subscribe_automatic" : scoped + "subscribe", { owner_id:owner,id,url:url.href,secret,expires_at:expires,...binding,
       ...(details ? { share_items:true } : {}) });
     return { id,refreshBefore:expires,cursor:null,truncated:false };
   }
@@ -131,22 +132,24 @@ export function createEvents(db:Rpc, dispatchSecret:string | undefined, send:Sen
       return new Response(null,{status:401});
     const body = await req.json().catch(() => null);
     if (!dict(body) || Object.keys(body).length !== 1) return new Response(null,{status:400});
-    const photo = "photo_delivery_id" in body;
-    const delivery_id = photo ? body.photo_delivery_id : body.delivery_id;
+    const prefix = "work_delivery_id" in body ? "work_" : "photo_delivery_id" in body ? "photo_" : "";
+    const delivery_id = body[prefix + "delivery_id"];
     if (typeof delivery_id !== "string" || !uuid.test(delivery_id)) return new Response(null,{status:400});
-    const row = await db(photo ? "photo_claim" : "claim", { delivery_id });
+    const row = await db(prefix + "claim", { delivery_id });
     if (row === null) return new Response(null,{status:204});
     let status:number | null = null;
     try {
       if (!dict(row) || row.delivery_id !== delivery_id || typeof row.subscription_id !== "string" ||
           typeof row.finished_at !== "string" || !Number.isFinite(Date.parse(row.finished_at)))
         throw Error("Invalid completion");
-      const data = photo ? photoSummary(row) : habitSummary(row);
-      const message = { eventId:delivery_id,name:photo ? photoEvent.name : eventName,timestamp:row.finished_at,data,cursor:null };
-      const result = await send(checkedUrl(row.url),signedPost(message,delivery_id,row.subscription_id,row.secret));
+      const data = prefix === "work_" ? workSummary(row) : prefix === "photo_" ? photoSummary(row) : habitSummary(row);
+      const name = prefix === "work_" ? workEvent.name : prefix === "photo_" ? photoEvent.name : eventName;
+      const eventId = "work_id" in data ? data.work_id : delivery_id;
+      const message = { eventId,name,timestamp:row.finished_at,data,cursor:null };
+      const result = await send(checkedUrl(row.url),signedPost(message,eventId,row.subscription_id,row.secret));
       status = result.status;
-    } catch { /* Timeouts and other uncertain outcomes consume the single claim. */ }
-    await db(photo ? "photo_ack" : "ack", {delivery_id,http_status:status});
+    } catch { /* Work retries keep the same event ID. Legacy events consume one claim. */ }
+    await db(prefix + "ack", {delivery_id,http_status:status});
     return new Response(null,{status:status !== null && status >= 200 && status < 300 ? 204 : 502});
   }
   return { handle, deliver };

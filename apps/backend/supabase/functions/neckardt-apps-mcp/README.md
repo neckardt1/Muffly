@@ -30,6 +30,11 @@ It uses a separate session-bound subscription. A finalized batch sends an opaque
 finish time and counts of shortlisted frames, keeper recommendations and alternatives.
 No image, filename or download URL is delivered. Acknowledgement records HTTP acceptance.
 
+The [private work event](apps/muffly/events.ts), `muffly.work.ready`, takes empty arguments.
+It sends `{work_id, kind, reference, created_at}`. The stable event ID is the work ID.
+A new destination or session catches up unresolved work even after HTTP acceptance. Handling a callback and
+resolving the underlying decision are separate operations. See [private screens and work](../../../docs/experiences.md).
+
 ## Adding a feature
 
 For Habit Practice, put UI changes in the [frontend](../../../../web/src/apps/habit-practice/),

@@ -88,11 +88,16 @@ test("the suite MCP resource requires a signed grant for its own audience and OA
     const emitted = [];
     let subscribed;
     let pending = true;
-    let photo, sent = false;
+    let photo, work, sent = false;
+    const workId=randomUUID();
     const batch = randomUUID();
     const events = createEvents(async (action, payload) => {
       requests.push([action,payload]);
       if (action === "subscribe" || action === "subscribe_automatic") subscribed = payload;
+      if (action === "work_subscribe") work = payload;
+      if (action === "work_claim") return {delivery_id:payload.delivery_id,url,secret,subscription_id:work.id,
+        work_id:workId,reference:batch,kind:"photo.previews.ready",finished_at:"2026-12-26T00:00:00Z",
+        owner_id:claims.sub,image:"private",answer:"private"};
       if (action === "photo_subscribe") photo = payload;
       if (action === "photo_claim") {
         if (sent) return null;
@@ -126,7 +131,7 @@ test("the suite MCP resource requires a signed grant for its own audience and OA
     assert.deepEqual((await call("initialize",{protocolVersion:"2025-11-25",capabilities:{},
       clientInfo:{name:"fixture",version:"1"}})).result.capabilities.events,{});
     assert.ok((await call("server/discover",{})).result.capabilities.events);
-    const [definition,camera] = (await call("events/list", {})).result.events;
+    const [definition,camera,followup] = (await call("events/list", {})).result.events;
     assert.equal(camera.name,"photo.batch.ready");
     assert.deepEqual(camera.inputSchema.properties,{});
     assert.equal(definition.name, name);
@@ -199,6 +204,25 @@ test("the suite MCP resource requires a signed grant for its own audience and OA
     assert.deepEqual(requests.filter(([name])=>name==="photo_ack"),[["photo_ack",{delivery_id:deliveryId,http_status:200}]]);
     assert.deepEqual((await call("events/unsubscribe",cameraParams,auth)).result,{});
     assert.equal(requests.at(-1)[0],"photo_unsubscribe");
+
+    assert.equal(followup.name,"muffly.work.ready");
+    const opts = {...params,name:followup.name};
+    assert.ok((await call("events/subscribe",opts,pilot)).error);
+    assert.ok((await call("events/subscribe",{...opts,arguments:{automatic:true}},auth)).error);
+    assert.equal((await call("events/subscribe",opts,auth)).result.id,work.id);
+    assert.notEqual(work.id,photo.id);
+    assert.deepEqual([work.client_id,work.session_id,work.owner_id],[clientId,claims.session_id,claims.sub]);
+    const wake = key => serve(new Request(endpoint+"/deliver",{method:"POST",
+      headers:{Authorization:"Bearer "+key,"Content-Type":"application/json"},
+      body:JSON.stringify({work_delivery_id:randomUUID()})}));
+    assert.equal((await wake(auth)).status,401);
+    assert.equal((await wake(dispatch)).status,204);
+    assert.equal((await wake(dispatch)).status,204);
+    assert.deepEqual(emitted.slice(2),Array(2).fill({eventId:workId,name:followup.name,
+      timestamp:"2026-12-26T00:00:00Z",cursor:null,data:{
+        work_id:workId,kind:"photo.previews.ready",reference:batch,created_at:"2026-12-26T00:00:00Z"}}));
+    assert.deepEqual((await call("events/unsubscribe",opts,auth)).result,{});
+    assert.equal(requests.at(-1)[0],"work_unsubscribe");
   });
 
 });
