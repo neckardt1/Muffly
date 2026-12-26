@@ -39,8 +39,8 @@ struct WakePlan: Codable, Equatable {
     }
 }
 
-// One local alarm per signed-in account. Keep the cleanup receipt even after
-// the alarm has fired, until both HomeKit resources are gone.
+// One sunrise receipt per account; its alarm ID links to the device sound.
+// Preserve the receipt even after the alarm fires, until HomeKit cleanup.
 struct WakeReceipt: Codable {
     var alarm = UUID()
     var plan: WakePlan?
