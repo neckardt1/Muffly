@@ -19,8 +19,8 @@ struct PhotoAccountView: View {
             Form {
                 if photoContext {
                     Section("Private photo uploads") {
-                        Text("Codex uses small previews to shortlist photos worth editing. Only those RAWs, including maybes, upload with their metadata.")
-                        Text("Codex judges the finished darktable edits. Automatic picks go to Photos. The rest are skipped or saved on this iPhone for your review.")
+                        Text("Dot compares small previews across each import. Only the RAWs chosen for editing upload with their metadata.")
+                        Text("Dot reviews the finished edits. Automatic picks go to Photos. You can inspect other suggestions on this iPhone.")
                     }
                 }
                 if photoContext && account.userID == nil && FileManager.default.fileExists(
@@ -36,6 +36,9 @@ struct PhotoAccountView: View {
                         Button("Sign out on this iPhone", role: .destructive) { submit() }
                     } footer: {
                         Text("Your private data, downloads and saved work stay associated with this account.")
+                        if PushDevice.configured {
+                            Text("If you sign out offline, sign back in with this account when online to finish removing remote alerts.")
+                        }
                     }
                 } else {
                     Section("Use your Muffly account") {
@@ -108,8 +111,11 @@ private struct NotificationPermissionSection: View {
         Section("Notifications") {
             if let status {
                 LabeledContent("Permission", value: description(for: status))
-                Text("This iPhone can alert you once per import when photos are ready for your review. If iOS pauses Muffly or you force quit, reopen the app to finish.")
+                Text("Dot can send alerts about new messages and photo reviews. Reopen Muffly to finish if iOS pauses an import.")
                 if PushDevice.configured {
+                    if PushDevice.shared.syncPending(for: account.userID) {
+                        Text("Server sync pending. Previous alerts may still arrive.")
+                    }
                     Text("Remote delivery also needs Muffly’s notification service. Registration alone doesn’t verify delivery.")
                 }
                 if !PushDevice.configured {

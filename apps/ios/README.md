@@ -34,8 +34,8 @@ Test from Messages or Dot on a freshly installed signed build, first cold and th
 1. Sign in with an existing Neckardt Apps email and password. Signing in allows private preview and finalist uploads. The phone keeps the session in Keychain. Use the account button to sign out.
 2. On the Sony α7C, turn off **Ctrl w/ Smartphone** and **PC Remote**. Choose **Mass Storage** under **Setup → USB Connection**. Shoot RAW or RAW + JPEG. Use a USB-C data cable, power on the camera and unlock the iPhone.
 3. If the card mounts in Files, choose **Import a folder → Browse → Locations** and select **DCIM**. Muffly remembers DCIM or a folder inside it for this account. Another folder works for one import. If the camera doesn't mount in Files, try MTP for direct discovery through ImageCaptureCore.
-4. Allow camera and add-only Photos access when prompted. Keep Muffly open and the camera connected until **Safe to unplug**. Muffly copies every new RAW and makes a small preview before contacting the server. Leave room on the phone for those files and keep the card as your backup.
-5. Wait for **You can switch apps**. iOS handles file uploads in the background. Codex shortlists promising frames from previews. The server develops all shortlisted originals, including maybes. Reopen Muffly to finish if iOS pauses work or needs permission.
+4. Allow camera and add-only Photos access when prompted. Keep Muffly open and the camera connected until **Safe to unplug**. Muffly verifies local copies and prepares previews. Earlier bursts can upload as copying continues. Leave room on the phone for those files and keep the card as your backup.
+5. Wait for **You can switch apps**. iOS handles file uploads in the background. Dot compares previews across the import and selects frames. The server develops all shortlisted originals, including maybes. Reopen Muffly to finish if iOS pauses work or needs permission.
 6. Look under **Recently Saved** in Photos for the automatic picks. Edits retain the original capture date. **Review suggestions** lets you choose the rest.
 
 On later imports, connect the camera and open Muffly in either order. With Camera import open, Muffly checks its remembered folder every two seconds between copies, including while earlier batches process. The Camera row shows direct USB discovery or folder availability in Files. Wait for **Safe to unplug** for each new batch. Reconnecting the same source skips shots already imported or queued. Use **Reconnect folder** to renew a grant, or **? → Forget folder** to return to direct USB discovery.
@@ -48,16 +48,16 @@ The [photo API](../backend/photos/README.md) handles selection and editing. The 
 
 - The manifest contains an opaque job ID and ordered RAW formats. Filenames, folder paths and capture dates stay on the phone.
 - The phone creates upright JPEG previews up to 1024 pixels and 2 MiB using camera thumbnails, companions or embedded previews. Camera metadata is stripped. Without a usable preview, include the matching JPEG.
-- Only shortlisted RAWs upload to private storage with their metadata (50 MiB per RAW). The server runs darktable. Codex judges a stripped image made from the finished export and chooses save, review or reject. Editing maybes increases uploads, processing time and temporary storage. There is no local RAW development path.
+- Only shortlisted RAWs upload to private storage with their metadata (50 MiB per RAW). The server runs darktable. Dot compares the edited results together and chooses what to save, offer or reject. Editing maybes increases uploads, processing time and temporary storage. There is no local RAW development path.
 - The phone downloads and checks the returned JPEG. After PhotoKit confirms the save and the local history is updated, Muffly acknowledges it for server cleanup. Rejections and cancellations also trigger cleanup. Camera files stay untouched.
 
 ## Reviewing suggestions
 
-Codex scores finished edits out of ten and decides which to save, suggest or skip. The score orders the review list. It does not determine the decision. Automatic saves go to Photos. Tap **Review suggestions** as soon as a finished edit appears, even if other batches are still copying or processing. Tap a thumbnail for the full JPEG, pinch or double-tap to zoom, and swipe between photos when zoomed out. **Keep** adds the full edited JPEG to Photos with the original capture date, even offline. **Dismiss** removes the working copy from Muffly. Neither action starts another edit.
+Dot can highlight alternatives. Other suggestions appear in descending score order. Automatic saves go to Photos. Tap **Review suggestions** as soon as a finished edit appears, even if other batches are still copying or processing. Tap a thumbnail for the full JPEG, pinch or double-tap to zoom, and swipe between photos when zoomed out. **Keep** adds the full edited JPEG to Photos with the original capture date, even offline. **Dismiss** removes the working copy from Muffly. Neither action starts another edit.
 
-Review files live on this iPhone under the signed-in account. The phone records the finished JPEG and preview before it acknowledges delivery, so the server can clear the files. A failed Photos save leaves the suggestion available to retry. Camera originals stay untouched.
+The importing phone stores review files under the signed-in account. A choice made on the web stays pending until the phone confirms it. The server retains review JPEGs until that decision. Private inspection sheets are kept during curation and expire after seven days from creation once curation finishes. If a save was interrupted, check Photos and use **Already in Photos** to confirm an existing save without duplicating it.
 
-New imports use `photo_begin_shortlist`. Earlier single-pick and ranked jobs finish under their original rules. Previous unedited suggestions remain marked **Preview only**. **Keep & edit** uploads that RAW only when chosen and may require reconnecting the original card.
+New imports use `photo_begin_directed`. Earlier single-pick and ranked jobs finish under their original rules. Previous unedited suggestions remain marked **Preview only**. **Keep & edit** uploads that RAW only when chosen and may require reconnecting the original card.
 
 ## Progress and recovery
 
@@ -108,9 +108,13 @@ A request never edits the card or its schedule. Custom sets and browsing stay in
 
 Open **Apps** to read a message from Dot or mark it read. The Apps badge includes unread messages and app badges. Tapping a notification opens its target for the same account. Delivery alone leaves it unread.
 
-**Account → Device settings & sign out → Enable notifications** allows local alerts. **Account → Dot alerts and app icon badges** controls these separately from photo alerts. Muffly schedules published alerts for up to seven days ahead on this iPhone. Updates and cancellations take effect when the phone syncs. If Muffly is suspended, open it to fetch newer alerts.
+**Account → Device settings & sign out → Enable notifications** allows alerts. **Account → Dot alerts and app icon badges** controls Dot delivery separately from photo alerts on this iPhone.
 
-The local **Photo picks ready** alert works independently of APNs. Enable it under **Account → Device settings & sign out → Enable notifications**. The importing iPhone posts one alert when a batch finishes with new optional edits still awaiting review. Later batches can keep processing. Tap to open those suggestions under the same account. Automatic-only imports, samples, and retries of an already announced batch stay quiet. No photo or filename goes into the alert.
+The default build schedules local Dot alerts up to seven days ahead. Updates and cancellations take effect when the phone syncs. If Muffly is suspended, open it to fetch newer alerts.
+
+Push-enabled builds retire scheduled local Dot alerts and register this device’s preference with the server. APNs carries a generic message, badge count and notice ID. Tapping needs a connection to look up the destination in the signed-in account’s due, unread alerts. An unavailable message stays closed. A pending server update means generic alerts can still arrive. Reopen Muffly while connected to sync a mute. After offline sign-out, the phone retries removal the next time the same account signs in.
+
+The local **Photo picks ready** alert works independently of APNs. Enable it under **Account → Device settings & sign out → Enable notifications**. For earlier imports the iPhone posts one alert when a batch finishes with optional edits still awaiting review. Dot decides whether to send an alert for new directed imports. Later batches can keep processing. Tap to open those suggestions under the same account. Automatic-only imports, samples, and retries of an already announced batch stay quiet. No photo or filename goes into the alert.
 
 Muffly needs runtime on that iPhone to fetch and store the finished edits. If iOS suspends work or you force quit, you may need to reopen Muffly to finish and receive the alert.
 

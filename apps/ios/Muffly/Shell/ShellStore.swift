@@ -93,12 +93,14 @@ final class ShellStore {
         guard let owner = account.userID else { return }
         DotAlerts.allow(enabled, for: owner)
         alertsEnabled = enabled
+        PushDevice.shared.syncAlerts(for: owner)
+        if !enabled { Task { await DotAlerts.dismissDelivered(for: owner, account: account) } }
         Task { await refresh(account) }
     }
 }
 
 @MainActor
-private enum DotAlerts {
+enum DotAlerts {
     static func enabled(_ owner: UUID) -> Bool {
         !UserDefaults.standard.bool(forKey: "dot.mute." + owner.uuidString)
     }
@@ -115,16 +117,44 @@ private enum DotAlerts {
         center.removeDeliveredNotifications(withIdentifiers: names)
     }
 
-    static func clear(_ owner: UUID) {
+    static func cancelLocal(_ owner: UUID) {
         let ids = UserDefaults.standard.stringArray(forKey: "dot.issued." + owner.uuidString) ?? []
         remove(Set(ids), owner)
+    }
+
+    static func clear(_ owner: UUID) {
+        cancelLocal(owner)
         UNUserNotificationCenter.current().setBadgeCount(0) { _ in }
+    }
+
+    // APNs delivery identifiers are assigned by iOS. Muting must clear
+    // existing Dot banners even if the directory can't refresh.
+    static func dismissDelivered(for owner: UUID, account: PhotoAccount) async {
+        let center = UNUserNotificationCenter.current()
+        let delivered = await center.deliveredNotifications()
+        guard account.userID == owner, !enabled(owner) else { return }
+        center.removeDeliveredNotifications(withIdentifiers: delivered.compactMap {
+            let info = $0.request.content.userInfo
+            return info["muffly"] as? String == "dot" || info["dotOwner"] as? String == owner.uuidString
+                ? $0.request.identifier : nil
+        })
     }
 
     static func sync(_ catalog: ShellCatalog, owner: UUID, current: () -> Bool) async {
         let center = UNUserNotificationCenter.current()
         let settings = await center.notificationSettings()
         let pending = await center.pendingNotificationRequests()
+        if PushDevice.configured {
+            let delivered = await center.deliveredNotifications()
+            guard current() else { return }
+            center.removePendingNotificationRequests(withIdentifiers: pending.map(\.identifier).filter { $0.hasPrefix("dot.") })
+            center.removeDeliveredNotifications(withIdentifiers: delivered.compactMap {
+                let info = $0.request.content.userInfo
+                guard info["muffly"] as? String == "dot",
+                      let raw = info["dotNotice"] as? String, let id = UUID(uuidString: raw) else { return nil }
+                return enabled(owner) && catalog.alertDestination(id, at: .now) != nil ? nil : $0.request.identifier
+            })
+        }
         guard current() else { return }
         guard enabled(owner), [.authorized, .provisional, .ephemeral].contains(settings.authorizationStatus) else {
             clear(owner)
@@ -132,6 +162,7 @@ private enum DotAlerts {
         }
         let now = Date.now
         center.setBadgeCount(catalog.badge(at: now)) { _ in }
+        guard !PushDevice.configured else { return }
         let key = "dot.issued." + owner.uuidString
         var issued = Set(UserDefaults.standard.stringArray(forKey: key) ?? [])
         let active = Set(catalog.notifications.filter(\.alert).map { $0.id.uuidString })

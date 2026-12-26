@@ -10,12 +10,22 @@ test('provider signs, reuses its token and handles delivery receipts',async () =
   const [head,claims,signature]=token().split('.');
   assert.equal(token(),[head,claims,signature].join('.'));
   assert(verify('sha256',Buffer.from(head+'.'+claims),{key:publicKey,dsaEncoding:'ieee-p1363'},Buffer.from(signature,'base64url')));
-  for (const kind of ['photos','habits']) for (const status of [200,410,500]) {
-    const row={sandbox:kind==='photos',kind,token:'f'.repeat(64),stamp:'stamp',installation:'id',seen:'time'};
+  for (const kind of ['photos','habits','dot']) for (const status of [200,410,500]) {
+    const row={sandbox:kind==='photos',kind,token:'f'.repeat(64),stamp:'634509d8-f624-4c8d-b8dc-96a947d5404b',
+      installation:'634509d8-f624-4c8d-b8dc-96a947d5404c',binding:'stable',seen:'time',badge:7,
+      owner_id:'private actor',title:'private title',target:'private link'};
     const request=new EventEmitter();
     request.end = data => {
       assert.equal(JSON.parse(data).muffly,kind);
       assert(!data.includes(row.token));
+      if (kind==='dot') assert.deepEqual(JSON.parse(data),{
+        aps:{alert:{title:'Muffly',body:'You have a new message.'},sound:'default',badge:7},
+        muffly:'dot',dotNotice:row.stamp
+      });
+      else assert.deepEqual(JSON.parse(data),{
+        aps:{alert:{title:'Muffly',body:kind==='photos'?'Your photo edits are ready.':'Habit practice is ready.'},
+          sound:'default'},muffly:kind,device:row.installation
+      });
       request.emit('response',{':status':status});
       request.emit('end');
     };
@@ -24,14 +34,17 @@ test('provider signs, reuses its token and handles delivery receipts',async () =
       return Object.assign(new EventEmitter(),{setTimeout(){},close(){},request(headers){
         assert.equal(headers['apns-topic'],'com.neckardt.Muffly');
         assert.equal(headers[':path'],'/3/device/'+row.token);
+        assert.equal(headers['apns-collapse-id'],kind==='dot' ? row.stamp : kind);
+        if (kind==='dot') assert.equal(headers['apns-expiration'],'0');
         return request;
       }});
     };
     const send=deliver(row,token(),mock);
     if(status===500) {await assert.rejects(send); continue;}
     const sql=acknowledge(row,await send);
-    assert(sql.includes("and seen='time'"));
+    if (kind==='dot' && status===200) assert(sql.includes("and binding='stable'") && !sql.includes('seen='));
+    else assert(sql.includes("and seen='time'"));
     assert(!sql.includes(row.token));
-    assert(sql.startsWith(status===410?'delete':'update'));
+    assert(sql.startsWith(status===410?'delete':kind==='dot'?'insert':'update'));
   }
 });
