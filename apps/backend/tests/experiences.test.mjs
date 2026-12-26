@@ -100,6 +100,53 @@ test("replaceable Home, durable work, account isolation, notification timing and
   assert.equal((await sql("select * from muffly_private.work where resolved_at is null")).length,1);
 });
 
+test("operator replies bind the exact event to its owner's live state, including lost replies", async t => {
+  const {a,b,sql,asUser,rpc} = await fixture(t);
+  const first=randomUUID(), second=randomUUID();
+  for (const owner of [a,b]) {
+    await sql(`insert into muffly_private.apps(owner_id,id,title,html,wake_on)
+      values($1,'example','Example','<main></main>','{note}')`,owner);
+    const {revision} = await rpc(owner,"screen","example");
+    await rpc(owner,"outcome","example",revision,"note",{text:owner===a?"first":"private"},first);
+    if (owner===a) await rpc(owner,"outcome","example",revision,"note",{text:"second"},second);
+  }
+  await sql("select muffly_private.wake($1,'photo.edits.ready',$2)",a,first);
+  const work = async (owner,ref,kind="experience.outcome") => (await sql(
+    "select id from muffly_private.work where owner_id=$1 and reference=$2 and kind=$3",owner,ref,kind))[0].id;
+  const one=await work(a,first), two=await work(a,second), other=await work(b,first);
+  const photo=await work(a,first,"photo.edits.ready");
+  const read = async (owner,id) => (await sql("select muffly_private.read_outcome($1,$2) v",owner,id))[0].v;
+  const reply = async (owner,id,patch) => (await sql("select muffly_private.reply($1,$2,$3) v",owner,id,JSON.stringify(patch)))[0].v;
+  assert.deepEqual(await read(a,one),{app:"example",kind:"note",detail:{text:"first"},reference:first,
+    resolved_at:null,reply:null});
+  for (const id of [other,photo,first]) {
+    assert.equal(await read(a,id),null);
+    await assert.rejects(reply(a,id,{feedback:"wrong"}),{code:"PT409"});
+  }
+  await assert.rejects(asUser(a,"select muffly_private.read_outcome($1,$2)",[a,one]),{code:"42501"});
+  await assert.rejects(asUser(a,"select muffly_private.reply($1,$2,'{}')",[a,one]),{code:"42501"});
+  await assert.rejects(reply(a,one,[]),{code:"22023"});
+  await assert.rejects(reply(a,one,{feedback:"x".repeat(1048576)}),{code:"23514"});
+  assert.equal((await read(a,one)).resolved_at,null,"failed state write rolls back resolution");
+  const {revision}=await rpc(a,"screen","example");
+  await rpc(a,"save","example",revision,{draft:"typed since read"},randomUUID());
+  assert.equal(await reply(a,one,{feedback:"first reply"}),true);
+  const receipt=await read(a,one);
+  assert.ok(receipt.resolved_at);
+  assert.deepEqual(receipt.reply,{feedback:"first reply"});
+  assert.equal((await read(a,two)).resolved_at,null);
+  assert.equal((await read(b,other)).resolved_at,null);
+  assert.deepEqual((await rpc(b,"screen","example")).state,{});
+  assert.equal((await sql("select resolved_at from muffly_private.work where id=$1",photo))[0].resolved_at,null);
+  await sql("update muffly_private.apps set html='<p>Revised</p>' where owner_id=$1",a);
+  assert.equal(await reply(a,two,{feedback:"later reply"}),true);
+  assert.equal(await reply(a,one,{feedback:"first reply"}),false);
+  await assert.rejects(reply(a,one,{feedback:"conflicting retry"}),{code:"PT409"});
+  assert.deepEqual((await rpc(a,"screen","example")).state,{draft:"typed since read",feedback:"later reply"});
+  assert.equal(await reply(b,other,{feedback:"no prior state"}),true);
+  assert.deepEqual((await rpc(b,"screen","example")).state,{feedback:"no prior state"});
+});
+
 test("missed work, interrupted claims, reconnect, duplicate stages, revoked connections and completed work", async t => {
   const {a,b,sql,asUser} = await fixture(t);
   const client=randomUUID(),session=randomUUID(),batch=randomUUID();
