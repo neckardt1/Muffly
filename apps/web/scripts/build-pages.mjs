@@ -28,12 +28,16 @@ if (env.VITE_CANARY_USER_DIGEST && !sha256Hex.test(env.VITE_CANARY_USER_DIGEST))
 await mkdir(out);
 execFileSync(process.execPath, [vite, "build", "--emptyOutDir", "--outDir", out], { cwd: webRoot, stdio: "inherit", env });
 await copyFile(join(webRoot, "404.html"), join(out, "404.html"));
+// A direct universal link can enter here before any client-side router is running.
+await mkdir(join(out, "experience"));
+const entry = await readFile(join(out, "index.html"), "utf8");
+await writeFile(join(out, "experience/index.html"), entry.replaceAll('"./', '"../'));
 console.log("Built the apps SPA, GitHub Pages fallback, and OAuth consent page.");
 
 // Claim only Muffly screens. Keep auth callbacks and fragment links in the browser.
 if (prefix) {
   const paths = ["/", "/index.html", "/sites", "/sites/*", "/profile", "/profile/", "/settings/sharing", "/settings/sharing/"];
-  for (const path of ["/apps", "/tasks", "/recall", "/audiobooks", "/nounly", "/photos", "/photos/review", "/photos/activity", "/alarm"]) {
+  for (const path of ["/apps", "/experience", "/tasks", "/recall", "/audiobooks", "/nounly", "/photos", "/photos/review", "/photos/activity", "/alarm"]) {
     paths.push(path, path + "/", path + "/index.html");
   }
   const details = [{

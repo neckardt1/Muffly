@@ -9,7 +9,7 @@ import urllib.request
 from uuid import uuid4
 
 import editorial
-from develop import select, develop, judge
+from develop import select, develop, judge, sandbox
 from metrics import attempt, failure, timed
 
 MAX_JOBS = 3
@@ -82,16 +82,28 @@ def process(job, folder):
             update("stage='rejected',detail=null" if pick==-1 else
                    f"stage='need_raw',pick={pick},detail=null",True)
         elif job['stage']=='developing':
-            dest = prefix+'result.jpg'
-            if dest not in paths():
+            dest = job.get('result') or prefix+'result.jpg'
+            objects = paths()
+            if dest not in objects:
                 progress('Reading RAW')
                 raw = Path(job['raw']).name
                 download_file(job['raw'], folder/raw, 'raw_download')
-                jpeg = develop(folder,raw,progress)
+                jpeg = (develop(folder,raw,progress) if job.get('direction') is None else
+                        develop(folder,raw,progress,job['direction']))
                 progress('Uploading JPEG')
                 with timed('jpeg_upload', bytes=jpeg.stat().st_size):
                     storage(job,dest,'POST',jpeg.read_bytes())
             if job.get('batch_edit'):
+                if job.get('direction') is not None and job['review'] not in objects:
+                    # Stripped, bounded alternative for a web review. Never send the
+                    # full-resolution original, EXIF or temporary credentials to a screen.
+                    if dest in objects:
+                        download_file(dest, folder/'result.jpg', 'jpeg_recovery')
+                    progress('Preparing review JPEG')
+                    subprocess.run(sandbox(folder)+['convert','-define','jpeg:size=1440x1440',
+                        'jpeg:result.jpg[0]','-auto-orient','-thumbnail','1200x1200>',
+                        '-strip','-quality','86','review.jpg'],check=True,capture_output=True,timeout=45)
+                    storage(job,job['review'],'POST',(folder/'review.jpg').read_bytes())
                 update("rendered=true,detail='Waiting for the batch comparison'",True)
             elif job.get('shortlist'):
                 progress('Choosing from the finished edit')
@@ -105,10 +117,11 @@ def process(job, folder):
             else:
                 update("stage='ready',detail=null",True)
         else:
-            objects = paths()
+            keep = {job['result'],job['review']} if job['stage']=='ready' else set()
+            objects = list(set(paths()) - keep)
             if objects:
                 storage(job,'','DELETE',json.dumps(dict(prefixes=objects)).encode())
-                if paths():
+                if set(paths()) - keep:
                     raise RuntimeError('Cleanup incomplete')
             update('cleaned=true',True)
     except InterruptedError:
@@ -169,5 +182,5 @@ def configure_database():
 if __name__ == '__main__':
     os.umask(0o077)
     configure_database()
-    editorial.expire()
+    editorial.expire(db)
     drain()

@@ -222,7 +222,7 @@ with tempfile.TemporaryDirectory() as folder:
   };
   const cleanJob = async () => {
     const clean=await claim();
-    assert.ok(["ranked","rejected","saved"].includes(clean.stage));
+    assert.ok(["ranked","rejected","saved","cancelled"].includes(clean.stage));
     await worker(clean.ticket,"delete from storage.objects");
     await db.query("update photos.jobs set cleaned=true,ticket=null,until_at=null where ticket=$1",[clean.ticket]);
   };
@@ -414,6 +414,242 @@ with tempfile.TemporaryDirectory() as folder:
     await cleanJob();
     assert.equal(await claim(),undefined);
     assert.equal(await nextBatch(),undefined);
+  });
+  await t.test("Dot inspects the exact batch twice, can re-edit, and receives real owner-scoped outcomes",async()=>{
+    const batchSQL = await readFile(new URL("../photos/batch.sql",import.meta.url),"utf8");
+    const next = async ()=>(await db.query(batchSQL)).rows[0]?.json_build_object;
+    const python = (code,data)=>execFileSync("python3",["-B","-c",code],
+      {cwd:new URL("../photos/",import.meta.url),encoding:"utf8",input:JSON.stringify(data)});
+    const handoff=async job=> {
+      assert.equal(job.directed,true);
+      const sql = python(`
+import json,tempfile,sys
+from pathlib import Path
+import editorial
+job=json.load(sys.stdin)
+def catalog(folder,entries,storage):
+    (folder/'sheet-0001.jpg').write_bytes(b'synthetic')
+    for n,_,path in entries:
+        assert 'preview' in path if job['phase']=='previews' else 'result' in path
+        (folder/f'{n}.jpg').write_bytes(b'synthetic')
+    return ['sheet-0001.jpg']
+editorial.catalog=catalog
+editorial.choose=lambda *_: sys.exit('unrequested model call')
+with tempfile.TemporaryDirectory() as tmp:
+    root=Path(tmp)
+    editorial.CATALOGS=root/'catalog'
+    assert editorial.process(job,root,None,lambda s:print(s) or 't') is None
+    assert any(editorial.directory(job['owner'],job['batch']).glob('*.jpg'))
+`,job);
+      assert.equal((await db.query(sql)).rows[0].catalog_ready,true);
+    };
+    const direct=async (job,action,picks,user=a)=>db.query(python(`
+import curate,sys,json
+from uuid import UUID
+job,action,picks,owner=json.load(sys.stdin)
+curate.db=print
+curate.apply(owner,UUID(job['batch']),UUID(job['ticket']),action,picks)
+`,[job,action,picks,user]));
+    const card=randomUUID(),other=randomUUID(),left=randomUUID(),right=randomUUID();
+    const begin=async(job,group,part,count=2)=>{
+      id=job;
+      assert.equal((await rpc(a,"begin_directed",formats,group,part,count)).directed,true);
+      for (const index of [0,1]) await put(a,"preview/"+index+".jpg");
+    };
+    const open=async()=> (await db.query("select kind from muffly_private.work where reference=$1 and owner_id=$2 and resolved_at is null",
+      [card,a])).rows.map(row=>row.kind);
+    await begin(left,card,0);
+    assert.equal(await next(),undefined);
+    await begin(right,card,1);
+    const before=await next();
+    await assert.rejects(run(a,"select photos.catalog_ready($1)",[before.ticket]),/permission/);
+    assert.equal((await db.query("select photos.finish_batch($1,'[]')",[before.ticket])).rows[0].finish_batch,false);
+    await handoff(before);
+    assert.deepEqual(await open(),["photo.previews.ready"]);
+    assert.equal((await rpc(a,"status")).waiting,"previews_ready");
+    assert.equal((await db.query("select photos.catalog_ready($1)",[before.ticket])).rows[0].catalog_ready,false);
+    await db.query("update photos.batches set waiting_since=now()-interval '3 weeks' where id=$1",[card]);
+    assert.equal(await claim(),undefined);
+    assert.equal(await next(),undefined);
+    await assert.rejects(rpc(a,"keep",0),/unavailable/);
+    for(const picks of [[{frame:5}],[{frame:1},{frame:1}],[{frame:1,ev:100}],[{frame:1,command:"bad"}]])
+      await assert.rejects(direct(before,"select",picks),/Invalid|unavailable/);
+    await assert.rejects(direct(before,"select",[],b),/unavailable/);
+    await assert.rejects(direct(before,"final",[]),/unavailable/);
+    await begin(randomUUID(),other,0,1);
+    const independent=await next();
+    assert.equal(independent.batch,other);
+    await handoff(independent);
+    await direct(independent,"select",[]);
+    await cleanJob();
+    assert.deepEqual(await open(),["photo.previews.ready"]);
+
+    // Similar frames 1 and 3 span bursts. Frame 4 is a distinct expression.
+    const selected=[{frame:1,ev:-0.2},{frame:3,vibrance:12},{frame:4,delegate:"Keep the evening's warmth."}];
+    await direct(before,"select",selected);
+    await direct(before,"select",selected);
+    await assert.rejects(direct(before,"select",selected,b),/unavailable/);
+    await assert.rejects(run(a,"select * from photos.commands"),/permission/);
+    await assert.rejects(direct(before,"select",[]),/unavailable/);
+    assert.deepEqual(await open(),[]);
+    await cleanJob(); await cleanJob();
+    const frames=[];
+    const render=async (edit,edition=0)=>{
+      const suffix=edition ? "-"+edition : "";
+      assert.equal(edit.result,edit.prefix+"result"+suffix+".jpg");
+      assert.equal(edit.review,edit.prefix+"review"+suffix+".jpg");
+      const sql=python(`
+import worker,develop,sys,tempfile,json
+from pathlib import Path
+job=json.load(sys.stdin)
+def db(sql):
+    if sql.startswith('select'): return '[]'
+    print(sql+';')
+    return '1'
+uploads=[]
+def storage(job,path,method='GET',data=None):
+    if method=='POST': uploads.append(path)
+    return b'input'
+def render(folder,raw,name,settings,full=False):
+    if full:
+        d=job['direction']
+        assert settings==((1,5) if d.get('delegate') else (d.get('ev',0),d.get('vibrance',0)))
+    (folder/name).write_bytes(b'synthetic output')
+def ask(folder,pictures,prompt,*args):
+    assert job['direction']['delegate'] in prompt
+    return dict(ev=1,vibrance=5)
+worker.db,worker.storage,develop.render,develop.ask=db,storage,render,ask
+worker.sandbox=lambda folder:[folder]
+def convert(args,**kwargs):
+    assert '-strip' in args
+    (args[0]/args[-1]).write_bytes(b'synthetic preview')
+worker.subprocess.run=convert
+with tempfile.TemporaryDirectory() as tmp:
+    assert worker.process(job,Path(tmp)) is None
+    assert uploads==[job['result'],job['review']]
+`,edit);
+      for (const path of [edit.result,edit.review]) await worker(edit.ticket,insert,[path]);
+      await db.exec(sql);
+    };
+    for(const parent of [left,right]) {
+      id=parent;
+      const result=await rpc(a,"status");
+      assert.deepEqual(result.choices.map(c=>c.pick),parent===left?[0]:[0,1]);
+      for(const choice of result.choices){
+        id=parent;
+        const child=await rpc(a,"keep",choice.pick);
+        id=choice.job;
+        frames.push(id);
+        await put(a,child.raw.split(id+"/")[1]);
+        await render(await claim());
+        assert.equal((await rpc(a,"status")).stage,"developing");
+        assert.deepEqual(await run(a,read),[]);
+      }
+    }
+    const edits=await next();
+    await handoff(edits);
+    assert.deepEqual(await open(),["photo.edits.ready"]);
+    assert.equal(await next(),undefined);
+    assert.equal(await claim(),undefined);
+    await assert.rejects(direct(edits,"reedit",[{frame:2}]),/unavailable/);
+    await direct(edits,"reedit",[{frame:4,ev:0.3}]);
+    await direct(edits,"reedit",[{ev:0.3,frame:4}]); // same canonical JSON, no duplicate export
+    await assert.rejects(direct(edits,"reedit",[{frame:4,ev:0.4}]),/unavailable/);
+    assert.deepEqual(await open(),[]);
+    assert.equal(await next(),undefined);
+    const revision=await claim();
+    assert.equal(revision.prefix,a+"/"+frames[2]+"/");
+    await render(revision,1);
+    const final=await next();
+    assert.equal(final.members.at(-1).result,revision.result);
+    await handoff(final);
+    await assert.rejects(direct(edits,"final",[]),/unavailable/);
+    assert.deepEqual(await open(),["photo.edits.ready"]);
+    const decisions=[{frame:3,decision:"save",score_tenths:92},{frame:4,decision:"review",score_tenths:84}];
+    await db.query("update photos.batches set wake_on_completion=true where owner_id=$1 and id=$2",[a,card]);
+    await db.exec("update muffly_push.devices set photo_ready=null");
+    await direct(final,"final",decisions);
+    assert.equal((await db.query("select photo_ready from muffly_push.devices")).rows[0].photo_ready,null);
+    await direct(final,"final",decisions);
+    await direct(edits,"reedit",[{frame:4,ev:0.3}]);
+    await direct(before,"select",selected);
+    await assert.rejects(direct(final,"final",[]),/unavailable/);
+    assert.equal((await db.query("select count(*)::int n from photos.commands where owner_id=$1 and batch_id=$2",[a,card])).rows[0].n,3);
+    assert.deepEqual(await open(),[]);
+    const reviews=async (user,owner=user)=>(await run(user,"select public.photo_reviews($1,$2) result",[owner,card]))[0].result;
+    assert.deepEqual(await reviews(a,b),[]);
+    assert.deepEqual(await reviews(b),[]);
+    assert.deepEqual(await reviews(a),[{job:frames[2],batch:card,frame:4,choice:null,score:8.4,edition:1,status:"available"}]);
+    id=frames[0]; assert.equal((await rpc(a,"status")).stage,"rejected");
+    id=frames[1]; assert.equal((await rpc(a,"status")).verdict.decision,"save");
+    await rpc(a,"action","saved");
+    await cleanJob(); await cleanJob();
+    id=frames[2];
+    assert.equal((await rpc(a,"status")).result,revision.result);
+    assert.deepEqual((await run(a,read)).map(r=>r.name).sort(),[revision.result,revision.review]);
+    assert.deepEqual(await run(b,read),[]);
+    await assert.rejects(rpc(a,"action","saved"),/match/);
+    await assert.rejects(rpc(a,"action","verified"),/match/);
+    const choose=async (user,owner,action)=>(await run(user,
+      "select public.photo_choice($1,$2,$3) result",[owner,id,action]))[0].result;
+    await assert.rejects(choose(b,b,"keep"),/unavailable/);
+    await assert.rejects(choose(a,b,"keep"),/Account changed/);
+    await assert.rejects(run(a,"select public.photo_choice($1,$2,'keep',$3)",[a,id,other]),/unavailable/);
+    assert.equal(await choose(a,a,"dismiss"),"pending");
+    assert.equal(await choose(a,a,"keep"),"pending","Offline Keep wins over an unconfirmed dismissal");
+    assert.equal((await rpc(a,"action","available")).stage,"ready");
+    assert.equal((await choose(a,a,"keep")),"pending");
+    await assert.rejects(choose(a,a,"dismiss"),/already/);
+    await assert.rejects(rpc(a,"action","dismissed"),/match/);
+    assert.equal((await reviews(a))[0].status,"pending");
+    assert.deepEqual(await open(),[],"caching or queuing is not a final receipt");
+    const pending=async user=>(await run(user,"select public.photo_pending($1) result",[[id]]))[0].result;
+    assert.deepEqual(await pending(a),{[id]:"keep"});
+    assert.deepEqual(await pending(b),{});
+    const clean=await claim();
+    assert.equal(clean.stage,"ready");
+    await worker(clean.ticket,"delete from storage.objects");
+    assert.equal((await run(a,read)).length,2);
+    assert.equal((await rpc(a,"action","verified")).stage,"saved");
+    assert.equal((await rpc(a,"action","verified")).stage,"saved");
+    assert.equal(await choose(a,a,"keep"),"saved");
+    assert.deepEqual((await db.query("select receipt from photos.jobs where batch_id=$1 and confirmed_at is not null order by frame",[card])).rows,
+      [{receipt:"saved"},{receipt:"verified"}]);
+    assert.equal((await reviews(a))[0].status,"saved");
+    assert.deepEqual(await open(),["photo.receipts.complete"]);
+    assert((await db.query("select completed_at from photos.batches where owner_id=$1 and id=$2",[a,card])).rows[0].completed_at);
+    assert.deepEqual(await pending(a),{});
+    await cleanJob();
+    assert.equal(await claim(),undefined);
+    // A consumed choice cannot be resurrected by another account or late save.
+    await assert.rejects(choose(a,a,"dismiss"),/already/);
+
+    // The user reconciles one interrupted auto-save and skips another.
+    const recovery=randomUUID(),one=randomUUID(),two=randomUUID();
+    await db.query("insert into photos.batches(owner_id,id,parts,phase,directed,wake_on_completion) values($1,$2,1,'ready',true,true)",[a,recovery]);
+    for (const job of [one,two]) await db.query(`insert into photos.jobs(owner_id,id,batch_id,formats,stage,direction,verdict)
+      values($1,$2,$3,'{dng}','ready','{}','{"decision":"save"}')`,[a,job,recovery]);
+    id=one;
+    assert.equal((await rpc(a,"action","verified")).stage,"saved");
+    assert.equal((await rpc(a,"action","verified")).stage,"saved");
+    id=two;
+    assert.equal((await rpc(a,"action","cancelled")).stage,"cancelled");
+    assert.equal((await rpc(a,"action","cancelled")).stage,"cancelled");
+    assert.deepEqual((await db.query("select receipt,choice,stage from photos.jobs where batch_id=$1 and confirmed_at is not null order by receipt",[recovery])).rows,
+      [{receipt:"skipped",choice:null,stage:"cancelled"},{receipt:"verified",choice:"keep",stage:"saved"}]);
+    assert.equal((await db.query("select count(*)::int n from muffly_private.work where reference=$1 and kind='photo.receipts.complete'",[recovery])).rows[0].n,1);
+    assert.ok((await db.query("select completed_at from photos.batches where id=$1",[recovery])).rows[0].completed_at);
+    await cleanJob(); await cleanJob();
+
+    // Skipping the final live part during a handoff closes even the work record.
+    const skipped=randomUUID();
+    await begin(randomUUID(),skipped,0,1);
+    const cancel=await next();
+    await handoff(cancel);
+    assert.equal((await rpc(a,"action","cancelled")).stage,"cancelled");
+    assert.equal((await db.query("select count(*)::int n from muffly_private.work where reference=$1 and resolved_at is null",[skipped])).rows[0].n,0);
+    await assert.rejects(direct(cancel,"select",[{frame:1}]),/unavailable/);
+    assert.equal(await next(),undefined);
   });
 });
 

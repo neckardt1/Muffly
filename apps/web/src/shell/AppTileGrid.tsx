@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
-import { NavLink } from "react-router";
+import { Link, useLocation } from "react-router";
+import { type Tile, useRegistry } from "./registry";
 import { apps } from "./apps.ts";
 
 type AppId = (typeof apps)[number]["id"];
@@ -24,17 +25,30 @@ const artwork: Record<AppId, ReactNode> = {
   </>
 };
 
-export function AppTileIcon({ id }: { id: AppId }) {
-  return <span className={`app-tile-icon ${id}`} aria-hidden="true">
-    {artwork[id] && <svg viewBox="0 0 48 48">{artwork[id]}</svg>}
+export function AppTileIcon({ app }: { app: Tile }) {
+  const icon = app.revision ? null : artwork[app.id as AppId];
+  return <span className={"app-tile-icon " + (app.revision ? "custom" : app.id)} aria-hidden="true">
+    {app.revision && <b>{Array.from(app.name.trim())[0]}</b>}
+    {icon && <svg viewBox="0 0 48 48">{icon}</svg>}
   </span>;
 }
 
 export function AppTileGrid({ onSelect }: { onSelect?: () => void }) {
-  return <div className="app-tile-grid">
-    {apps.map(app => <NavLink key={app.id} className="app-tile" to={app.path} onClick={onSelect}>
-      <AppTileIcon id={app.id} />
+  const { tiles, home } = useRegistry();
+  const location = useLocation();
+  const group = (items: Tile[]) => <div className="app-tile-grid">
+    {items.map(app => <Link key={app.id} className="app-tile" to={app.path} onClick={onSelect}
+      aria-current={(app.revision ? location.pathname + location.search === app.path
+        : location.pathname.split("/")[1] === app.id) ? "page" : undefined}>
+      <AppTileIcon app={app}/>
+      {!!app.badge && <sup className="app-badge">{app.badge > 99 ? "99+" : app.badge}</sup>}
       <span>{app.name}</span>
-    </NavLink>)}
+    </Link>)}
   </div>;
+  const secondary = tiles.filter(tile => tile.secondary);
+  return <>
+    {group(tiles.filter(tile => !tile.secondary))}
+    {!!secondary.length && <><h2 className="other-tools">Other tools</h2>{group(secondary)}</>}
+    {home && <Link className="all-apps-link" to="/" state={{standardHome: true}} onClick={onSelect}>Standard Home</Link>}
+  </>;
 }

@@ -7,6 +7,7 @@ enum ModuleSite {
     static func trusted(_ url: URL?) -> Bool {
         guard let url, url.scheme == "https", url.host == host, url.port == nil || url.port == 443,
               url.user == nil, url.password == nil else { return false }
+        if case .experience = MufflyLink(url) { return true }
         return ["/", "/tasks", "/recall", "/audiobooks", "/nounly", "/sites", "/profile", "/settings/sharing"].contains(url.path)
             || url.path.hasPrefix("/sites/")
     }
@@ -37,13 +38,21 @@ struct WebModule: View {
     let path: String
     let visible: Bool
     let openExternal: (URL) -> Void
+    struct Experience {
+        let app: ShellCatalog.Entry
+        let current: () -> Bool
+        let open: (MufflyLink) -> Void
+        let refresh: () -> Void
+    }
+    var experience: Experience? = nil
     @State private var retry = 0
     @State private var state = LoadState.loading
 
     enum LoadState { case loading, ready, failed }
 
     var body: some View {
-        ModulePage(account: account, owner: owner, path: path, visible: visible, openExternal: openExternal, state: $state)
+        ModulePage(account: account, owner: owner, path: path, visible: visible, openExternal: openExternal,
+                   experience: experience, state: $state)
             .id(retry)
             .opacity(state == .ready ? 1 : 0)
             .allowsHitTesting(state == .ready)
@@ -73,6 +82,7 @@ private struct ModulePage: UIViewRepresentable {
     let path: String
     let visible: Bool
     let openExternal: (URL) -> Void
+    let experience: WebModule.Experience?
     @Binding var state: WebModule.LoadState
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -92,8 +102,7 @@ private struct ModulePage: UIViewRepresentable {
     }
 
     func updateUIView(_ view: WKWebView, context: Context) {
-        context.coordinator.visible = visible
-        context.coordinator.openExternal = openExternal
+        context.coordinator.page = self
     }
 
     static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
@@ -104,28 +113,32 @@ private struct ModulePage: UIViewRepresentable {
     }
 
     @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply {
-        let page: ModulePage
+        var page: ModulePage
         var active = true
-        var visible: Bool
-        var openExternal: (URL) -> Void
-        init(_ page: ModulePage) {
-            self.page = page
-            visible = page.visible
-            openExternal = page.openExternal
+        var visible: Bool { page.visible }
+        var current: Bool {
+            active && page.owner == page.account.userID && (page.experience.map { visible && $0.current() } ?? true)
         }
+        init(_ page: ModulePage) { self.page = page }
 
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
             let url = action.request.url
             if let frame = action.targetFrame {
-                if frame.isMainFrame && ModuleSite.trusted(url) { return .allow }
+                if frame.isMainFrame && ModuleSite.trusted(url) {
+                    if url == ModuleSite.entry(page.path) && webView.url == nil { return .allow }
+                    guard action.sourceFrame.isMainFrame else { return .cancel }
+                    if let app = page.experience?.app, !app.matches(url) { return .cancel }
+                    return .allow
+                }
                 if !frame.isMainFrame && ["about:srcdoc", "about:blank"].contains(url?.absoluteString ?? "") { return .allow }
             }
             // Never navigate a credential-bearing WebView to the external origin.
             // Only a user-activated link from the visible, authenticated view can
             // present a separate browser. No forwarding of native session headers.
-            if active, page.owner == page.account.userID, ModuleSite.trusted(webView.url),
+            if active, action.sourceFrame.isMainFrame, page.experience == nil,
+               page.owner == page.account.userID, ModuleSite.trusted(webView.url),
                let external = ModuleSite.externalURL(url, linkActivated: action.navigationType == .linkActivated, visible: visible) {
-                openExternal(external)
+                page.openExternal(external)
             }
             return .cancel
         }
@@ -144,10 +157,36 @@ private struct ModulePage: UIViewRepresentable {
                 page.state = .ready
             case "token":
                 Task {
-                    guard let token = try? await page.account.token(for: page.owner), active,
-                          page.owner == page.account.userID, ModuleSite.trusted(message.webView?.url)
+                    guard current, let token = try? await page.account.token(for: page.owner), current,
+                          ModuleSite.trusted(message.webView?.url)
                     else { reply(nil, "Unavailable"); return }
                     reply(token, nil)
+                }
+            case "open", "photoChoice":
+                guard let host = page.experience, current else { reply(nil, "Unavailable"); return }
+                guard let command = ExperienceCommand(body, page: message.webView?.url, app: host.app, visible: visible)
+                else {
+                    if body["id"] == host.app.id && body["revision"] != host.app.revision { host.refresh() }
+                    reply(nil, "Unavailable")
+                    return
+                }
+                switch command {
+                case .open(let link):
+                    reply(["ok": true], nil)
+                    host.open(link)
+                case .photo(let job, let choice, let batch):
+                    // After accepting a scoped tap, let the camera queue keep
+                    // it even if this page is replaced. Never reply across views.
+                    let owner = page.owner
+                    Task {
+                        guard page.account.userID == owner,
+                              let status = try? await ImportModel.shared.photoChoice(
+                                owner: owner, job: job, choice: choice, batch: batch),
+                              current, page.owner == owner, page.experience?.app.revision == host.app.revision,
+                              host.app.matches(message.webView?.url)
+                        else { reply(nil, "Unavailable"); return }
+                        reply(["status": status], nil)
+                    }
                 }
             default: reply(nil, "Unavailable")
             }
@@ -166,7 +205,7 @@ private struct ModulePage: UIViewRepresentable {
         // Sharing revocations require an explicit confirmation from the user.
         func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
                      initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor @Sendable (Bool) -> Void) {
-            guard active, frame.isMainFrame, ModuleSite.trusted(webView.url),
+            guard active, visible, frame.isMainFrame, ModuleSite.trusted(webView.url),
                   let presenter = webView.window?.rootViewController, presenter.presentedViewController == nil
             else { completionHandler(false); return }
             let alert = UIAlertController(title: message, message: nil, preferredStyle: .alert)

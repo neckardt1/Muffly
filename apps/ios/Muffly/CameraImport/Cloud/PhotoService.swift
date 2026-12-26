@@ -69,6 +69,8 @@ protocol PhotoService: AnyObject {
     func begin(job: UUID, formats: [String]) async throws -> PhotoStatus
     func beginBatch(job: UUID, formats: [String], batch: UUID, part: PhotoBatchPart) async throws -> PhotoStatus
     func reviewFocus(_ batches: Set<UUID>) async throws -> [UUID: [UUID]]
+    func pendingChoices(_ jobs: Set<UUID>) async throws -> [UUID: ReviewChoice]
+    func requestChoice(_ choice: ReviewChoice, job: UUID, batch: UUID) async throws -> String
     func keep(job: UUID, pick: Int) async throws -> PhotoStatus
     func status(job: UUID) async throws -> PhotoStatus
     func action(job: UUID, action: PhotoAction) async throws -> PhotoStatus
@@ -88,6 +90,10 @@ extension PhotoService {
     }
     func reviewFocus(_ batches: Set<UUID>) async throws -> [UUID: [UUID]] { [:] }
     func editQueue(_ jobs: Set<UUID>) async throws -> [UUID: PhotoEditState] { [:] }
+    func pendingChoices(_ jobs: Set<UUID>) async throws -> [UUID: ReviewChoice] { [:] }
+    func requestChoice(_ choice: ReviewChoice, job: UUID, batch: UUID) async throws -> String {
+        throw PhotoServiceError.invalidResponse
+    }
 
     func uploadPreviews(_ files: [PreviewUpload], uploaded: @escaping @MainActor () -> Void,
                         queued: @escaping @MainActor () -> Void) async throws {
@@ -99,8 +105,10 @@ extension PhotoService {
     }
 }
 
+enum ReviewChoice: String, Codable, Sendable { case keep, dismiss }
+
 enum PhotoAction: String, Codable, Sendable {
-    case saved, retry, cancelled
+    case saved, verified, retry, cancelled, available, dismissed
 }
 
 struct PhotoChoice: Codable, Sendable, Equatable {
@@ -162,10 +170,15 @@ struct PhotoStatus: Codable, Sendable {
     let choices: [PhotoChoice]?
     let shortlist: Bool?
     let verdict: EditVerdict?
+    let directed: Bool?
+    let edition: Int?
+    let waiting: String?
+    let choice: ReviewChoice?
 
     init(stage: Stage, pick: Int? = nil, missing: [Int] = [], raw: String? = nil,
          result: String? = nil, detail: String? = nil, choices: [PhotoChoice]? = nil,
-         shortlist: Bool? = nil, verdict: EditVerdict? = nil) {
+         shortlist: Bool? = nil, verdict: EditVerdict? = nil, directed: Bool? = nil,
+         edition: Int? = nil, waiting: String? = nil, choice: ReviewChoice? = nil) {
         self.stage = stage
         self.pick = pick
         self.missing = missing
@@ -175,6 +188,10 @@ struct PhotoStatus: Codable, Sendable {
         self.choices = choices
         self.shortlist = shortlist
         self.verdict = verdict
+        self.directed = directed
+        self.edition = edition
+        self.waiting = waiting
+        self.choice = choice
     }
 }
 
@@ -247,7 +264,7 @@ final class SupabasePhotoService: PhotoService {
     func beginBatch(job: UUID, formats: [String], batch: UUID, part: PhotoBatchPart) async throws -> PhotoStatus {
         guard (0..<part.count).contains(part.index), (1...20).contains(formats.count),
               formats.allSatisfy({ $0 == "arw" || $0 == "dng" }) else { throw PhotoServiceError.invalidPreview }
-        return try await rpc("begin_batch", job: job, parameters: [
+        return try await rpc("begin_directed", job: job, parameters: [
             "p_formats": formats, "p_batch": batch.uuidString.lowercased(), "p_part": part.index, "p_count": part.count])
     }
 
@@ -260,6 +277,29 @@ final class SupabasePhotoService: PhotoService {
             focus[batch] = ids
         }
         return focus
+    }
+
+    func pendingChoices(_ jobs: Set<UUID>) async throws -> [UUID: ReviewChoice] {
+        guard !jobs.isEmpty else { return [:] }
+        let body = try JSONSerialization.data(withJSONObject: ["p_jobs": jobs.map { $0.uuidString.lowercased() }])
+        let data = try await send("rest/v1/rpc/photo_pending", type: "application/json", body: body)
+        var result = [UUID: ReviewChoice]()
+        for (key, value) in try JSONDecoder().decode([String: ReviewChoice].self, from: data) {
+            guard let id = UUID(uuidString: key), jobs.contains(id) else { throw PhotoServiceError.invalidResponse }
+            result[id] = value
+        }
+        return result
+    }
+
+    func requestChoice(_ choice: ReviewChoice, job: UUID, batch: UUID) async throws -> String {
+        let body = try JSONSerialization.data(withJSONObject: [
+            "p_owner": owner, "p_job": job.uuidString.lowercased(), "p_choice": choice.rawValue,
+            "p_batch": batch.uuidString.lowercased()])
+        let data = try await send("rest/v1/rpc/photo_choice", type: "application/json", body: body)
+        let result = try JSONDecoder().decode(String.self, from: data)
+        guard result == "pending" || result == (choice == .keep ? "saved" : "dismissed")
+        else { throw PhotoServiceError.invalidResponse }
+        return result
     }
 
     func keep(job: UUID, pick: Int) async throws -> PhotoStatus {
@@ -342,7 +382,7 @@ final class SupabasePhotoService: PhotoService {
         let parts = path.split(separator: "/", maxSplits: 2, omittingEmptySubsequences: false)
         guard parts.count == 3, parts[0] == owner,
               let job = UUID(uuidString: String(parts[1])), parts[1] == job.uuidString.lowercased(),
-              raw ? parts[2].wholeMatch(of: #/raw/(?:[0-9]|1[0-9])\.(?:arw|dng)/#) != nil : parts[2] == "result.jpg"
+              raw ? parts[2].wholeMatch(of: #/raw/(?:[0-9]|1[0-9])\.(?:arw|dng)/#) != nil : parts[2].wholeMatch(of: #/result(?:-[1-9][0-9]*)?\.jpg/#) != nil
         else { throw PhotoServiceError.invalidResponse }
     }
 

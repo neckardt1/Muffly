@@ -9,7 +9,11 @@ To test in the simulator, use the temporary Xcode launch argument pair `-hasSeen
 
 ## Command center
 
-**Home** shows the account’s current plan (or a useful default), device alarm, photo picks and app shortcuts. **Apps** opens the last working view of an app or its useful default on a first visit. The current app's dock button returns to its commands while working; tap it again to resume. Choosing a different explicit web command opens that destination fresh. A request arriving while a sheet is open can be opened from the strip above the dock after dismissing the sheet; it doesn't redirect you later without a tap. Now Playing stays accessible while working elsewhere.
+**Home** opens the signed-in account’s published screen, if any. **Apps** shows its ordered apps, unread messages and badges. **Apps → Standard Home** opens the original plan, alarm, photo picks and shortcuts when Home is customized. **Other tools** keeps built-in apps accessible if their tiles have been replaced.
+
+Muffly listens for changes to your apps, messages and photo choices while active. It checks again after reconnecting and when you open Home or Apps. An interactive screen runs in an isolated frame. Its host checks the published revision and permissions before forwarding actions. Saved work belongs to the account and screen ID. A photo choice goes to the importing app’s own queue and can finish after the screen goes away.
+
+Built-in apps resume their working view. The current app's dock button returns to its commands while working. Tap it again to resume. Choosing a different explicit web command opens that destination fresh. A request arriving while a sheet is open can be opened from the strip above the dock after dismissing the sheet. Now Playing stays accessible while working elsewhere.
 
 **Account** uses the existing iPhone Keychain session. Photos runs natively. The other tools need the matching web build at `https://apps.neckardt.com`. Their WebViews ask the native account for an access token when making requests. Only the main frame on the approved origin and the configured Supabase project qualify. A sign-out closes these views. Downloads and unsynced work stay in separate per-account WebKit stores. Cold launches of web tools require a connection.
 
@@ -19,7 +23,7 @@ For a simulator smoke test, use a test account. Start a task draft, switch to Ha
 
 Tap **Dot** from Home or an app. On first use, paste your private ChatGPT Dot link in **Account → Edit profile** and save it. Clear the field to remove the shortcut. Each account has its own destination. On the website, a saved link appears in **Apps → Dot**.
 
-Share normal HTTPS links such as `https://apps.neckardt.com/recall/`, `/tasks/`, `/audiobooks/`, `/nounly/` or `/sites/`. The iPhone opens the matching module after sign-in. An exact saved Habit set uses `/recall/?set=<uuid>`; a generic Habits link doesn't start a new set. Use `/photos/review`, `/photos/activity` and `/alarm/` for native destinations. Links unsupported by the installed version open in a separate browser rather than doing nothing. Desktop and devices without the associated build use the website, which explains native-only destinations.
+Share normal HTTPS links such as `https://apps.neckardt.com/recall/`, `/tasks/`, `/audiobooks/`, `/nounly/` or `/sites/`. The iPhone opens the matching module after sign-in. An exact saved Habit set uses `/recall/?set=<uuid>`. A generic Habits link doesn't start a new set. A published app uses `/experience/?id=<slug>`. These links require sign-in and resolve to that account’s own screen. Use `/photos/review`, `/photos/activity` and `/alarm/` for native destinations. Links unsupported by the installed version open in a separate browser rather than doing nothing. Desktop and devices without the associated build use the website, which explains native-only destinations.
 
 Pages publishes the association for `63J3699TPK.com.neckardt.Muffly`. Debug and Release use `MufflyLinks.entitlements` by default. After deployment, check the JSON at [the origin](https://apps.neckardt.com/.well-known/apple-app-site-association) and [Apple’s CDN](https://app-site-association.cdn-apple.com/a/v1/apps.neckardt.com).
 
@@ -102,7 +106,11 @@ A request never edits the card or its schedule. Custom sets and browsing stay in
 
 ## Notifications
 
-The local **Photo picks ready** alert works independently of APNs. Enable it under **Account → Account settings & sign out → Enable notifications**. The importing iPhone posts one alert when a batch finishes with new optional edits still awaiting review. Later batches can keep processing. Tap to open those suggestions under the same account. Automatic-only imports, samples, and retries of an already announced batch stay quiet. No photo or filename goes into the alert.
+Open **Apps** to read a message from Dot or mark it read. The Apps badge includes unread messages and app badges. Tapping a notification opens its target for the same account. Delivery alone leaves it unread.
+
+**Account → Device settings & sign out → Enable notifications** allows local alerts. **Account → Dot alerts and app icon badges** controls these separately from photo alerts. Muffly schedules published alerts for up to seven days ahead on this iPhone. Updates and cancellations take effect when the phone syncs. If Muffly is suspended, open it to fetch newer alerts.
+
+The local **Photo picks ready** alert works independently of APNs. Enable it under **Account → Device settings & sign out → Enable notifications**. The importing iPhone posts one alert when a batch finishes with new optional edits still awaiting review. Later batches can keep processing. Tap to open those suggestions under the same account. Automatic-only imports, samples, and retries of an already announced batch stay quiet. No photo or filename goes into the alert.
 
 Muffly needs runtime on that iPhone to fetch and store the finished edits. If iOS suspends work or you force quit, you may need to reopen Muffly to finish and receive the alert.
 
@@ -110,7 +118,7 @@ Push registration stays off until the provider is configured. When enabling it,
 copy the associated-domains entry into `Muffly.entitlements` so links keep working,
 set `MUFFLY_APNS_ENTITLEMENTS = Muffly.entitlements` and verify the signed archive.
 
-Account → Account settings & sign out → Enable notifications opts a configured iPhone into
+Account → Device settings & sign out → Enable notifications opts a configured iPhone into
 morning practice reminders and alerts for completed photo edits. Turn these off in
 Notification settings. Alerts use generic wording. Tapping opens the matching app.
 Test both a development device and a signed TestFlight build. Simulators and local

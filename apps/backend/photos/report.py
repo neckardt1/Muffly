@@ -22,7 +22,9 @@ select json_build_object(
   'active shortlist',count(*) filter(where stage='selecting' and until_at>now()),
   'active edit',count(*) filter(where stage='developing' and not rendered and until_at>now()),
   'awaiting comparison',count(*) filter(where stage='developing' and rendered),
-  'awaiting reclaim',count(*) filter(where not rendered and stage in ('selecting','developing') and (until_at is null or until_at<=now())),
+  'Dot shortlist', (select count(*) from photos.batches where waiting='previews_ready'),
+  'Dot final picks', (select count(*) from photos.batches where waiting='edits_ready'),
+  'awaiting reclaim',count(*) filter(where not rendered and stage in ('selecting','developing') and until_at<=now()),
   'awaiting phone',count(*) filter(where stage='ready'),
   'failed',count(*) filter(where stage='failed')
 ) from photos.jobs j where not cleaned;

@@ -1,7 +1,7 @@
 import SwiftUI
 import SafariServices
 
-private extension Module {
+extension Module {
     var icon: String {
         switch self {
         case .tasks: "checklist"
@@ -31,7 +31,7 @@ private extension Module {
 
 struct MufflyShell: View {
     private enum Screen: Equatable {
-        case home, commands(Module), work(Module), practice, bookManagement
+        case home, standardHome, experience(String), commands(Module), work(Module), practice, bookManagement
     }
 
     @Binding var incoming: MufflyLink?
@@ -51,7 +51,10 @@ struct MufflyShell: View {
     @State private var navigationVersion = 0
     @State private var current = Module.tasks
     @State private var showApps = false
-    @State private var pickerSelection: Module?
+    @State private var pickerSelection: MufflyLink?
+    @State private var currentExperience: String?
+    @State private var store = ShellStore()
+    private var catalog: ShellCatalog { store.catalog(for: account.userID) }
     @State private var showAccount = false
     @State private var pending: MufflyLink?
     @State private var deferred: MufflyLink?
@@ -106,11 +109,7 @@ struct MufflyShell: View {
                     CameraImportView(model: camera, command: $photoCommand, presented: screen == .work(.photos))
                         .visible(screen == .work(.photos))
                 }
-                switch screen {
-                case .home: commands(nil)
-                case .commands(let app): commands(app)
-                case .work, .practice, .bookManagement: EmptyView()
-                }
+                foreground
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             deferredBanner
@@ -134,7 +133,7 @@ struct MufflyShell: View {
         .sheet(isPresented: $showApps, onDismiss: {
             let selection = pickerSelection
             pickerSelection = nil
-            if let selection { openModule(selection) }
+            if let selection { navigate(selection) }
         }) { picker }
         .sheet(isPresented: $showAccount, onDismiss: {
             let afterSignIn = pending
@@ -156,12 +155,20 @@ struct MufflyShell: View {
         .onChange(of: replayingIntro) { if !replayingIntro { followLink() } }
         .onChange(of: screen) {
             navigationVersion += 1
+            switch screen {
+            case .experience(let id): currentExperience = id
+            case .home, .standardHome, .commands(.account), .work(.account): break
+            default: currentExperience = nil
+            }
             UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         }
         .onChange(of: PushDevice.shared.destination, initial: true) {
             guard let destination = PushDevice.shared.destination else { return }
             PushDevice.shared.destination = nil
             guard destination.owner == account.userID else { return }
+            if let notice = destination.notice {
+                Task { await store.read(notice, account: account, owner: destination.owner) }
+            }
             accept(destination.link)
         }
         .task(id: phase) {
@@ -175,8 +182,12 @@ struct MufflyShell: View {
             }
         }
         .onChange(of: account.userID) {
+            currentExperience = nil
+            pickerSelection = nil
+            deferred = nil
+            if case .experience = screen { screen = .home }
             if account.userID == nil {
-                deferred = nil
+                store.reset()
                 dotFailed = false
                 PushDevice.shared.stop()
             } else { Task { await PushDevice.shared.connect(account) } }
@@ -228,6 +239,80 @@ struct MufflyShell: View {
             if args.contains("-SamplePreview") || args.contains("-SampleSave") { photos() }
             #endif
         }
+    }
+
+    private var visibleApp: ShellCatalog.Entry? {
+        switch screen {
+        case .home: catalog.screen(catalog.home)
+        case .experience(let id): catalog.screen(id)
+        default: nil
+        }
+    }
+
+    private var interactive: Bool {
+        phase == .active && !showApps && !showAccount && browser == nil && !replayingIntro
+    }
+
+    // Keep stable work mounted separately. A replaced or removed private
+    // experience must not keep executing JavaScript in the background.
+    private var foreground: some View {
+        ZStack {
+            if let owner = account.userID, let app = visibleApp {
+                WebModule(account: account, owner: owner, path: app.path, visible: interactive,
+                          openExternal: openBrowser, experience: .init(app: app, current: {
+                    interactive && account.userID == owner && visibleApp?.id == app.id && visibleApp?.revision == app.revision
+                }, open: accept, refresh: { Task { await store.refresh(account) } }))
+                .id(owner.uuidString + ":" + app.id + ":" + app.revision)
+            } else {
+                switch screen {
+                case .home where !store.ready(for: account.userID):
+                    VStack(spacing: 16) {
+                        ProgressView("Checking apps…")
+                        Button("Standard Home") { screen = .standardHome }
+                    }
+                case .home, .standardHome: commands(nil)
+                case .experience:
+                    if store.loading { ProgressView("Opening app…") }
+                    else {
+                        ContentUnavailableView {
+                            Label(store.failed ? "Couldn’t refresh apps" : "App unavailable", systemImage: "square.grid.2x2")
+                        } description: {
+                            Text("Your other tools are available in Apps.")
+                        } actions: {
+                            Button("Retry") { Task { await store.refresh(account) } }
+                            Button("Open apps") { showApps = true }
+                        }
+                    }
+                case .commands(let app): commands(app)
+                case .work, .practice, .bookManagement: EmptyView()
+                }
+            }
+        }
+        .task(id: phase == .active ? account.userID : nil) {
+            guard phase == .active, let owner = account.userID else { return }
+            await ShellUpdates(owner: owner).watch(account) {
+                async let directory: Void = store.refresh(account)
+                if camera.reviewsPending || camera.suggestions.contains(where: { $0.directed && $0.pending == nil }) {
+                    await camera.syncReviews(pull: true)
+                }
+                await directory
+            }
+        }
+        .onChange(of: screen) {
+            switch screen {
+            case .home, .experience: Task { await store.refresh(account) }
+            default: break
+            }
+        }
+        .task(id: nextNotice) {
+            guard let nextNotice else { return }
+            try? await Task.sleep(for: .seconds(max(0, nextNotice.timeIntervalSinceNow)))
+            if !Task.isCancelled { store.now = .now }
+        }
+    }
+
+    private var nextNotice: Date? {
+        catalog.notifications.first { $0.at > store.now }?.at
     }
 
     @ViewBuilder private var deferredBanner: some View {
@@ -306,7 +391,10 @@ struct MufflyShell: View {
                     }
                 }
             }
-            .refreshable { await refresh() }
+            .refreshable {
+                if app == nil { await store.refresh(account) }
+                await refresh()
+            }
             .task(id: account.userID) { await refresh() }
             .onChange(of: phase) { if phase == .active { Task { await refresh() } } }
         }
@@ -335,12 +423,12 @@ struct MufflyShell: View {
             }
         }
         Section("Apps") {
-            row("Tasks", Module.tasks.icon, .blue) { openModule(.tasks) }
-            row("Habits", Module.habits.icon, .green) { openModule(.habits) }
-            row("Photos", Module.photos.icon, .orange, camera.activity.events.isEmpty ? nil : camera.title) { openModule(.photos) }
-            row("Audiobooks", Module.books.icon, .purple) { openModule(.books) }
-            row("Nounly", Module.nounly.icon, .indigo) { openModule(.nounly) }
-            row("Sites", Module.sites.icon, .teal) { openModule(.sites) }
+            ForEach(catalog.apps.filter { $0.module != .alarm }) { item in
+                let detail = item.module == .photos && !camera.activity.events.isEmpty ? camera.title : nil
+                row(item.title, item.icon, item.color, item.badge > 0 ? String(item.badge) : detail) {
+                    navigate(item.link)
+                }
+            }
         }
     }
 
@@ -472,6 +560,14 @@ struct MufflyShell: View {
                     row("Device settings & sign out", "gear", .secondary) { showAccount = true }
                         .disabled(importing)
                 }
+                Section {
+                    Toggle("Dot alerts and app icon badges", isOn: Binding(
+                        get: { store.alertsEnabled },
+                        set: { store.allowAlerts($0, account: account) }
+                    ))
+                } footer: {
+                    Text("Allow notifications in Device settings. This iPhone checks for updates when you use Muffly and schedules upcoming alerts locally. Messages stay in Apps.")
+                }
             }
         }
     }
@@ -566,7 +662,12 @@ struct MufflyShell: View {
             return
         }
         switch link {
-        case .home: screen = .home
+        case .home:
+            if screen == .home { Task { await store.refresh(account) } }
+            screen = .home
+        case .experience(let id):
+            if screen == .experience(id) { Task { await store.refresh(account) } }
+            screen = .experience(id)
         case .apps: showApps = true
         case .module(let app): openModule(app)
         case .web(let app, let path): web(app, path)
@@ -693,23 +794,29 @@ struct MufflyShell: View {
     private var dock: some View {
         HStack(spacing: 0) {
             tab("Account", Module.account.icon, screen == .commands(.account) || screen == .work(.account)) { center(.account) }
-            tab(current.rawValue, current.icon, screen == .commands(current) || screen == .work(current) || screen == .practice || screen == .bookManagement) {
-                if screen == .work(current) || screen == .practice || screen == .bookManagement { center(current) }
-                else { openModule(current) }
+            if let app = catalog.screen(currentExperience) {
+                tab(app.title, app.icon, screen == .experience(app.id)) { navigate(app.link) }
+            } else {
+                tab(current.rawValue, current.icon, screen == .commands(current) || screen == .work(current) || screen == .practice || screen == .bookManagement) {
+                    if screen == .work(current) || screen == .practice || screen == .bookManagement { center(current) }
+                    else { openModule(current) }
+                }
+                .accessibilityHint("Switch to your work or show commands for the current app")
             }
-            .accessibilityHint("Switch to your work or show commands for the current app")
             tab("Dot", openingDot ? "hourglass" : "bubble.left", false) { navigate(.dot) }
                 .disabled(openingDot)
-            tab("Apps", "square.grid.2x2", showApps) { showApps = true }
-            tab("Home", "house", screen == .home) { screen = .home }
+            tab("Apps", "square.grid.2x2", showApps, badge: catalog.badge(at: store.now)) { showApps = true }
+            tab("Home", "house", screen == .home || screen == .standardHome) { navigate(.home) }
         }
         .background(.bar)
     }
 
-    private func tab(_ title: String, _ icon: String, _ selected: Bool, action: @escaping () -> Void) -> some View {
+    private func tab(_ title: String, _ icon: String, _ selected: Bool, badge: Int = 0, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(spacing: 4) {
-                Image(systemName: icon).font(.title3)
+                Image(systemName: icon).font(.title3).overlay(alignment: .topTrailing) {
+                    if badge > 0 { AppBadge(count: badge) }
+                }
                 Text(title).font(.caption2).lineLimit(1).minimumScaleFactor(0.75)
             }
             .frame(maxWidth: .infinity, minHeight: 54)
@@ -720,26 +827,18 @@ struct MufflyShell: View {
     }
 
     private var picker: some View {
-        ScrollView {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 100))], spacing: 22) {
-                ForEach(Module.allCases.filter { $0 != .account }, id: \.self) { app in
-                    Button {
-                        pickerSelection = app
-                        showApps = false
-                    } label: {
-                        VStack {
-                            Image(systemName: app.icon).font(.title).foregroundStyle(.white)
-                                .frame(width: 56, height: 56).background(app.color, in: RoundedRectangle(cornerRadius: 14))
-                            Text(app.rawValue).font(.subheadline).foregroundStyle(.primary)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal).padding(.vertical, 32)
-        }
-        .presentationDetents([.height(280), .medium])
-        .presentationDragIndicator(.visible)
+        ShellLauncher(catalog: catalog, now: store.now, failed: store.failed, refresh: {
+            await store.refresh(account)
+        }, select: { link in
+            pickerSelection = link
+            showApps = false
+        }, standard: {
+            screen = .standardHome
+            showApps = false
+        }, read: { id in
+            guard let owner = account.userID else { return }
+            Task { await store.read(id, account: account, owner: owner) }
+        })
     }
 }
 

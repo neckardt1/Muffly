@@ -4,6 +4,7 @@ import { SharingSettings } from "./apps/sites/SharingSettings";
 import { Sites } from "./apps/sites/Sites.tsx";
 import { Nounly } from "./apps/nounly/Nounly";
 import { Launcher } from "./shell/Launcher.tsx";
+import { Experience } from "./shell/Experience";
 import { Home } from "./shell/Home.tsx";
 
 const Audiobooks = lazy(() => import("./apps/audiobooks/Audiobooks"));
@@ -20,6 +21,7 @@ function NativeOnly({title}: {title: string}) {
 export function AppRoutes({ practice, profile }: { practice: ReactNode; profile: ReactNode }) {
   return <Routes>
     <Route path="/index.html?" element={<Home />} />
+    <Route path="/experience/index.html?" element={<Experience />} />
     <Route path="/apps/index.html?" element={<Launcher />} />
     <Route path="/recall/index.html?" element={practice} />
     <Route path="/audiobooks/index.html?" element={<Suspense fallback={<p role="status">Loading Audiobooks…</p>}><Audiobooks /></Suspense>} />

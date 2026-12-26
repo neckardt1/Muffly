@@ -60,7 +60,7 @@ extension ImportProgress {
         case .checking: "Checking saved queue"
         case .uploadingPreview: "Sending previews"
         case .queued: "Waiting for the server"
-        case .selecting: "Codex is shortlisting"
+        case .selecting: "Preparing the shortlist"
         case .uploadingRAW: "Sending selected RAW"
         case .developing: "Editing and reviewing"
         case .downloading: "Downloading JPEG"

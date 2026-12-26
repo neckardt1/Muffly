@@ -76,6 +76,9 @@ final class ImportModel {
     private(set) var suggestions: [PhotoSuggestion] = []
     private(set) var reviewError: String?
     private(set) var deciding = false
+    private(set) var reviewsPending = false
+    private var syncing: ImportHistory?
+    private var syncAgain = false
 
     var canDecide: Bool { !deciding && !isStopping }
 
@@ -124,6 +127,8 @@ final class ImportModel {
         cameraFolder = CameraFolder(owner: account.userID)
         history = nil
         suggestions = []
+        reviewsPending = false
+        syncing = nil
         reviewPins = [:]
         issues = []
         lastReceipt = nil
@@ -196,6 +201,7 @@ final class ImportModel {
             // navigation, even if this launch also restarts another upload.
             await refreshSuggestions(id, storage: true)
             if id == runID, hasWork, !stopped, error == nil, !processing, !changingPhotoNetwork, !Task.isCancelled { drain() }
+            if owns(db) && !Task.isCancelled { await syncReviews() }
         } catch {
             if id == runID, !Task.isCancelled { self.error = error.localizedDescription }
         }
@@ -393,7 +399,9 @@ final class ImportModel {
             guard id == runID else { return }
             showWorkload(current)
             suggestions = focused(items)
-            issues = failed
+            issues = failed.filter {
+                !($0.issue.kind == .interrupted && processing && progress.stage == .saving && progress.jobID == $0.id)
+            }
             lastReceipt = receipt
             workingBytes = bytes
             if !copying {
@@ -417,39 +425,178 @@ final class ImportModel {
         }
     }
 
+    private func owns(_ db: ImportHistory) -> Bool {
+        db === history && db.owner == (input == .sample ? sampleService?.userID : testService?.userID ?? account.userID)
+    }
+
+    // Authored views never receive an asset URL or a Photos capability.
+    // The stable owner/job identity survives removal of the originating view.
+    func photoChoice(owner: UUID, job: UUID, choice: String, batch: UUID) async throws -> String {
+        guard input != .sample, owner == (testService?.userID ?? account.userID),
+              let choice = ReviewChoice(rawValue: choice) else { throw PhotoServiceError.invalidResponse }
+        let db = try queue(owner)
+        let request = try await db.request(job, choice: choice, batch: batch)
+        guard owns(db) else { throw PhotoServiceError.invalidResponse }
+        if request.confirmed { return request.receipt }
+        if request.state == .queued, canDecide {
+            let items = try await db.suggestions()
+            if let item = items.first(where: { $0.id == job }), owns(db) {
+                await finishReview(item, request: request, db: db)
+            }
+        }
+        guard owns(db) else { throw PhotoServiceError.invalidResponse }
+        scheduleReviewSync()
+        return try await db.reviewRequest(job)?.receipt ?? "pending"
+    }
+
     func decide(_ suggestion: PhotoSuggestion, keep: Bool) async {
-        guard canDecide, !keep || suggestion.edit != nil || !isRunning, let history,
-              let item = suggestions.first(where: { $0.id == suggestion.id }),
-              history.owner == (input == .sample ? sampleService?.userID : testService?.userID ?? account.userID)
-        else { return }
+        guard canDecide, !keep || suggestion.edit != nil || !isRunning, let db = history, owns(db),
+              let item = suggestions.first(where: { $0.id == suggestion.id }) else { return }
+        do {
+            if item.edit == nil {
+                // A legacy preview-only choice is already atomic in decide().
+                try await db.decide(item.id, keep: keep)
+                guard owns(db) else { return }
+                suggestions.removeAll { $0.id == item.id }
+                if keep {
+                    activity.record("Queued earlier pick " + item.shot.original.name)
+                    start(.camera, restored: item.onPhone)
+                }
+                return
+            }
+            let request = try await db.request(item.id, choice: keep ? .keep : .dismiss)
+            guard owns(db) else { return }
+            await finishReview(item, request: request, db: db)
+            if item.directed && owns(db) { scheduleReviewSync() }
+        } catch {
+            if owns(db) { reviewError = error.localizedDescription }
+        }
+    }
+
+    /// The add-only Photos API cannot query a prior asset after a process
+    /// death during performChanges. Never blindly repeat such a write.
+    func retryInterruptedKeep(_ item: PhotoSuggestion) async {
+        guard canDecide, let db = history, owns(db), item.pending?.state == .writing else { return }
+        do {
+            try await db.markWriting(item.id, writing: false)
+            guard owns(db) else { return }
+            await decide(item, keep: true)
+        } catch {
+            if owns(db) { reviewError = error.localizedDescription }
+        }
+    }
+
+    func verifyInterruptedKeep(_ item: PhotoSuggestion) async {
+        guard let db = history, let request = item.pending, request.choice == .keep,
+              suggestions.contains(where: { $0.id == item.id && $0.pending?.state == .writing }) else { return }
+        await finishReview(item, request: request, db: db, verified: true)
+        if item.directed && owns(db) { scheduleReviewSync() }
+    }
+
+    private func finishReview(_ item: PhotoSuggestion, request: ReviewRequest, db: ImportHistory,
+                              verified: Bool = false) async {
+        guard owns(db), canDecide, request.state == (verified ? .writing : .queued), let edit = item.edit else { return }
         deciding = true
         defer { deciding = false }
+        let keep = request.choice == .keep
         do {
-            if keep, let edit = item.edit {
+            if keep && !verified {
                 try await PhotoProcessor().validateJPEG(edit)
+                guard owns(db) else { return }
                 if !previewOnly {
                     try await library.prepare()
-                    guard history === self.history, history.owner == (input == .sample ? sampleService?.userID : testService?.userID ?? account.userID)
-                    else { return }
-                    try await library.save(edit, capturedAt: item.shot.date)
+                    guard owns(db), !Task.isCancelled else { return }
+                    try await db.markWriting(item.id, writing: true)
+                    do {
+                        guard owns(db) else { throw CancellationError() }
+                        try await library.save(edit, capturedAt: item.shot.date)
+                    } catch {
+                        try await db.markWriting(item.id, writing: false)
+                        throw error
+                    }
                 }
             }
-            try await history.decide(item.id, keep: keep)
-            guard history === self.history else { return }
+            // Checkpoint even if the originating view or account disappeared during the write.
+            try await db.decide(item.id, keep: keep, verified: verified)
+            guard owns(db) else { return }
             suggestions.removeAll { $0.id == item.id }
             if suggestions.isEmpty && input != .sample && testService == nil { PushDevice.shared.clearReview() }
             reviewError = nil
-            if keep && item.edit == nil {
-                activity.record("Queued earlier pick " + item.shot.original.name)
-                start(.camera, restored: item.onPhone)
-            } else {
-                if keep { manualKeeps += 1; progress.picked += 1 }
-                activity.record((keep ? (previewOnly ? "Picked " : "Saved to Photos · ") : "Dismissed ") + item.shot.original.name)
-                await refreshSuggestions(runID, storage: true)
-            }
+            if keep { manualKeeps += 1; progress.picked += 1 }
+            let label = verified ? "Confirmed in Photos · " : (previewOnly ? "Picked " : "Saved to Photos · ")
+            activity.record((keep ? label : "Dismissed ") + item.shot.original.name)
+            await refreshSuggestions(runID, storage: true)
         } catch {
-            if history === self.history { reviewError = error.localizedDescription }
+            guard owns(db) else { return }
+            await refreshSuggestions(runID)
+            if owns(db) { reviewError = error.localizedDescription }
         }
+    }
+
+    private func scheduleReviewSync() {
+        reviewsPending = true
+        if testService == nil { PhotoBackground.schedule() }
+        Task { await syncReviews(pull: false) }
+    }
+
+    // Resume, an incoming web request on a delivered job, and local choices
+    // drive synchronization. No repeating watcher or view-specific outbox.
+    func syncReviews(pull: Bool = true) async {
+        guard input != .sample, let db = history, owns(db) else { return }
+        if syncing === db { syncAgain = true; return }
+        syncing = db
+        defer { if syncing === db { syncing = nil } }
+        var pullNeeded = pull
+        repeat {
+            syncAgain = false
+            do {
+                let remote = try service()
+                let online = testService != nil || (!changingPhotoNetwork &&
+                    !PhotoNetworkPolicy.waitsForWiFi(allowsCellular: allowsCellularPhotos,
+                                                     wifiOrWired: PhotoConnectivity.shared.wifiOrWired))
+                if pullNeeded && online {
+                    let ids = Set(suggestions.filter { $0.directed && $0.pending == nil }.map(\.id))
+                    if !ids.isEmpty, let choices = try? await remote.pendingChoices(ids), owns(db) {
+                        for (job, choice) in choices { try await db.receiveRemoteChoice(job, choice: choice) }
+                    }
+                }
+                for entry in try await db.pendingReviews() {
+                    guard owns(db), !Task.isCancelled else { return }
+                    if entry.state == .queued, canDecide,
+                       let item = try await db.suggestions().first(where: { $0.id == entry.id }) {
+                        await finishReview(item, request: entry, db: db)
+                    }
+                    guard online, let batch = entry.batch, let request = try await db.reviewRequest(entry.id),
+                          owns(db), !request.synced else { continue }
+                    do {
+                        let status = try await remote.requestChoice(request.choice, job: entry.id, batch: batch)
+                        guard owns(db) else { return }
+                        if status == "pending" && request.confirmed {
+                            let keep = request.choice == .keep
+                            let saved: PhotoAction = request.verified == true ? .verified : .saved
+                            let result = try await remote.action(job: entry.id, action: keep ? saved : .dismissed)
+                            guard result.stage == (keep ? .saved : .cancelled) else { throw PhotoServiceError.invalidResponse }
+                        }
+                        if request.confirmed || request.state == .remote { try await db.acknowledge(request) }
+                    } catch PhotoServiceError.http(400) where request.choice == .dismiss {
+                        if owns(db), try await remote.pendingChoices([request.id])[request.id] == .keep {
+                            if try await db.receiveRemoteChoice(request.id, choice: .keep) { syncAgain = true }
+                        } else { throw PhotoServiceError.invalidResponse }
+                    } catch {
+                        // The local receipt (or intent) remains durable across a lost reply.
+                        if owns(db) { reviewError = "Photo choices are queued on this iPhone. Reopen Muffly to sync." }
+                    }
+                }
+                let pending = try await db.pendingReviews()
+                guard owns(db) else { return }
+                reviewsPending = !pending.isEmpty
+                if reviewsPending && testService == nil { PhotoBackground.schedule() }
+            } catch {
+                if owns(db) { reviewError = error.localizedDescription }
+            }
+            // A foreground event may have joined a local-only sync.
+            pullNeeded = true
+        } while syncAgain && owns(db) && !Task.isCancelled
     }
 
     func forgetFolder() {
@@ -556,8 +703,25 @@ final class ImportModel {
 
     func resolveIssue(_ issue: PhotoIssue, recovery: CameraImport.Recovery) {
         guard !isStopping, !stopped, issues.contains(where: { $0.id == issue.id }) else { return }
+        if issue.issue.kind == .interrupted { issues.removeAll { $0.id == issue.id } }
         if processing { consumer?.resolve(issue.id, recovery) }
         else { drain(recovery: recovery, target: issue.id) }
+    }
+
+    func verifyAutomaticSave(_ issue: PhotoIssue) async {
+        guard !isStopping, !stopped, let db = history, owns(db), issue.issue.kind == .interrupted,
+              issues.contains(where: { $0.id == issue.id }) else { return }
+        issues.removeAll { $0.id == issue.id }
+        do {
+            try await db.verifyAutomaticSave(issue.id)
+            guard owns(db) else { return }
+            activity.record("Confirmed in Photos · " + issue.name)
+            if testService == nil { PhotoBackground.schedule() }
+            if processing { consumer?.addedWork = true }
+            else if !stopped { drain() }
+        } catch {
+            if owns(db) { await refreshSuggestions(runID) }
+        }
     }
 
     func start(_ input: Input, restored: Bool = false, recovery: CameraImport.Recovery? = nil) {
@@ -757,6 +921,9 @@ final class ImportModel {
                     pollInterval: sample ? .milliseconds(650) : (testService == nil ? .seconds(3) : .milliseconds(10)))
                 consumer = pipeline
                 pipeline.refreshReview = { [weak model = self] in await model?.refreshSuggestions(id) }
+                pipeline.requestedReview = { [weak model = self] in
+                    if let model, model.owns(db) { model.scheduleReviewSync() }
+                }
                 await refreshSuggestions(id)
                 var action = recovery
                 repeat {
@@ -773,7 +940,7 @@ final class ImportModel {
                     action = nil
                     await refreshSuggestions(id, storage: true)
                 } while pipeline.addedWork && !Task.isCancelled
-                if !sample && testService == nil && !copying { PhotoBackground.cancel() }
+                if !sample && testService == nil && !copying && !reviewsPending { PhotoBackground.cancel() }
             } catch {
                 guard id == runID else { return }
                 if Task.isCancelled {

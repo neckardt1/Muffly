@@ -23,7 +23,7 @@ def frames(job):
             if member['ticket']:
                 edited = member['frame'] is not None
                 yield (member['frame'] if edited else index, member,
-                       member['prefix']+('result.jpg' if edited else f'preview/{i}.jpg'))
+                       (member.get('result') or member['prefix']+'result.jpg') if edited else member['prefix']+f'preview/{i}.jpg')
 
 
 def catalog(folder, entries, storage):
@@ -106,10 +106,12 @@ def directory(owner,batch):
     return CATALOGS/str(UUID(owner))/str(UUID(batch))
 
 
-def expire():
-    # Bounded private contact sheets only. Expired sets are also refused by the reader.
+def expire(db=None):
+    # Keep the current working catalog until the editorial handoff is resolved.
+    pending = set(db("""select unnest(array[preview_set,edit_set]) from photos.batches
+        where directed and phase<>'ready'""").splitlines()) if db else set()
     for path in CATALOGS.glob('*/*/*.jpg'):
-        if path.stat().st_mtime<time.time()-WEEK:
+        if path.name[:36] not in pending and path.stat().st_mtime<time.time()-WEEK:
             path.unlink(missing_ok=True)
 
 
@@ -119,15 +121,19 @@ def process(job,folder,storage,db):
         entries = list(frames(job))
         final = job['phase']=='edits'
         sheets = catalog(folder,entries,storage)
-        picks = choose(folder,sheets,[n for n,_,_ in entries],final)
-        # Keep only stripped thumbnails for a private, time-limited second look.
-        # Stage under the lease so a late process cannot overwrite a newer decision.
+        # Stage under the lease so a late process cannot overwrite a newer catalog.
         destination = directory(job['owner'],job['batch'])
         destination.mkdir(parents=True,mode=0o700,exist_ok=True)
         for sheet in sheets:
             shutil.copyfile(folder/sheet,destination/f'{lease}-{sheet}')
-        # Only validated numbers, fixed enums and UUIDs are interpolated.
-        if db(f"select photos.finish_batch('{lease}','{json.dumps(picks)}')")!='t':
+        if job.get('directed'):
+            for number,_,_ in entries:
+                shutil.copyfile(folder/f'{number}.jpg',destination/f'{lease}-{number}.jpg')
+            query = f"select photos.catalog_ready('{lease}')"
+        else:
+            picks = choose(folder,sheets,[n for n,_,_ in entries],final)
+            query = f"select photos.finish_batch('{lease}','{json.dumps(picks)}')"
+        if db(query)!='t':
             return 'cancelled'
     except Exception:
         # A lost transaction reply cannot turn a published batch back into a failure.

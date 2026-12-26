@@ -53,3 +53,47 @@ select muffly_private.resolve($1,'experience.outcome',$2);
 ```
 
 Resolution takes the outcome reference. Editorial actions resolve their own stage against the exact catalog being decided. Callback acceptance never resolves private work.
+
+## Interactive client
+
+The web launcher and the iOS app both open `/experience/?id=<id>`. The authenticated host runs the HTML in a fresh opaque frame. Inline CSS, inline scripts and data images work. Ordinary Sites keep their existing permissions. The screen receives neither the account session nor a general network, SQL or native bridge. Its default operations are `state`, `save` and `outcome`.
+
+While a screen remains open, a private change signal refreshes the launcher and calls `window.dispatchEvent(new Event("mufflychange"))` inside the frame. Use `window.addEventListener("mufflychange", async () => { result.value = (await muffly("state")).feedback ?? ""; })` to display new feedback without resetting a draft. The event contains no account data. Reconnect fetches current data again. A new revision replaces the frame.
+
+The private row's `capabilities` array grants additional actions by exact name. For example, a brief can use `'{tasks.read,tasks.complete,habits.read,habits.start,open}'`.
+
+| Action | Arguments | Result |
+| --- | --- | --- |
+| `tasks.read` | none | Current task snapshot, including visible lists |
+| `tasks.complete` | `{id,version}` from the snapshot | Existing task change receipt |
+| `habits.read` | none | Study home and rounds |
+| `habits.start` | none | Round ID from the guided scheduler |
+| `habits.skip` | `{day}` in YYYY-MM-DD format | Today's practice skipped |
+| `open` | `{path}` | Navigate to a registered internal destination such as `/tasks/` or `/recall/?set=<round>` |
+| `photos.list` | none | Alternatives in the row's `photo_batch`, with job IDs and receipt status |
+| `photos.image` | `{job}` from the list | Stripped JPEG data URL |
+| `photos.choose` | `{job,choice}` | Pending, saved or dismissed |
+
+A private review uses `'{photos.list,photos.image,photos.choose}'` and one batch UUID. For example, the following screen displays the next available edit. The phone owns the Photos write. A pending result can survive removal of the screen and does not imply that a photo has been saved.
+
+```html
+<img alt="Edited alternative" style="max-width:100%">
+<button disabled>Keep</button><output></output>
+<script type="module">
+  const photo = (await muffly('photos.list')).find(row => row.status === 'available');
+  const button = document.querySelector('button'), status = document.querySelector('output');
+  if (photo) {
+    document.querySelector('img').src = await muffly('photos.image', {job:photo.job});
+    button.disabled = false;
+    button.onclick = async () => {
+      button.disabled = true;
+      try { status.value = (await muffly('photos.choose', {job:photo.job, choice:'keep'})).status; }
+      catch { status.value = 'Reopen to check this choice.'; }
+    };
+  } else status.value = 'No choices left.';
+</script>
+```
+
+A browser queues offline choices in storage for that origin and account. The iPhone queues them in its own SQLite database. Reopening the app while connected resumes outstanding requests. An importing phone needs permission to save to Photos. See [camera receipts](../photos/README.md).
+
+The browser displays due alerts in the open app. iOS can schedule authorized local alerts from the next seven days on sync. A read or removed alert is withdrawn on the next sync. Delivery alone never marks it read. Changes while suspended reach the phone on resume.

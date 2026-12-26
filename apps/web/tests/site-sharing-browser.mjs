@@ -14,7 +14,7 @@ export async function checkSiteSharing(origin, remote) {
   const users = new Map(), sessions = new Map(), writes = [];
   const password = "local-fixture-password";
   const functions = {
-    claim_site_invitations: [], site_sharing_overview: [],
+    claim_site_invitations: [], site_sharing_overview: [], muffly_shell: ["p_owner"],
     share_site_by_email: ["p_slug", "p_email", "p_known_viewer", "p_name"],
     revoke_site_viewer: ["p_slug", "p_viewer"],
     cancel_site_invitation: ["p_invitation"], revoke_site_recipient: ["p_viewer"],
@@ -81,6 +81,7 @@ export async function checkSiteSharing(origin, remote) {
 
   async function pageAt(path) {
     const page = await browser.newPage();
+    await page.routeWebSocket("**/*", socket => socket.close());
     await page.route("**/*", routeRequest);
     await page.goto(base + path);
     return page;

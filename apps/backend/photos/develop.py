@@ -165,9 +165,12 @@ def render(folder, raw, name, settings, full=False):
         raise ValueError('Invalid export')
 
 
-def develop(folder, raw, progress):
-    settings = (0.5,0)
-    for step in range(2):
+def develop(folder, raw, progress, direction=None):
+    # A directed frame defaults to one export. An explicit delegation can
+    # ask the local helper for one proof pass before Dot reviews the result.
+    settings = (0.5,0) if direction is None else (direction.get('ev',0),direction.get('vibrance',0))
+    passes = 2 if direction is None else int(bool(direction.get('delegate')))
+    for step in range(passes):
         progress(f'Rendering proof {step+1}')
         proof = f'proof-{step}.jpg'
         render(folder,raw,proof,settings)
@@ -175,8 +178,9 @@ def develop(folder, raw, progress):
         answer = decide(f'codex_proof_{step+1}',folder,[proof],
             f'You are developing this RAW in darktable. The rendered proof uses {settings[0]} EV '
             f'and vibrance {settings[1]}. Choose ABSOLUTE exposure EV (-2 to 3) and vibrance (0 to 40) '
-            'for a natural polished JPEG. Preserve highlights, skin tones, mood and detail. '
-            'Keep both current values when satisfied.',
+            + ('for a natural polished JPEG. Preserve highlights, skin tones, mood and detail. '
+               'Keep both current values when satisfied.' if direction is None else
+               'following this editorial direction: '+direction['delegate']),
             {'ev':{'type':'number'},'vibrance':{'type':'number'}})
         revised = (answer['ev'],answer['vibrance'])
         if not all(type(v) in (int,float) and math.isfinite(v) for v in revised):

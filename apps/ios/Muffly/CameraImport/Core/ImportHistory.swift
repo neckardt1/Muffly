@@ -20,6 +20,21 @@ struct BurstDecision: Sendable {
     let rankScore: Int
 }
 
+/// The identity is the job, never a view revision or a relaunch. A confirmed
+/// local result can be retried over the network without repeating PhotoKit.
+struct ReviewRequest: Codable, Sendable {
+    enum State: String, Codable { case remote, queued, writing, saved, dismissed }
+    let id: UUID
+    let batch: UUID?
+    let choice: ReviewChoice
+    var state: State
+    var synced = false
+    var verified: Bool?
+    var confirmed: Bool { state == .saved || state == .dismissed }
+    // An offline dismissal retains the JPEG in case a web Keep is in flight.
+    var receipt: String { state == .saved || (state == .dismissed && synced) ? state.rawValue : "pending" }
+}
+
 struct PhotoSuggestion: Identifiable, Sendable {
     let frame: RankedFrame
     let shot: Shot
@@ -27,6 +42,8 @@ struct PhotoSuggestion: Identifiable, Sendable {
     let edit: URL?
     let onPhone: Bool
     let batch: UUID?
+    var directed = false
+    var pending: ReviewRequest?
     var highlighted = false
     var savedWinner: SavedBurstWinner? = nil
     var id: UUID { frame.choice.job }
@@ -53,9 +70,13 @@ struct PhotoSuggestion: Identifiable, Sendable {
 }
 
 struct PhotoJobIssue: Codable, Sendable {
-    enum Kind: String, Codable, Sendable { case processing, photos, foreground }
+    enum Kind: String, Codable, Sendable { case processing, photos, foreground, interrupted }
     let kind: Kind
     let message: String
+    var needsAccess: Bool { kind == .photos || kind == .foreground }
+
+    static let interruptedSave = Self(kind: .interrupted, message:
+        "A save was interrupted. Check Photos first. Retry only if the photo is missing.")
 }
 
 struct PhotoIssue: Identifiable, Sendable {
@@ -96,6 +117,7 @@ struct PhotoJob: Codable, Sendable {
     let shots: [Shot]
     var started = false
     var saved = false
+    var verified: Bool?
     var selection: RankedFrame? = nil
     // A partially copied batch survives a crash, but cannot be submitted.
     var copying: Bool?
@@ -104,9 +126,11 @@ struct PhotoJob: Codable, Sendable {
     var issue: PhotoJobIssue?
     // New ranked children elect one automatic keeper after the burst's
     // finished-edit judgments are available. Old manifests remain independent.
+    var directed: Bool?
     var singleAutoPerBurst: Bool?
     var candidate: EditVerdict?
     var shortlisted: Bool { selection != nil && selection?.choice.auto == nil }
+    // Local delivery may mean cached for review. Only saved is a Photos receipt.
     var delivered: Bool { saved || selection?.verdict?.decision == .review }
 
     var formats: [String] { shots.map { $0.original.fileExtension } }
@@ -138,6 +162,7 @@ actor ImportHistory {
             CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS pending (id TEXT PRIMARY KEY, manifest BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS suggestions (id TEXT PRIMARY KEY, captured REAL NOT NULL, manifest BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS review_choices (id TEXT PRIMARY KEY, request BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS review_alerts (id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS burst_decisions (parent TEXT PRIMARY KEY, winner TEXT NOT NULL, rank_score INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS current_import (
@@ -191,12 +216,15 @@ actor ImportHistory {
     }
 
     func suggestions() throws -> [PhotoSuggestion] {
-        let items = try jobs("SELECT manifest FROM suggestions").map { job in
+        let items = try jobs("""
+            SELECT manifest FROM suggestions LEFT JOIN review_choices USING(id)
+            WHERE request IS NULL OR json_extract(CAST(request AS TEXT),'$.state')<>'dismissed'
+            """).map { job in
             guard let frame = job.selection, let shot = job.shots.first else { throw HistoryError() }
             let edit = frame.verdict == nil ? nil : editURL(job.id)
             return PhotoSuggestion(frame: frame, shot: shot, preview: previewURL(job.id), edit: edit,
-                                   onPhone: edit != nil || staged(job, 0) != nil, batch: job.batch,
-                                   savedWinner: try savedWinner(for: job))
+                                   onPhone: edit != nil || staged(job, 0) != nil, batch: job.batch, directed: job.directed == true,
+                                   pending: try reviewRequest(job.id), savedWinner: try savedWinner(for: job))
         }
         return items.sorted { $0.precedes($1) }
     }
@@ -333,14 +361,24 @@ actor ImportHistory {
     func retryPhotoSaves() throws -> Int {
         var changed = 0
         try transaction {
-            for var job in try pending() where !job.delivered &&
-                (job.issue?.kind == .photos || job.issue?.kind == .foreground) {
+            for var job in try pending() where !job.delivered && job.issue?.needsAccess == true {
                 job.issue = nil
                 try store(job)
                 changed += 1
             }
         }
         return changed
+    }
+
+    // A person checked Photos after an interrupted automatic save. Keep the
+    // original job in the normal receipt queue, with no second PhotoKit write.
+    func verifyAutomaticSave(_ id: UUID) throws {
+        guard var job = try pending().first(where: { $0.id == id }),
+              job.issue?.kind == .interrupted, job.started, !job.delivered else { throw HistoryError() }
+        job.saved = true
+        job.verified = true
+        job.issue = nil
+        try store(job)
     }
 
     func issues() throws -> [PhotoIssue] {
@@ -402,7 +440,7 @@ actor ImportHistory {
 
     /// Replace a burst atomically. Only legacy rankings can create unedited options.
     func rank(_ job: PhotoJob, choices: [PhotoChoice], shortlist: Bool = false,
-              singleAutoPerBurst: Bool = false) throws -> [PhotoJob] {
+              singleAutoPerBurst: Bool = false, directed: Bool = false) throws -> [PhotoJob] {
         guard job.selection == nil, !job.saved, !choices.isEmpty,
               Set(choices.map(\.pick)).count == choices.count,
               Set(choices.map(\.job)).count == choices.count,
@@ -422,7 +460,8 @@ actor ImportHistory {
                               [id, id]) { _ in throw PhotoServiceError.invalidResponse }
                     let frame = RankedFrame(parent: job.id, rank: index + 1, choice: choice)
                     var child = PhotoJob(id: choice.job, shots: [job.shots[choice.pick]], selection: frame, batch: job.batch)
-                    if shortlist && singleAutoPerBurst { child.singleAutoPerBurst = true }
+                    if directed { child.directed = true }
+                    else if shortlist && singleAutoPerBurst { child.singleAutoPerBurst = true }
                     if shortlist || choice.auto == true {
                         try include(child)
                         try store(child)
@@ -543,7 +582,14 @@ actor ImportHistory {
             try transaction {
                 try store(job)
                 try query("INSERT INTO suggestions SELECT id, ?, manifest FROM pending WHERE id=?", [captured, id])
-                try query("INSERT INTO review_alerts VALUES (?)", [id])
+                if var request = try reviewRequest(job.id), request.batch == job.batch, request.state == .remote {
+                    request.state = .queued
+                    request.synced = false
+                    try storeReview(request)
+                } else if job.directed != true {
+                    // Dot chooses whether to interrupt for a directed batch.
+                    try query("INSERT INTO review_alerts VALUES (?)", [id])
+                }
             }
         } catch {
             try? FileManager.default.removeItem(at: edit)
@@ -552,11 +598,112 @@ actor ImportHistory {
         }
     }
 
-    func decide(_ id: UUID, keep: Bool) throws {
+    func reviewRequest(_ id: UUID) throws -> ReviewRequest? {
+        try requests("WHERE id=?", [id.uuidString.lowercased()]).first
+    }
+
+    func pendingReviews() throws -> [ReviewRequest] {
+        try requests("WHERE json_extract(CAST(request AS TEXT),'$.synced')=0 ORDER BY rowid")
+    }
+
+    private func requests(_ clause: String, _ params: [String] = []) throws -> [ReviewRequest] {
+        var result = [ReviewRequest]()
+        try query("SELECT request FROM review_choices " + clause, params) { row in
+            guard let bytes = sqlite3_column_blob(row, 0) else { throw HistoryError() }
+            let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(row, 0)))
+            result.append(try JSONDecoder().decode(ReviewRequest.self, from: data))
+        }
+        return result
+    }
+
+    private func storeReview(_ request: ReviewRequest) throws {
+        try query("INSERT OR REPLACE INTO review_choices VALUES (?,?)",
+                  [request.id.uuidString.lowercased()], JSONEncoder().encode(request))
+    }
+
+    /// Commit before asking Photos for permission or writing an asset.
+    /// A custom screen can choose before the importing phone has the JPEG.
+    @discardableResult
+    func request(_ id: UUID, choice: ReviewChoice, batch: UUID? = nil) throws -> ReviewRequest {
+        if let existing = try reviewRequest(id) {
+            guard existing.choice == choice, batch == nil || existing.batch == batch else {
+                throw PhotoServiceError.invalidResponse
+            }
+            return existing
+        }
+        let key = [id.uuidString.lowercased()]
+        let local = try jobs("SELECT manifest FROM suggestions WHERE id=?", key).first
+        if let local {
+            guard local.selection?.verdict?.decision == .review,
+                  batch == nil || (local.directed == true && local.batch == batch) else {
+                throw PhotoServiceError.invalidResponse
+            }
+        } else if batch == nil { throw PhotoServiceError.invalidResponse }
+        let request = ReviewRequest(id: id, batch: local?.directed == true ? local?.batch : batch,
+                                    choice: choice, state: local == nil ? .remote : .queued)
+        try transaction {
+            try storeReview(request)
+            try query("DELETE FROM review_alerts WHERE id=?", key)
+        }
+        return request
+    }
+
+    func markWriting(_ id: UUID, writing: Bool) throws {
+        guard var request = try reviewRequest(id), request.state == (writing ? .queued : .writing),
+              request.choice == .keep else { throw HistoryError() }
+        request.state = writing ? .writing : .queued
+        try storeReview(request)
+    }
+
+    func acknowledge(_ request: ReviewRequest) throws {
+        guard var current = try reviewRequest(request.id), current.state == request.state,
+              current.choice == request.choice else { return } // JPEG arrived during the RPC.
+        current.synced = true
+        try transaction {
+            try storeReview(current)
+            if current.state == .dismissed {
+                try query("DELETE FROM suggestions WHERE id=?", [current.id.uuidString.lowercased()])
+            }
+        }
+        if current.state == .dismissed {
+            try? FileManager.default.removeItem(at: previewURL(current.id))
+            try? FileManager.default.removeItem(at: editURL(current.id))
+        }
+    }
+
+    /// Apply a snapshot after a network wait. A Keep beats a pending
+    /// dismissal in either direction, never a confirmed dismissal.
+    @discardableResult
+    func receiveRemoteChoice(_ id: UUID, choice: ReviewChoice) throws -> Bool {
+        guard let current = try reviewRequest(id) else {
+            try request(id, choice: choice)
+            return true
+        }
+        guard choice == .keep, current.choice == .dismiss, let batch = current.batch,
+              current.state == .remote || (!current.synced && (current.state == .queued || current.state == .dismissed))
+        else { return false }
+        try storeReview(ReviewRequest(id: id, batch: batch, choice: .keep,
+                                      state: current.state == .remote ? .remote : .queued))
+        return true
+    }
+
+    func decide(_ id: UUID, keep: Bool, verified: Bool = false) throws {
         let key = [id.uuidString.lowercased()]
         var dismissed: PhotoJob?
         try transaction {
             guard let job = try jobs("SELECT manifest FROM suggestions WHERE id=?", key).first else { return }
+            let pending = try reviewRequest(id)
+            if verified && (!keep || pending?.state != .writing) { throw HistoryError() }
+            if var request = pending {
+                guard request.choice == (keep ? .keep : .dismiss) else { throw HistoryError() }
+                request.state = keep ? .saved : .dismissed
+                if verified { request.verified = true }
+                request.synced = job.directed != true
+                try storeReview(request)
+                // Retain the JPEG until the server accepts the dismissal.
+                // A pending Keep from another screen must still be recoverable.
+                if !keep && !request.synced { return }
+            }
             if keep && !job.delivered {
                 try beginIfIdle()
                 try include(job)
@@ -568,6 +715,7 @@ actor ImportHistory {
             try query("DELETE FROM suggestions WHERE id=?", key)
             try query("DELETE FROM review_alerts WHERE id=?", key)
         }
+        if dismissed == nil && !keep { return }
         if let dismissed {
             release(dismissed)
             try? pruneBurstReference(dismissed)

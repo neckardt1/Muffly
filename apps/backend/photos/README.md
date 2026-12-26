@@ -6,22 +6,46 @@ capture dates and a lowercase UUID on the phone. Send no names, paths or EXIF in
 
 ## Batch curation
 
-New imports use `photo_begin_batch` with a job UUID, formats, the stable import UUID,
-a zero-based part index and the part count. The existing bursts carry files.
-A reconnected card retains unfinished parts and starts a separate import for new shots.
-A skipped part counts toward completeness and leaves its frame numbers unused.
+New imports use `photo_begin_directed` with a job UUID, formats, a stable import UUID,
+a zero-based part index and the part count. Bursts carry files. A reconnected card retains
+unfinished parts and starts a separate import for new shots. Skipping a part leaves holes
+in the frame numbers. Older `photo_begin_batch` imports keep their original workflow.
 
-The worker compares the import's numbered previews together and publishes a sparse
-shortlist. Independent RAW exports run in parallel. Finished JPEGs remain private until
-the second comparison publishes keepers and alternatives atomically. Only decisions
-for live leases can commit. An interrupted comparison can reuse the existing exports.
+The worker prepares stripped, numbered inspection images and contact sheets. It releases
+its tickets before Dot chooses RAWs (`photo.previews.ready`) and again before Dot chooses
+keepers from the edits (`photo.edits.ready`). These waits do not expire. Open work and
+the private VPS inbox survive a missed wake. Current working catalogs remain available
+until completion. The worker deletes old inspection images after seven days.
 
-The private VPS inbox is available through `python3 -B apps/backend/photos/curate.py --owner EMAIL`.
-The account must be confirmed. `--batch UUID` lists decisions and page counts.
-`--sheet previews` or `--sheet edits` with `--page N` returns a numbered JPEG to redirected
-output. Only stripped contact sheets are retained for a second look, for up to seven days.
-`--highlight 3 8` places those alternatives first in Review. Empty `--highlight` clears
-the emphasis. Phone saves, dismissals and originals are independent of these highlights.
+Run `python3 -B apps/backend/photos/curate.py --owner EMAIL` on the VPS for the confirmed
+account's inbox. Add `--batch UUID` for the current catalog ID, page counts, job IDs and
+receipts. Add `--sheet previews` or `--sheet edits` with `--page N` or `--frame N` to
+read a JPEG. Redirect to a private file with a restrictive umask. The catalog ID changes
+after re-editing. Pass the ID you inspected with `--catalog UUID` and one of these commands.
+Supply a JSON list on stdin. Retrying the same catalog, action and JSON returns the
+current status without repeating the work. Conflicting retries fail.
+
+- `--apply select` accepts e.g. `[{"frame":1,"ev":0.3},{"frame":4,"delegate":"Keep the warm light"}]`.
+  Only listed frames upload RAWs. A frame number alone uses a neutral darktable export.
+  Optional controls are EV (-5 to 5), vibrance (0 to 100), and an explicit delegation
+  to the local model for a proof pass.
+- `--apply reedit` accepts the same shape for any subset of rendered frames. It reuses
+  the uploaded RAWs and creates a fresh catalog for inspection.
+- `--apply final` accepts e.g. `[{"frame":1,"decision":"save","score_tenths":87},{"frame":4,"decision":"review","score_tenths":84}]`.
+  Omitted frames are rejected. Only the operator decides, independent of the score.
+  `--highlight 4` can still emphasize an undecided alternative.
+
+Review screens bind to the batch. `photo_reviews(p_owner,p_batch)` lists review jobs
+with status, choice, edition, frame and score. Only authenticated owners can fetch a
+stripped `review.jpg` (`review-N.jpg` for edition N) in that job's private directory.
+`photo_choice(p_owner,p_job,p_choice)` queues keep or dismiss by stable job ID. Replays
+of the same decision are safe. A cached JPEG gets an `available` receipt. Only
+`saved` after PhotoKit success or `dismissed` after the durable dismissal confirms a
+choice. The importing phone applies web requests on sync or when delivering a new edit.
+Setting `photos.batches.wake_on_completion` on that private batch before the final
+receipts requests one `photo.receipts.complete` event when all recommended saves and
+review choices have device confirmation. Ordinary directed batches produce no fixed
+user alert. Their review remains available in Photos and in any published review.
 
 ## Existing independent imports
 
@@ -103,6 +127,10 @@ single-pick behavior. Decode one additional stage, `ranked`, and optional field 
 
 Persist the queue under the signed-in user. On reconnect or a lost upload response, fetch
 status again before sending any bytes. A missing original needs the card reconnected.
+An interrupted write stays unresolved until the user checks Photos. An explicit
+“Already in Photos” sends `verified` without a second write. A skipped delivery
+is terminal with receipt `skipped`. The private operator report distinguishes
+both from a device-confirmed `saved` receipt and a manual `dismissed` decision.
 Never mark a failed save as imported. No local development fallback.
 
 ## Worker

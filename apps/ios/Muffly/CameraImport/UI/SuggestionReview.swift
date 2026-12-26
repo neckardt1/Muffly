@@ -80,15 +80,31 @@ private struct PickActions: View {
             Text(item.onPhone ? "Preview only · Keep uploads the RAW for editing" : "Preview only · Reconnect the card to edit")
                 .font(.caption).foregroundStyle(.secondary)
         }
-        HStack {
-            Button("Dismiss") { decide(false) }.buttonStyle(.bordered).tint(.primary)
-            Spacer()
-            Button(item.edit == nil ? "Keep & edit" : "Keep") { decide(true) }
-                .buttonStyle(.borderedProminent).foregroundStyle(.black)
-                .disabled(item.edit == nil && model.isRunning)
+        if item.pending?.state == .writing {
+            Text("Muffly closed during a save. Check Photos before retrying to avoid a duplicate.")
+                .font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Button("Already in Photos") { Task {
+                    await model.verifyInterruptedKeep(item)
+                    if !model.suggestions.contains(where: { $0.id == item.id }) { completed(false) }
+                } }
+                Spacer()
+                Button("Retry Keep") { Task { await model.retryInterruptedKeep(item) } }
+            }
+            .buttonStyle(.bordered)
+            .disabled(!model.canDecide)
+        } else {
+            HStack {
+                Button("Dismiss") { decide(false) }.buttonStyle(.bordered).tint(.primary)
+                    .disabled(item.pending?.choice == .keep)
+                Spacer()
+                Button(item.edit == nil ? "Keep & edit" : (item.pending == nil ? "Keep" : "Retry Keep")) { decide(true) }
+                    .buttonStyle(.borderedProminent).foregroundStyle(.black)
+                    .disabled(item.edit == nil && model.isRunning)
+            }
+            .controlSize(.large)
+            .disabled(!model.canDecide)
         }
-        .controlSize(.large)
-        .disabled(!model.canDecide)
     }
 
     private func decide(_ keep: Bool) {

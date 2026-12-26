@@ -169,3 +169,52 @@ test("missed work, interrupted claims, reconnect, duplicate stages, revoked conn
   assert.equal((await sql("select * from muffly_private.listeners")).length,0);
   assert.equal((await sql("select * from muffly_private.work where resolved_at is null")).length,2);
 });
+
+test("foreground invalidation carries no data and only the matching signed-in browser can receive", async t => {
+  const db = new PGlite();
+  t.after(() => db.close());
+  const file = "20261226072500_private_refresh.sql";
+  await bootstrap(db,file);
+  await db.exec(`
+    create schema realtime;
+    grant usage on schema realtime to authenticated;
+    create function realtime.topic() returns text language sql stable as $$select current_setting('test.topic')$$;
+    create table realtime.messages (extension text);
+    grant select on realtime.messages to authenticated;
+    alter table realtime.messages enable row level security;
+    insert into realtime.messages values ('broadcast'),('presence');
+    create table realtime.sent(payload jsonb,event text,topic text,private boolean);
+    create function realtime.send(jsonb,text,text,boolean) returns void language sql as $$
+      insert into realtime.sent values($1,$2,$3,$4)
+    $$;
+    create table auth.sessions(id uuid primary key,user_id uuid,oauth_client_id uuid,not_after timestamptz)`);
+  const {readFile} = await import("node:fs/promises");
+  await db.exec(await readFile(new URL("../supabase/migrations/"+file,import.meta.url),"utf8"));
+  const owner=randomUUID(),other=randomUUID(),topic="muffly:"+owner;
+  for (const who of [owner,other]) {
+    await db.query("insert into auth.users(id) values ($1)",[who]);
+    await db.query("insert into auth.sessions(id,user_id) values ($1,$1)",[who]);
+  }
+  const join = (id,extra={}) => db.transaction(async tx=>{
+    await tx.exec("set local role authenticated");
+    await tx.query(`select set_config('request.jwt.claims',$1,true),set_config('request.jwt.claim.sub',$2,true),
+      set_config('test.topic',$3,true)`,
+      [JSON.stringify({sub:id,session_id:id,aud:"authenticated",role:"authenticated",is_anonymous:false,...extra}),id,topic]);
+    return (await tx.query("select extension from realtime.messages")).rows;
+  });
+  assert.deepEqual(await join(owner),[{extension:"broadcast"}]);
+  assert.deepEqual(await join(other),[]);
+  assert.deepEqual(await join(owner,{client_id:randomUUID()}),[]);
+  assert.deepEqual(await join(owner,{is_anonymous:true}),[]);
+  await db.query("insert into muffly_private.apps(owner_id,id,title,html) values ($1,'live','Example','private')",[owner]);
+  await db.query("insert into muffly_private.state(owner_id,app,value) values ($1,'live','{}')",[owner]);
+  await db.query("delete from muffly_private.apps where owner_id=$1",[owner]);
+  await db.query("insert into muffly_private.notifications(owner_id,title) values ($1,'Private notice')",[owner]);
+  await db.query(`insert into photos.jobs(owner_id,id,formats,direction,verdict)
+    values($1,gen_random_uuid(),'{dng}','{}','{"decision":"review"}')`,[owner]);
+  await db.query("update photos.jobs set choice='keep' where owner_id=$1",[owner]);
+  assert.deepEqual((await db.query("select * from realtime.sent")).rows,
+    Array(5).fill({payload:{},event:"changed",topic,private:true}));
+  await db.query("delete from auth.sessions where id=$1",[owner]);
+  assert.deepEqual(await join(owner),[]);
+});

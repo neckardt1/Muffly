@@ -2,6 +2,7 @@ import { inMuffly } from "./muffly";
 import { useEffect, useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import { AppRoutes } from "../AppRoutes.tsx";
+import { RegistryProvider } from "./registry";
 import { AppShell } from "./AppShell.tsx";
 import { SessionProvider, useSiteSession, type SessionApi } from "./session.tsx";
 import { getSiteClient, siteConfig } from "./site-client";
@@ -85,5 +86,5 @@ function SessionShell({ store, practice }: { store?: ProfileStore; practice: Rea
 }
 
 export function SiteRoot({ api, practice }: { api: SessionApi | null; practice: ReactNode }) {
-  return <SessionProvider api={api}><SessionShell store={api?.profiles} practice={practice} /></SessionProvider>;
+  return <SessionProvider api={api}><RegistryProvider><SessionShell store={api?.profiles} practice={practice} /></RegistryProvider></SessionProvider>;
 }
