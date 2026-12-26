@@ -72,6 +72,12 @@ export async function checkBrowserRoutes(origin) {
       await page.goto(root + "ReCaLl/index.html", { waitUntil: "commit" });
       await page.getByRole("link", { name: "Habits home" }).click();
       await checkPractice(root + "recall/");
+      for (const [path, title] of [["photos/review", "Photos"], ["photos/activity", "Photos"], ["alarm/", "Alarm"]]) {
+        await page.goto(root + path, { waitUntil: "commit" });
+        await page.getByRole("heading", { name: title, exact: true }).waitFor();
+        await page.getByText("Open Muffly on your iPhone to use this feature.").waitFor();
+        assert.equal(page.url(), root + path);
+      }
       const consent = root + "oauth/consent/?authorization_id=t6iubjdnqfkp4d4odxwleypuhprekmuh#return";
       assert.equal((await page.goto(consent)).status(), 200);
       await page.getByRole("button", { name: "Continue" }).waitFor();

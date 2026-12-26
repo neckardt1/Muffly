@@ -41,7 +41,8 @@ final class PushDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCen
         if let owner = info["reviewOwner"] as? String {
             await PushDevice.shared.openReview(owner: owner)
         } else if let kind = info["muffly"] as? String, ["habits", "photos"].contains(kind) {
-            await MainActor.run { PushDevice.shared.destination = kind }
+            let owner = info["owner"] as? String
+            await PushDevice.shared.openRemote(kind: kind, owner: owner)
         }
     }
 }
@@ -52,7 +53,11 @@ final class PushDevice {
     static let configured = Bundle.main.object(forInfoDictionaryKey: "MufflyPushEntitlements") as? String == "Muffly.entitlements"
     private var api: AccountAPI?
     var status: String?
-    var destination: String?
+    struct Destination: Equatable {
+        let owner: UUID
+        let link: MufflyLink
+    }
+    var destination: Destination?
 
     private let reviewID = "com.neckardt.Muffly.photo-review"
 
@@ -72,12 +77,25 @@ final class PushDevice {
         if account.userID != owner { clearReview() }
     }
 
-    func openReview(owner: String) async {
+    func openReview(owner: String) {
         let model = ImportModel.shared
-        guard model.account.userID?.uuidString == owner else { return }
-        await model.resumeSaved()
-        if model.account.userID?.uuidString == owner && model.input != .sample && !model.suggestions.isEmpty {
-            destination = "photo-review"
+        model.account.restoreIfUnlocked()
+        guard let signedIn = model.account.userID, UUID(uuidString: owner) == signedIn else { return }
+        // Take the user to the destination immediately, even if a fetch has yet
+        // to finish. Awaiting background reconciliation before navigating can
+        // unexpectedly redirect the user after they have moved to another app.
+        destination = .init(owner: signedIn, link: .photos(.review))
+    }
+
+    func openRemote(kind: String, owner: String?) {
+        let account = ImportModel.shared.account
+        account.restoreIfUnlocked()
+        guard let signedIn = account.userID else { return }
+        if let owner, UUID(uuidString: owner) != signedIn { return }
+        switch kind {
+        case "habits": destination = .init(owner: signedIn, link: .home)
+        case "photos": destination = .init(owner: signedIn, link: .photos(.main))
+        default: break
         }
     }
 
@@ -115,7 +133,7 @@ final class PushDevice {
         do {
             try await api.rpc("muffly_device", ["p_installation": installation, "p_token": token,
                                                 "p_sandbox": _isDebugAssertConfiguration()])
-            if api.active { status = "Registered for habit reminders and finished photo edits." }
+            if api.active { status = "Device registered. Remote delivery has not been verified." }
         } catch {
             if api.active { status = "Couldn’t save this device. Retry when connected." }
         }

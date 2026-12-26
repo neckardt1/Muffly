@@ -33,7 +33,7 @@ console.log("Built the apps SPA, GitHub Pages fallback, and OAuth consent page."
 // Claim only Muffly screens. Keep auth callbacks and fragment links in the browser.
 if (prefix) {
   const paths = ["/", "/index.html", "/sites", "/sites/*", "/profile", "/profile/", "/settings/sharing", "/settings/sharing/"];
-  for (const path of ["/apps", "/tasks", "/recall", "/audiobooks", "/nounly"]) {
+  for (const path of ["/apps", "/tasks", "/recall", "/audiobooks", "/nounly", "/photos", "/photos/review", "/photos/activity", "/alarm"]) {
     paths.push(path, path + "/", path + "/index.html");
   }
   const details = [{

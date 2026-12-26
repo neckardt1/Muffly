@@ -9,6 +9,14 @@ import { Home } from "./shell/Home.tsx";
 const Audiobooks = lazy(() => import("./apps/audiobooks/Audiobooks"));
 const Tasks = lazy(() => import("./apps/tasks/Tasks.tsx"));
 
+function NativeOnly({title}: {title: string}) {
+  return <section className="launcher">
+    <h1>{title}</h1>
+    <p>Open Muffly on your iPhone to use this feature.</p>
+    <Link to="/apps/">All apps</Link>
+  </section>;
+}
+
 export function AppRoutes({ practice, profile }: { practice: ReactNode; profile: ReactNode }) {
   return <Routes>
     <Route path="/index.html?" element={<Home />} />
@@ -18,6 +26,8 @@ export function AppRoutes({ practice, profile }: { practice: ReactNode; profile:
     <Route path="/nounly/index.html?" element={<Nounly />} />
     <Route path="/sites/nounly-practice-v3" element={<Nounly />} />
     <Route path="/tasks/index.html?" element={<Suspense fallback={<p role="status">Loading Tasks…</p>}><Tasks /></Suspense>} />
+    <Route path="/photos/*" element={<NativeOnly title="Photos" />} />
+    <Route path="/alarm/index.html?" element={<NativeOnly title="Alarm" />} />
     <Route path="/profile" element={profile} />
     <Route path="/settings/sharing" element={<SharingSettings />} />
     <Route path="/sites" element={<Sites />} />

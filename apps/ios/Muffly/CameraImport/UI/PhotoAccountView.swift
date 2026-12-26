@@ -4,7 +4,9 @@ import UserNotifications
 
 struct PhotoAccountView: View {
     let account: PhotoAccount
+    var photoContext = false
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
     @State private var email = ""
     @State private var password = ""
     @State private var busy = false
@@ -15,11 +17,13 @@ struct PhotoAccountView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Private uploads") {
-                    Text("Codex uses small previews to shortlist photos worth editing. Only those RAWs, including maybes, upload with their metadata.")
-                    Text("Codex judges the finished darktable edits. Automatic picks go to Photos. The rest are skipped or saved on this iPhone for your review.")
+                if photoContext {
+                    Section("Private photo uploads") {
+                        Text("Codex uses small previews to shortlist photos worth editing. Only those RAWs, including maybes, upload with their metadata.")
+                        Text("Codex judges the finished darktable edits. Automatic picks go to Photos. The rest are skipped or saved on this iPhone for your review.")
+                    }
                 }
-                if account.userID == nil && FileManager.default.fileExists(
+                if photoContext && account.userID == nil && FileManager.default.fileExists(
                     atPath: URL.applicationSupportDirectory.appendingPathComponent("imports.sqlite").path
                 ) {
                     Section("Upgrading from on-device imports") {
@@ -31,23 +35,32 @@ struct PhotoAccountView: View {
                         Label(email, systemImage: "person.crop.circle")
                         Button("Sign out on this iPhone", role: .destructive) { submit() }
                     } footer: {
-                        Text("Sign back in with this account to resume queued imports.")
+                        Text("Your private data, downloads and saved work stay associated with this account.")
                     }
                 } else {
-                    Section("Use your Neckardt Apps account") {
+                    Section("Use your Muffly account") {
                         TextField("Email", text: $email)
                             .keyboardType(.emailAddress)
                             .textContentType(.username)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                         SecureField("Password", text: $password).textContentType(.password)
-                        Button("Sign in and allow uploads") { submit() }
+                        Button(photoContext ? "Sign in and allow photo uploads" : "Sign in") { submit() }
                             .disabled(address.isEmpty || password.isEmpty)
                     }
                 }
                 if busy { ProgressView() }
                 if let error { Text(error).foregroundStyle(.orange) }
                 if account.userID != nil { NotificationPermissionSection(account: account) }
+                if !photoContext {
+                    Section("Device permissions") {
+                        Button("iPhone settings", systemImage: "gear") {
+                            if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                        }
+                    } footer: {
+                        Text("Muffly asks for relevant feature permissions when you use them.")
+                    }
+                }
             }
             .disabled(busy)
             .navigationTitle("Muffly account")
@@ -95,7 +108,10 @@ private struct NotificationPermissionSection: View {
                 LabeledContent("Permission", value: description(for: status))
                 Text("This iPhone can alert you once per import when photos are ready for your review. If iOS pauses Muffly or you force quit, reopen the app to finish.")
                 if PushDevice.configured {
-                    Text("You can also get morning practice reminders and alerts for finished edits.")
+                    Text("Remote delivery also needs Muffly’s notification service. Registration alone doesn’t verify delivery.")
+                }
+                if !PushDevice.configured {
+                    LabeledContent("Remote delivery", value: "Not available in this build")
                 }
                 if status == .notDetermined {
                     Button("Enable notifications") {

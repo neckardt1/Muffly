@@ -17,6 +17,14 @@ enum ModuleSite {
             && trusted(page) && project == PhotoProject.url.absoluteString
     }
 
+    // A deliberate user tap may leave the embedded session. Redirects and
+    // arbitrary navigation never get this privilege, nor do custom URL schemes.
+    static func externalURL(_ url: URL?, linkActivated: Bool, visible: Bool) -> URL? {
+        guard linkActivated, visible, let url, ["http", "https"].contains(url.scheme ?? ""),
+              !(url.host ?? "").isEmpty, url.user == nil, url.password == nil else { return nil }
+        return url
+    }
+
     static func entry(_ path: String) -> URL {
         // Use the same fragment as the Pages fallback, without a 404 round trip.
         URL(string: "https://" + host + "/#pages:" + path)!
@@ -27,13 +35,15 @@ struct WebModule: View {
     let account: PhotoAccount
     let owner: UUID
     let path: String
+    let visible: Bool
+    let openExternal: (URL) -> Void
     @State private var retry = 0
     @State private var state = LoadState.loading
 
     enum LoadState { case loading, ready, failed }
 
     var body: some View {
-        ModulePage(account: account, owner: owner, path: path, state: $state)
+        ModulePage(account: account, owner: owner, path: path, visible: visible, openExternal: openExternal, state: $state)
             .id(retry)
             .opacity(state == .ready ? 1 : 0)
             .allowsHitTesting(state == .ready)
@@ -61,6 +71,8 @@ private struct ModulePage: UIViewRepresentable {
     let account: PhotoAccount
     let owner: UUID
     let path: String
+    let visible: Bool
+    let openExternal: (URL) -> Void
     @Binding var state: WebModule.LoadState
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -79,7 +91,10 @@ private struct ModulePage: UIViewRepresentable {
         return view
     }
 
-    func updateUIView(_ view: WKWebView, context: Context) {}
+    func updateUIView(_ view: WKWebView, context: Context) {
+        context.coordinator.visible = visible
+        context.coordinator.openExternal = openExternal
+    }
 
     static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
         coordinator.active = false
@@ -91,16 +106,28 @@ private struct ModulePage: UIViewRepresentable {
     @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply {
         let page: ModulePage
         var active = true
-        init(_ page: ModulePage) { self.page = page }
+        var visible: Bool
+        var openExternal: (URL) -> Void
+        init(_ page: ModulePage) {
+            self.page = page
+            visible = page.visible
+            openExternal = page.openExternal
+        }
 
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
-            guard let frame = action.targetFrame else { return .cancel }
             let url = action.request.url
-            if !frame.isMainFrame {
-                // Sites and Nounly use sandboxed srcdoc. Native session replies require the main frame.
-                return ["about:srcdoc", "about:blank"].contains(url?.absoluteString ?? "") ? .allow : .cancel
+            if let frame = action.targetFrame {
+                if frame.isMainFrame && ModuleSite.trusted(url) { return .allow }
+                if !frame.isMainFrame && ["about:srcdoc", "about:blank"].contains(url?.absoluteString ?? "") { return .allow }
             }
-            return ModuleSite.trusted(url) ? .allow : .cancel
+            // Never navigate a credential-bearing WebView to the external origin.
+            // Only a user-activated link from the visible, authenticated view can
+            // present a separate browser. No forwarding of native session headers.
+            if active, page.owner == page.account.userID, ModuleSite.trusted(webView.url),
+               let external = ModuleSite.externalURL(url, linkActivated: action.navigationType == .linkActivated, visible: visible) {
+                openExternal(external)
+            }
+            return .cancel
         }
 
         func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
@@ -131,7 +158,7 @@ private struct ModulePage: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-            if active { page.state = .failed }
+            if active && (error as NSError).code != NSURLErrorCancelled { page.state = .failed }
         }
 
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { page.state = .failed }

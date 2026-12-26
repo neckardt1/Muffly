@@ -1,4 +1,5 @@
 import SwiftUI
+import SafariServices
 
 private extension Module {
     var icon: String {
@@ -30,7 +31,7 @@ private extension Module {
 
 struct MufflyShell: View {
     private enum Screen: Equatable {
-        case home, commands(Module), work(Module), practice
+        case home, commands(Module), work(Module), practice, bookManagement
     }
 
     @Binding var incoming: MufflyLink?
@@ -47,10 +48,17 @@ struct MufflyShell: View {
     @State private var cameraOpened = false
     @State private var photoCommand: CameraImportView.Command?
     @State private var screen = Screen.home
+    @State private var navigationVersion = 0
     @State private var current = Module.tasks
     @State private var showApps = false
+    @State private var pickerSelection: Module?
     @State private var showAccount = false
     @State private var pending: MufflyLink?
+    @State private var deferred: MufflyLink?
+    @State private var lastWork: [Module: Screen] = [:]
+    @State private var bookManagementOpened = false
+    private struct BrowserPage: Identifiable { let id = UUID(); let url: URL }
+    @State private var browser: BrowserPage?
     @State private var openingDot = false
     @State private var dotFailed = false
     private struct Page: Identifiable {
@@ -72,12 +80,19 @@ struct MufflyShell: View {
                 if let owner = account.userID {
                     ForEach(Module.allCases, id: \.self) { app in
                         if let page = pages[app] {
-                            WebModule(account: account, owner: owner, path: page.path)
+                            WebModule(account: account, owner: owner, path: page.path,
+                                      visible: screen == .work(app), openExternal: openBrowser)
                                 .id(page.id)
                                 .visible(screen == .work(app))
                         }
                     }
                     .id(owner)
+                    if bookManagementOpened {
+                        WebModule(account: account, owner: owner, path: "/audiobooks/?manage=1",
+                                  visible: screen == .bookManagement, openExternal: openBrowser)
+                            .id(owner)
+                            .visible(screen == .bookManagement)
+                    }
                 }
                 if let practice {
                     PracticeView(store: practice) { center(.habits) }.visible(screen == .practice)
@@ -92,10 +107,12 @@ struct MufflyShell: View {
                 switch screen {
                 case .home: commands(nil)
                 case .commands(let app): commands(app)
-                case .work, .practice: EmptyView()
+                case .work, .practice, .bookManagement: EmptyView()
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            deferredBanner
+            nowPlayingBar
             Divider()
             dock
         }
@@ -112,14 +129,21 @@ struct MufflyShell: View {
         } message: {
             Text("Reduce Motion is on. This plays 16 seconds of rapid motion, flashes and sound.")
         }
-        .sheet(isPresented: $showApps) { picker }
+        .sheet(isPresented: $showApps, onDismiss: {
+            let selection = pickerSelection
+            pickerSelection = nil
+            if let selection { openModule(selection) }
+        }) { picker }
         .sheet(isPresented: $showAccount, onDismiss: {
             let afterSignIn = pending
             pending = nil
-            guard account.userID != nil else { incoming = nil; return }
-            if incoming != nil { followLink() }
-            else if let afterSignIn { navigate(afterSignIn) }
+            if let afterSignIn, account.userID != nil || !afterSignIn.needsAccount {
+                navigate(afterSignIn)
+            }
         }) { PhotoAccountView(account: account) }
+        .sheet(item: $browser, onDismiss: { followLink() }) { page in
+            ExternalBrowser(url: page.url).ignoresSafeArea()
+        }
         .alert("Couldn’t open Dot", isPresented: $dotFailed) {
             Button("Edit profile") { web(.account, "/profile") }
             Button("Cancel", role: .cancel) {}
@@ -127,37 +151,38 @@ struct MufflyShell: View {
             Text("Check your connection and your private Dot link in Account → Edit profile.")
         }
         .onChange(of: incoming, initial: true) { followLink() }
-        .onChange(of: importing) { followLink() }
+        .onChange(of: replayingIntro) { if !replayingIntro { followLink() } }
         .onChange(of: screen) {
+            navigationVersion += 1
             UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         }
         .onChange(of: PushDevice.shared.destination, initial: true) {
-            guard let kind = PushDevice.shared.destination else { return }
+            guard let destination = PushDevice.shared.destination else { return }
             PushDevice.shared.destination = nil
-            if kind == "photo-review", account.userID != nil {
-                photos(.review)
-                return
-            }
-            guard !importing else { return }
-            if kind == "habits" { study() } else { center(.photos) }
+            guard destination.owner == account.userID else { return }
+            accept(destination.link)
         }
         .task(id: phase) {
             if phase == .active {
                 PhotoBackground.endGrace()
                 account.restoreIfUnlocked()
                 await PushDevice.shared.connect(account)
+                await camera.resumeSaved()
             } else if phase == .background && camera.isRunning && camera.progress.safeToUnplug {
                 PhotoBackground.continueBriefly()
             }
         }
         .onChange(of: account.userID) {
             if account.userID == nil {
-                incoming = nil
+                deferred = nil
                 dotFailed = false
                 PushDevice.shared.stop()
             } else { Task { await PushDevice.shared.connect(account) } }
             practice = nil
+            lastWork.removeAll()
+            bookManagementOpened = false
             if screen == .practice { center(.habits) }
+            if screen == .bookManagement { center(.books) }
             listener?.close()
             listener = nil
             if offlineShelf?.api.owner != account.userID { offlineShelf = nil }
@@ -203,23 +228,57 @@ struct MufflyShell: View {
         }
     }
 
+    @ViewBuilder private var deferredBanner: some View {
+        if let deferred {
+            Divider()
+            HStack {
+                Button("Open requested " + deferred.label, systemImage: "arrow.forward.circle") {
+                    self.deferred = nil
+                    navigate(deferred)
+                }
+                Spacer()
+                Button("Dismiss", systemImage: "xmark") { self.deferred = nil }
+                    .labelStyle(.iconOnly).foregroundStyle(.secondary)
+            }.font(.subheadline).padding(.horizontal).padding(.vertical, 8)
+        }
+    }
+
+    @ViewBuilder private var nowPlayingBar: some View {
+        if let listener, let book = listener.book, screen != .work(.books), screen != .commands(.books) {
+            Divider()
+            HStack {
+                Button {
+                    listener.browsing = false
+                    enterWork(.books)
+                } label: {
+                    Label(book.title, systemImage: "headphones").lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Button(listener.wantsPlayback ? "Pause" : "Resume",
+                       systemImage: listener.wantsPlayback ? "pause.fill" : "play.fill") {
+                    if listener.wantsPlayback { listener.pause() } else { listener.play() }
+                }.labelStyle(.iconOnly)
+            }.font(.subheadline).padding(.horizontal).padding(.vertical, 8)
+        }
+    }
+
     private func commands(_ app: Module?) -> some View {
         NavigationStack {
             List {
-                if account.userID == nil {
+                if account.userID == nil && app != .alarm {
                     Section {
                         row("Sign in", "person.crop.circle", .blue) { showAccount = true }
                     }
                 }
                 if let app {
-                    if pages[app] != nil {
-                        Section { row("Resume", "arrow.uturn.forward", app.color) { screen = .work(app) } }
+                    if lastWork[app] != nil {
+                        Section { row("Resume", "arrow.uturn.forward", app.color) { openModule(app) } }
                     }
                     moduleCommands(app)
                 } else {
                     home
                 }
-                if unavailable {
+                if unavailable, app != nil, app != .alarm, app != .account {
                     Section {
                         Button("Retry unavailable counts", systemImage: "arrow.clockwise") { Task { await refresh() } }
                     } footer: {
@@ -256,35 +315,53 @@ struct MufflyShell: View {
         guard let owner = account.userID else { return }
         let updated = try? await CommandData.load(account: account, owner: owner)
         guard !Task.isCancelled, owner == account.userID else { return }
-        data = updated ?? CommandData()
-        unavailable = data.tasks == nil || data.practice == nil || data.sites == nil || data.books == nil
+        unavailable = updated?.complete != true
+        if let updated { data = updated.fillingMissing(from: data) }
     }
 
     @ViewBuilder private var home: some View {
-        Section("Today") {
-            row("Tasks", Module.tasks.icon, .blue, data.tasks.map { "\($0.tasks.count) open" }) { center(.tasks) }
-            row("Habit practice", Module.habits.icon, .green, due) { center(.habits) }
-            row("Alarm", Module.alarm.icon, .orange) { center(.alarm) }
+        if let owner = account.userID {
+            DailyHomePanel(account: account, owner: owner, open: openDailyAction, openPractice: study,
+                           openTask: { web(.tasks, "/tasks/?edit=" + $0.uuidString.lowercased()) },
+                           openTasks: { openModule(.tasks) })
+                .id(owner)
+        }
+        Section {
+            WakeHomeRow { center(.alarm) }
             if !camera.suggestions.isEmpty {
                 row("Review suggestions", "photo.stack", .orange, "\(camera.suggestions.count)") { photos(.review) }
             }
         }
-        if let pinned = data.tasks?.pinned(at: .now), !pinned.isEmpty {
-            Section("Pinned tasks") {
-                ForEach(pinned.prefix(3)) { task in
-                    row(task.title, "pin", .blue) { web(.tasks, "/tasks/?edit=" + task.id.uuidString.lowercased()) }
-                }
-            }
-        }
-        Section("Library") {
-            row("Photos", Module.photos.icon, .orange, camera.activity.events.isEmpty ? nil : camera.title) { center(.photos) }
-            row("Audiobooks", Module.books.icon, .purple, data.books.map { "\($0.count)" }) { center(.books) }
-            row("Nounly", Module.nounly.icon, .indigo) { nounly() }
-            row("Sites", Module.sites.icon, .teal, data.sites.map { "\($0.count)" }) { center(.sites) }
+        Section("Apps") {
+            row("Tasks", Module.tasks.icon, .blue) { openModule(.tasks) }
+            row("Habits", Module.habits.icon, .green) { openModule(.habits) }
+            row("Photos", Module.photos.icon, .orange, camera.activity.events.isEmpty ? nil : camera.title) { openModule(.photos) }
+            row("Audiobooks", Module.books.icon, .purple) { openModule(.books) }
+            row("Nounly", Module.nounly.icon, .indigo) { openModule(.nounly) }
+            row("Sites", Module.sites.icon, .teal) { openModule(.sites) }
         }
     }
 
-    private var due: String? { data.practice.map { "\($0.recalls + $0.actions) due" } }
+    private func openDailyAction(_ action: DailyHomeData.Action) {
+        let path: String
+        switch action.kind {
+        case "task": path = "/tasks/?edit=" + action.target
+        case "practice": path = "/recall/?set=" + action.target
+        case "site": path = "/sites/" + action.target
+        case "book": path = "/audiobooks/?book=" + action.target
+        default: return
+        }
+        if let url = URL(string: "https://" + ModuleSite.host + path), let link = MufflyLink(url) {
+            navigate(link)
+        }
+    }
+
+    private var guidedRound: CommandData.Practice.Round? { data.practice?.rounds.first { !$0.independent } }
+    private var practiceDetail: String? {
+        if let round = guidedRound { return "\(round.answered) / \(round.total)" }
+        if data.practice?.completedToday == true { return "Done today" }
+        return nil
+    }
 
     @ViewBuilder private func moduleCommands(_ app: Module) -> some View {
         switch app {
@@ -301,11 +378,13 @@ struct MufflyShell: View {
             }
         case .habits:
             Section("Practice") {
-                row("Practice now", "play.fill", .green, due) { study() }
+                row(guidedRound == nil ? "Practice now" : "Resume daily practice", "play.fill", .green, practiceDetail) {
+                    study(guidedRound?.id)
+                }
                 row("Study library", "books.vertical", .green) { web(app, "/recall/") }
                 row("Browse cards", "rectangle.stack", .green) { web(app, "/recall/?view=browse") }
             }
-            if let rounds = data.practice?.rounds, !rounds.isEmpty {
+            if let rounds = data.practice?.rounds.filter({ $0.independent }), !rounds.isEmpty {
                 Section("In progress") {
                     ForEach(rounds, id: \.id) { round in
                         row(round.independent ? "Resume set" : "Daily practice", "play", .green, "\(round.answered) / \(round.total)") {
@@ -335,22 +414,22 @@ struct MufflyShell: View {
                     let player = listener ?? ListeningPlayer(shelf: shelf)
                     listener = player
                     player.resume(book)
-                    screen = .work(.books)
+                    enterWork(.books)
                 }
             }
             Section {
                 if let listener, let book = listener.book {
                     HStack {
-                        Button("Now Playing · " + book.title) { listener.browsing = false; screen = .work(.books) }
+                        Button("Now Playing · " + book.title) { listener.browsing = false; enterWork(.books) }
                         Spacer()
-                        Button(listener.playing || listener.preparing ? "Pause" : "Resume") {
-                            if listener.playing || listener.preparing { listener.pause() } else { listener.play() }
+                        Button(listener.wantsPlayback ? "Pause" : "Resume") {
+                            if listener.wantsPlayback { listener.pause() } else { listener.play() }
                         }
                     }.buttonStyle(.borderless)
                 }
                 if let shelf = offlineShelf { OfflineAudio(shelf: shelf) }
                 row("Book library", app.icon, app.color, data.books.map { "\($0.count)" }) { listen() }
-                row("Add or share a book", "person.badge.plus", app.color) { web(.account, "/audiobooks/") }
+                row("Add or share a book", "person.badge.plus", app.color) { manageBooks() }
             }
             if let entries = data.books, !entries.isEmpty {
                 Section("Listen") {
@@ -368,9 +447,7 @@ struct MufflyShell: View {
                 }
             }
         case .alarm:
-            if let owner = account.userID {
-                WakePanel(owner: owner).id(owner)
-            }
+            WakePanel(owner: account.userID).id(account.userID)
         case .nounly:
             Section { row("Practice nouns", app.icon, app.color) { nounly() } }
         case .sites:
@@ -390,7 +467,7 @@ struct MufflyShell: View {
                 Section(email) {
                     row("Edit profile", "person.crop.circle", .blue) { web(app, "/profile") }
                     row("Sharing", "person.2", .blue) { web(app, "/settings/sharing") }
-                    row("Account settings & sign out", "gear", .secondary) { showAccount = true }
+                    row("Device settings & sign out", "gear", .secondary) { showAccount = true }
                         .disabled(importing)
                 }
             }
@@ -417,15 +494,70 @@ struct MufflyShell: View {
         screen = .commands(app)
     }
 
+    private func enterWork(_ app: Module) {
+        if app != .account { current = app }
+        screen = .work(app)
+        lastWork[app] = screen
+    }
+
+    // The launcher has the same meaning for a new and an already-used module:
+    // open its useful working surface, retaining an existing draft or native view.
+    private func openModule(_ app: Module) {
+        guard account.userID != nil || !MufflyLink.module(app).needsAccount else {
+            navigate(.module(app))
+            return
+        }
+        if let saved = lastWork[app] {
+            if saved == .practice, practice?.state.round?.finished == true {
+                lastWork.removeValue(forKey: app)
+                center(app)
+                return
+            }
+            if app != .account { current = app }
+            screen = saved
+            return
+        }
+        switch app {
+        case .tasks: web(.tasks, "/tasks/")
+        case .habits, .alarm, .account: center(app)
+        case .photos: photos()
+        case .books: listen()
+        case .nounly: nounly()
+        case .sites: web(.sites, "/sites/")
+        }
+    }
+
     private func followLink() {
-        guard let link = incoming, !importing, !showAccount else { return }
+        guard let link = incoming else { return }
         incoming = nil
-        showApps = false
+        accept(link)
+    }
+
+    private func accept(_ link: MufflyLink) {
+        deferred = nil
+        if showAccount {
+            // The latest requested route may replace a sign-in intent. When an
+            // already-signed-in user is editing settings, offer a deliberate jump.
+            if account.userID == nil || pending != nil { pending = link }
+            else { deferred = link }
+            return
+        }
+        if replayingIntro || browser != nil || camera.presentingUI {
+            deferred = link
+            return
+        }
+        if showApps || pickerSelection != nil {
+            // Don't try to present another sheet while the picker is dismissing.
+            pickerSelection = nil
+            showApps = false
+            deferred = link
+            return
+        }
         navigate(link)
     }
 
     private func navigate(_ link: MufflyLink) {
-        if account.userID == nil && link != .home && link != .apps {
+        if account.userID == nil && link.needsAccount {
             pending = link
             showAccount = true
             return
@@ -433,34 +565,49 @@ struct MufflyShell: View {
         switch link {
         case .home: screen = .home
         case .apps: showApps = true
-        case .commands(let app): center(app)
+        case .module(let app): openModule(app)
         case .web(let app, let path): web(app, path)
         case .nounly: nounly()
-        case .book(let slug):
-            current = .books
-            listen(slug)
+        case .practice(let id): study(id)
+        case .book(let slug): listen(slug)
+        case .bookManagement: manageBooks()
+        case .photos(let destination):
+            switch destination {
+            case .main: openModule(.photos)
+            case .review: photos(.review)
+            case .activity: photos(.activity)
+            }
         case .dot: openDot()
+        case .browser(let url): openBrowser(url)
         }
+    }
+
+    private func openBrowser(_ url: URL) {
+        browser = BrowserPage(url: url)
     }
 
     private func openDot() {
         guard let owner = account.userID, !openingDot else { return }
         openingDot = true
+        let requestedVersion = navigationVersion
         Task {
             defer { openingDot = false }
             do {
                 let destination = try await CommandData.dotLink(account: account, owner: owner)
                 guard account.userID == owner else { return }
+                guard navigationVersion == requestedVersion, !showAccount, !showApps, !camera.presentingUI else {
+                    deferred = .dot
+                    return
+                }
                 guard let destination else {
-                    if pages[.account]?.path == "/profile" { screen = .work(.account) }
-                    else { web(.account, "/profile") }
+                    web(.account, "/profile")
                     return
                 }
                 openURL(destination) { opened in
                     if !opened && owner == account.userID { dotFailed = true }
                 }
             } catch {
-                if owner == account.userID { dotFailed = true }
+                if owner == account.userID, navigationVersion == requestedVersion { dotFailed = true }
             }
         }
     }
@@ -471,23 +618,33 @@ struct MufflyShell: View {
             showAccount = true
             return
         }
-        if app != .account { current = app }
-        pages[app] = Page(path: path)
-        screen = .work(app)
+        if pages[app]?.path != path { pages[app] = Page(path: path) }
+        enterWork(app)
     }
 
     private func nounly() {
         current = .nounly
-        if pages[.nounly] != nil { screen = .work(.nounly) }
+        if pages[.nounly] != nil { enterWork(.nounly) }
         else { web(.nounly, "/nounly/") }
     }
 
     private func study(_ id: UUID? = nil) {
-        guard let owner = account.userID else { showAccount = true; return }
+        guard let owner = account.userID else { navigate(.practice(id)); return }
         let session = practice ?? PracticeStore(api: AccountAPI(account: account, owner: owner))
+        if (session.busy || session.sending), id?.uuidString.lowercased() != session.state.round?.id {
+            deferred = .practice(id)
+            return
+        }
         practice = session
         current = .habits
         screen = .practice
+        lastWork[.habits] = screen
+        // Resuming the current set should not fetch over a locally-revealed card.
+        if let round = session.state.round, !round.finished,
+           id?.uuidString.lowercased() == round.id || id == nil {
+            if !session.state.pending.isEmpty || !session.state.feedback.isEmpty { Task { await session.sync() } }
+            return
+        }
         Task { await session.open(id?.uuidString.lowercased()) }
     }
 
@@ -499,25 +656,42 @@ struct MufflyShell: View {
     }
 
     private func listen(_ slug: String? = nil) {
-        guard let owner = account.userID else { showAccount = true; return }
+        guard let owner = account.userID else {
+            navigate(slug.map(MufflyLink.book) ?? .module(.books))
+            return
+        }
         let player = listener ?? ListeningPlayer(shelf: library(owner))
         listener = player
-        screen = .work(.books)
+        enterWork(.books)
         if let slug { player.select(slug) } else { player.browsing = true }
     }
 
+    private func manageBooks() {
+        guard account.userID != nil else { navigate(.bookManagement); return }
+        bookManagementOpened = true
+        current = .books
+        screen = .bookManagement
+    }
+
     private func photos(_ action: CameraImportView.Command? = nil, sample: Bool = false) {
+        if account.userID == nil, !sample, case .review? = action {
+            navigate(.photos(.review))
+            return
+        }
         cameraOpened = true
         if sample { camera.start(.sample) }
         photoCommand = action
-        current = .photos
-        screen = .work(.photos)
+        enterWork(.photos)
     }
 
     private var dock: some View {
         HStack(spacing: 0) {
             tab("Account", Module.account.icon, screen == .commands(.account) || screen == .work(.account)) { center(.account) }
-            tab(current.rawValue, current.icon, screen == .commands(current) || screen == .work(current) || screen == .practice) { center(current) }
+            tab(current.rawValue, current.icon, screen == .commands(current) || screen == .work(current) || screen == .practice || screen == .bookManagement) {
+                if screen == .work(current) || screen == .practice || screen == .bookManagement { center(current) }
+                else { openModule(current) }
+            }
+            .accessibilityHint("Switch to your work or show commands for the current app")
             tab("Dot", openingDot ? "hourglass" : "bubble.left", false) { navigate(.dot) }
                 .disabled(openingDot)
             tab("Apps", "square.grid.2x2", showApps) { showApps = true }
@@ -544,11 +718,8 @@ struct MufflyShell: View {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 100))], spacing: 22) {
                 ForEach(Module.allCases.filter { $0 != .account }, id: \.self) { app in
                     Button {
+                        pickerSelection = app
                         showApps = false
-                        current = app
-                        if app == .nounly && account.userID != nil { nounly(); return }
-                        if app == .habits && practice != nil { screen = .practice; return }
-                        screen = pages[app] != nil || (app == .books && listener != nil) || (app == .photos && cameraOpened) ? .work(app) : .commands(app)
                     } label: {
                         VStack {
                             Image(systemName: app.icon).font(.title).foregroundStyle(.white)
@@ -563,6 +734,25 @@ struct MufflyShell: View {
         }
         .presentationDetents([.height(280), .medium])
         .presentationDragIndicator(.visible)
+    }
+}
+
+private struct ExternalBrowser: UIViewControllerRepresentable {
+    @Environment(\.dismiss) private var dismiss
+    let url: URL
+
+    func makeCoordinator() -> Coordinator { Coordinator { dismiss() } }
+    func makeUIViewController(context: Context) -> SFSafariViewController {
+        let controller = SFSafariViewController(url: url)
+        controller.delegate = context.coordinator
+        return controller
+    }
+    func updateUIViewController(_ controller: SFSafariViewController, context: Context) {}
+
+    @MainActor final class Coordinator: NSObject, SFSafariViewControllerDelegate {
+        let finish: () -> Void
+        init(finish: @escaping () -> Void) { self.finish = finish }
+        func safariViewControllerDidFinish(_ controller: SFSafariViewController) { finish() }
     }
 }
 

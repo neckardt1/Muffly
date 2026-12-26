@@ -123,7 +123,7 @@ test("Pages serves the app and separate OAuth consent on the custom domain and b
     const { applinks: { details: [app] } } = await association.json();
     assert.deepEqual(app.appIDs, ["TEST123456.com.neckardt.Muffly"]);
     const paths = app.components.filter(rule => !rule.exclude).map(rule => rule["/"]);
-    for (const path of ["/", "/apps/", "/recall/", "/tasks/", "/sites/*", "/audiobooks/", "/nounly/", "/profile", "/settings/sharing"]) {
+    for (const path of ["/", "/apps/", "/recall/", "/tasks/", "/sites/*", "/audiobooks/", "/nounly/", "/profile", "/settings/sharing", "/photos/", "/photos/review", "/photos/activity", "/alarm/"]) {
       assert(paths.includes(path));
     }
     assert(!paths.some(path => path.startsWith("/oauth") || path === "/*"));
