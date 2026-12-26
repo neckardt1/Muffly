@@ -26,10 +26,17 @@ export function bookProgress(book:Book,position:number,speed:number,duration=0) 
     (partial?" ready":" left")+" at "+(speed/100).toFixed(2)+"×",finished:false};
 }
 
+function bookSpeed(user:string,slug:string) {
+  const key = shelf(user);
+  const choices = read<Record<string,number>>(key+":rates",{});
+  const values = Object.values(choices);
+  return choices[slug] ?? (values.length ? 5*Math.round(values.reduce((a,b)=>a+b,0)/values.length/5) : read<number>(key+":speed",100));
+}
+
 function Player({user, book,auto}: {user: string; book: Book; auto:boolean}) {
   const ref = useRef<HTMLAudioElement>(null);
-  const speedKey = shelf(user) + ":speed";
-  const [speed, setSpeed] = useState(() => read(speedKey, 100));
+  const speedKey = shelf(user) + ":rates";
+  const [speed, setSpeed] = useState(() => bookSpeed(user,book.slug));
   const [log, setLog] = useState(() => historyFor(user,book.slug));
   const [url, setUrl] = useState("");
   const [attempt, setAttempt] = useState(0);
@@ -114,7 +121,7 @@ function Player({user, book,auto}: {user: string; book: Book; auto:boolean}) {
   function rate(next: number) {
     ref.current!.playbackRate = next/100;
     setSpeed(next);
-    localStorage.setItem(speedKey,String(next));
+    localStorage.setItem(speedKey,JSON.stringify({...read(speedKey,{}),[book.slug]:next}));
   }
   function moment(item: Listen) {
     const label = item.listener === user ? "You" : item.label + (item.listener === book.owner_id ? " · Owner" : "");
@@ -267,6 +274,9 @@ function Library({ user }: {user: string}) {
     window.addEventListener("online",start);
     return ()=>{active=false;clearTimeout(retry);document.removeEventListener("visibilitychange",start);window.removeEventListener("online",start);};
   },[verified,automatic,cellular,connection,user,isCurrent]);
+  const [session,setSession] = useState("");
+  const [playing,setPlaying] = useState(false);
+  const media = useRef<HTMLAudioElement|null>(null);
   const [auto,setAuto] = useState("");
   const [,redraw] = useState(0);
   const selected = books.find(b => b.slug === params.get("book"));
@@ -288,7 +298,7 @@ function Library({ user }: {user: string}) {
         setStatus("");
         const reload = !selected && Date.now()-lastHistory>120000;
         if (reload) lastHistory=Date.now();
-        for (const book of list) if (book.slug !== selected?.slug &&
+        for (const book of list) if (book.slug !== selected?.slug && book.slug !== session &&
           (reload || needsSync(user,book.slug))) void sync(user,book.slug).then(()=>{
             if (active) redraw(n=>n+1);
           }).catch(()=>{});
@@ -306,7 +316,7 @@ function Library({ user }: {user: string}) {
       window.removeEventListener("offline",load);
       window.removeEventListener("focus",load);
     };
-  },[user,isCurrent,selected?.slug]);
+  },[user,isCurrent,selected?.slug,session]);
 
   async function add(file: File) {
     setProgress(0);
@@ -324,10 +334,25 @@ function Library({ user }: {user: string}) {
     finally { setProgress(undefined); }
   }
 
-  const speed = read<number>(key+":speed",100);
+  const current = books.find(b=>b.slug===session);
+  const deck = current ?? selected;
+  function choose(book:Book,play:boolean) {
+    if (current && book.slug!==session && !play && playing) {
+      setParams({book:book.slug});
+      return;
+    }
+    if (book.slug!==session) {
+      media.current=null;
+      setPlaying(false);
+      setSession("");
+    }
+    if (current && book.slug===session && play && media.current?.paused) void media.current.play().catch(()=>{});
+    setAuto(play ? book.slug : "");
+    setParams({book:book.slug});
+  }
   const rows = selected ? [] : books.map(book=>{
     const mine = historyFor(user,book.slug).filter(e=>e.listener===user);
-    const info = bookProgress(book,mine[0]?.seconds??0,speed,read(key+":"+book.slug+":duration",0));
+    const info = bookProgress(book,mine[0]?.seconds??0,bookSpeed(user,book.slug),read(key+":"+book.slug+":duration",0));
     const stamp = info.finished ? 0 : mine.find(e=>e.played!==false && e.seconds>0)?.at_ms??0;
     return {book,text:info.text,stamp};
   });
@@ -335,18 +360,30 @@ function Library({ user }: {user: string}) {
 
   return <>
     {status && <p role="status">{status}</p>}
-    {selected ? <>
-      <button onClick={() => setParams({})}>‹ Library</button>
-      {usage && <small>{storageLabel(usage[selected.slug]??0)} on this device</small>}
-      <Player auto={auto===selected.slug} key={selected.slug} user={user} book={selected}/>
-    </> : <>
+    {selected && <button onClick={() => setParams({})}>‹ Library</button>}
+    {current && selected?.slug!==session && media.current && <div className="now-playing">
+      <button onClick={()=>setParams({book:session})}>Now Playing · {current.title}</button>
+      <button onClick={()=>{
+        const el=media.current;
+        if (!el) return;
+        if (!el.paused) el.pause();
+        else void el.play().catch(()=>setParams({book:session}));
+      }}>{playing?"Pause":"Resume"}</button>
+    </div>}
+    {deck && <div key={deck.slug} hidden={selected?.slug!==deck.slug}
+      onPlayCapture={e=>{media.current=e.target as HTMLAudioElement;setSession(deck.slug);setPlaying(true);}}
+      onPauseCapture={e=>{if(e.target===media.current) setPlaying(false);}}>
+      {usage && <small>{storageLabel(usage[deck.slug]??0)} on this device</small>}
+      <Player auto={auto===deck.slug} user={user} book={deck}/>
+    </div>}
+    {selected && deck!==selected && <button onClick={()=>choose(selected,true)}>Play {selected.title}</button>}
+    {!selected && <>
       <h1>Audiobooks</h1>
       {usage && <strong>{storageLabel(books.reduce((n,b)=>n+(usage[b.slug]??0),0))} on this device</strong>}
       {recent.length>0 && <section>
         <h2>Continue Listening</h2>
         {recent.map(({book,text})=><button className="resume-book" key={book.slug} onClick={()=>{
-          setAuto(book.slug);
-          setParams({book:book.slug});
+          choose(book,true);
         }}>▶ {book.title}<small>{text}</small></button>)}
       </section>}
       {books.some(b=>b.edition) && <>
@@ -362,7 +399,7 @@ function Library({ user }: {user: string}) {
           "This browser can’t detect Wi-Fi. Auto-save paused." : "Waiting for Wi-Fi."} Playback buffers about 2 hours, including on cellular.</small>}
         <small>{offline} · While Audiobooks is open</small>
       </>}
-      {rows.map(({book,text}) => <button key={book.slug} className="book" onClick={() => setParams({book:book.slug})}>
+      {rows.map(({book,text}) => <button key={book.slug} className="book" onClick={() => choose(book,false)}>
         <span>{book.title}<small>{text}</small></span>
         {usage && <small>{storageLabel(usage[book.slug]??0)} local</small>}</button>)}
       <label className="primary">{progress === undefined ? "＋ Add book" : "Uploading " + progress + "%"}

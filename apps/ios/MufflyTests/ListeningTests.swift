@@ -3,6 +3,16 @@ import Testing
 @testable import Muffly
 
 struct ListeningTests {
+    @Test func explicitRatesOnly() {
+        var rates = ListeningRates(choices: [:], fallback: 115)
+        #expect(rates.speed("A") == 115)
+        rates.choices["A"] = 120
+        #expect(rates.speed("B") == 120)
+        rates.choices["C"] = 155
+        #expect(rates.speed("B") == 140)
+        #expect(rates.speed("A") == 120)
+    }
+
     @Test func continueOnlyMyPlayback() {
         let me = UUID(), peer = UUID()
         var log = ListeningLog()
