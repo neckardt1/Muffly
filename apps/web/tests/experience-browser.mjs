@@ -322,7 +322,7 @@ export async function checkExperience(origin, remote) {
 
     // The same HTML runs in the embedded host. Only the main page owns the
     // authenticated session and may route granted actions through the bridge.
-    const embedded = await browser.newPage();
+    const embedded = await browser.newPage({viewport:{width:390,height:744}});
     const commands = [];
     const nativeJoined = await realtime(embedded);
     let denyScreen = true, delayRegistry = false;
@@ -357,6 +357,22 @@ export async function checkExperience(origin, remote) {
     await resume();
     await local.getByText("available").waitFor();
     const nativeFrame = embedded.frames()[1];
+    // SwiftUI has sized the host already. A second dock-sized scroll range
+    // here would move the whole frame (including its fixed toolbar) on swipe.
+    const checkViewport = async () => {
+      await embedded.waitForFunction(height => innerHeight===height &&
+        document.querySelector("iframe.experience").clientHeight===height, embedded.viewportSize().height);
+      assert.ok(await embedded.evaluate(() => {
+        window.scrollTo(0,500);
+        const frame=document.querySelector("iframe.experience").getBoundingClientRect();
+        return scrollY===0 && frame.top===0 && Math.round(frame.bottom)===innerHeight;
+      }));
+    };
+    await checkViewport();
+    await nativeFrame.evaluate(() => {
+      document.body.insertAdjacentHTML("beforeend",'<div style="height:3200px"></div><input id="note">');
+      scrollTo(0,640);
+    });
     gate = Promise.withResolvers();
     hold = true;
     const delayed = embedded.waitForRequest(r => r.url().endsWith("/rpc/tasks_read") && r.method() === "POST");
@@ -381,9 +397,17 @@ export async function checkExperience(origin, remote) {
     await resync;
     await embedded.locator("iframe.experience").waitFor();
     await local.locator('button[data-draft="retained"]').waitFor();
+    await checkViewport();
+    assert.equal(await nativeFrame.evaluate(()=>scrollY),640);
     delayRegistry = false;
     gate.resolve();
     await local.locator('button[data-draft="retained"][data-feedback="Checked"]').waitFor();
+    await local.locator("#note").fill("Unsaved");
+    await embedded.setViewportSize({width:390,height:420});
+    await checkViewport();
+    assert.equal(await nativeFrame.evaluate(()=>document.activeElement.value),"Unsaved");
+    await embedded.setViewportSize({width:390,height:744});
+    await checkViewport();
     await local.getByText("Keep").click();
     await local.getByText("pending").waitFor();
     await embedded.frames()[1].evaluate(()=>muffly("open",{path:"/photos/review/"}));
