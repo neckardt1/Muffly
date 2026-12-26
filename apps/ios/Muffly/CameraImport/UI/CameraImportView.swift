@@ -3,6 +3,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct CameraImportView: View {
+    @Environment(\.colorScheme) private var scheme
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
     enum Command { case activity, setup, review, folder }
@@ -253,37 +254,20 @@ struct CameraImportView: View {
             expandable("Originals", detail: copy.timing.breakdown + "\n\(copy.knownShots) previously imported. Copied originals stay on this iPhone until processing.") {
                 meter("Originals", copy.copied, copy.total, "tray.and.arrow.down", "photos",
                       empty: reading ? "Counting" : (copy.stage == .checking ? "No new RAWs" : "Waiting"),
-                      rate: dataRate(copy.rates.copy))
+                      rate: dataRate(copy.rates.copy), color: copy.safeToUnplug ? doneColor : .secondary)
             }
             row("Camera copy", copy.safeToUnplug && !sample ? "Safe to unplug" :
                 (reading ? "Keep connected" : (model.copyError != nil ? "Interrupted" : "Idle")), "cable.connector")
-                .foregroundStyle(copy.safeToUnplug && !sample ? Color.green : Color.primary)
+                .foregroundStyle(copy.safeToUnplug && !sample ? doneColor : Color.primary)
             Divider()
-            expandable("Previews", detail: "\(bytes(state.usage.previewUploaded)) sent this run · \(bytes(state.plannedPreviewBytes)) known preview payload. Small JPEGs are stripped of metadata.") {
-                meter("Previews", state.previewsSent, state.previewTotal, "arrow.up.circle", "uploaded",
-                      rate: dataRate(state.rates.previews))
-            }
-            expandable("Shortlist", detail: "Codex ranks each burst independently from its uploaded previews. Only shortlisted originals are sent for editing.") {
-                meter("Shortlist", state.burstsDone, state.bursts, "rectangle.stack", "bursts",
-                      rate: countRate(state.rates.shortlists))
-            }
-            expandable("RAW uploads", detail: "\(bytes(state.usage.rawUploaded)) sent this run · \(bytes(state.plannedRAWBytes)) known shortlist RAW payload. Up to three transfers run at once.") {
-                row("RAW uploads", withRate(state.rawUploadsInFlight > 0 || state.rawUploadsQueued > 0 ?
-                    "\(state.rawUploadsInFlight) active · \(state.rawUploadsQueued) queued" : "None active",
-                    dataRate(state.rates.raws)), "arrow.up.doc")
-            }
-            expandable("RAW edits", detail: "Edits are developed on the server. JPEG download: \(bytes(state.usage.downloaded)) received this run" +
-                       (dataRate(state.rates.downloads).map { " · " + $0 } ?? "") + ". A finished pick can be reviewed while other jobs continue.") {
-                meter("RAW edits", state.editsDone, state.edits, "slider.horizontal.3", "processed",
-                      empty: state.burstsDone < state.bursts ? "Awaiting shortlist" : nil, rate: countRate(state.rates.edits))
-            }
+            transferStages
             row("Background", reading ? "Keep Muffly open" :
                 (model.waitingForUnlock ? "Unlock to renew access" :
                     (model.processing ? (model.canSwitchApps ? "Can switch apps" : "Queuing transfers") : "Idle")),
                 "app.badge.checkmark")
             Divider()
             expandable("Review", detail: "Automatic keepers are saved to Photos. Optional finished edits stay available for review even while the rest of the import runs.") {
-                row("Review", "\(automatic) \(model.previewOnly ? "picked" : "auto-saved") · \(optional) ready", "photo.stack")
+                row("Review", "\(automatic) \(model.previewOnly ? "picked" : "auto-saved") · \(optional) ready", "photo.stack", color: optional + automatic > 0 ? doneColor : .secondary)
             }
             if !sample {
                 Divider()
@@ -295,9 +279,9 @@ struct CameraImportView: View {
                 .font(.subheadline).disabled(model.changingPhotoNetwork)
                 expandable("Transfer data", detail: "Photo payload bytes measured this run, including observed partial transfers. Estimates exclude protocol overhead and can grow as the shortlist arrives. Downloads use an estimated 8 MB per pending edit until a measured average is available; rejected edits need no JPEG download.") {
                     VStack(spacing: 5) {
-                        row("Sent", "\(bytes(state.usage.uploaded))", "arrow.up")
+                        row("Sent", "\(bytes(state.usage.uploaded))", "arrow.up", color: uploadColor)
                         row("Known upload", "\(bytes(state.plannedUploadBytes))\(state.burstsDone < state.bursts ? " +" : "")", "chart.bar")
-                        row("Received", "\(bytes(state.usage.downloaded))", "arrow.down")
+                        row("Received", "\(bytes(state.usage.downloaded))", "arrow.down", color: downloadColor)
                         row("Est. download", state.edits == 0 && state.burstsDone < state.bursts ? "Awaiting shortlist" : "~" + bytes(state.estimatedDownloadBytes), "chart.bar")
                     }
                 }
@@ -305,6 +289,42 @@ struct CameraImportView: View {
             if photosBlocked && !sample { notice("Add to Photos is off. Edits can continue; enable access to save approved photos.") }
         }
         .padding(16).background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    // Keep text in the system foreground. Icons and bars add a direction or location cue.
+    private var uploadColor: Color { scheme == .dark ? .blue : Color(red: 0, green: 0.32, blue: 0.72) }
+    private var downloadColor: Color { scheme == .dark ? .teal : Color(red: 0, green: 0.40, blue: 0.39) }
+    private var serverColor: Color { scheme == .dark ? .orange : Color(red: 0.52, green: 0.31, blue: 0) }
+    private var doneColor: Color { scheme == .dark ? .green : Color(red: 0.12, green: 0.40, blue: 0.20) }
+
+    @ViewBuilder private var transferStages: some View {
+        expandable("Previews", detail: "\(state.previewBurstsInFlight) active · \(state.previewBurstsQueued) queued. Up to two bursts upload small JPEGs from this phone at once. \(bytes(state.usage.previewUploaded)) sent of \(bytes(state.plannedPreviewBytes)) planned.") {
+            meter("Upload previews", state.previewsSent, state.previewTotal, "arrow.up.circle.fill", "",
+                  rate: dataRate(state.rates.previews), color: uploadColor)
+        }
+        expandable("Shortlist", detail: "On the server, Codex checks each burst’s previews. Only shortlisted RAWs need to upload.") {
+            meter("Shortlist", state.burstsDone, state.bursts, "server.rack", "bursts",
+                  rate: countRate(state.rates.shortlists), color: serverColor)
+        }
+        expandable("RAW uploads", detail: "\(state.rawUploadsInFlight) active · \(state.rawUploadsQueued) queued. Up to three RAWs upload at once. \(bytes(state.usage.rawUploaded)) sent of \(bytes(state.plannedRAWBytes)) planned.") {
+            row("RAW uploads", transferStatus(state.rawUploadsInFlight, state.rawUploadsQueued, rate: state.rates.raws),
+                "arrow.up.circle.fill", color: uploadColor)
+        }
+        expandable("RAW edits", detail: "On the server, darktable develops each RAW and Codex assesses the edit. Rejected edits count here and need no download.") {
+            meter("Server edits", state.serverEditsDone, state.edits, "server.rack", "results",
+                  empty: state.burstsDone < state.bursts ? "Awaiting shortlist" : nil,
+                  rate: countRate(state.rates.edits), color: serverColor)
+        }
+        expandable("JPEG downloads", detail: "\(state.jpegDownloadsInFlight) active · \(state.jpegDownloadsQueued) queued. Up to two finished JPEGs download to this phone at once. \(state.jpegDownloadsDone) received · \(bytes(state.usage.downloaded)) this run.") {
+            row("JPEG downloads", transferStatus(state.jpegDownloadsInFlight, state.jpegDownloadsQueued,
+                rate: state.rates.downloads, received: state.jpegDownloadsDone), "arrow.down.circle.fill", color: downloadColor)
+        }
+    }
+
+    private func transferStatus(_ active: Int, _ queued: Int, rate: RollingRate, received: Int = 0) -> String {
+        if active + queued > 0 && model.waitingForWiFi { return "Waiting for Wi-Fi" }
+        let idle = received > 0 ? "\(received) received" : "Idle"
+        return withRate(active > 0 ? "\(active) active" : (queued > 0 ? "\(queued) queued" : idle), dataRate(rate))
     }
 
     private func expandable<Content: View>(_ id: String, detail: String, @ViewBuilder content: () -> Content) -> some View {
@@ -428,10 +448,13 @@ struct CameraImportView: View {
     }
 
     private func meter(_ name: String, _ done: Int, _ total: Int, _ icon: String, _ unit: String,
-                       empty: String? = nil, rate: String? = nil) -> some View {
+                       empty: String? = nil, rate: String? = nil, color: Color) -> some View {
         VStack(spacing: 5) {
-            row(name, withRate(total > 0 ? "\(done) / \(total) \(unit)" : (empty ?? (complete ? "None" : "Waiting")), rate), icon)
+            let count = "\(done) / \(total)" + (unit.isEmpty ? "" : " " + unit)
+            row(name, withRate(total > 0 ? count : (empty ?? (complete ? "None" : "Waiting")), rate), icon, color: color)
             ProgressView(value: Double(max(0, min(done, total))), total: Double(max(1, total)))
+                .tint(color)
+                .accessibilityHidden(total <= 0)
                 .opacity(total > 0 ? 1 : 0.25)
                 .accessibilityLabel(name)
         }
@@ -480,12 +503,12 @@ struct CameraImportView: View {
         return "This step is taking longer than usual. You can pause and resume."
     }
 
-    private func row(_ name: String, _ value: String, _ icon: String) -> some View {
+    private func row(_ name: String, _ value: String, _ icon: String, color: Color = .secondary) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Image(systemName: icon).frame(width: 18).foregroundStyle(.secondary).accessibilityHidden(true)
+            Image(systemName: icon).frame(width: 18).foregroundStyle(color).accessibilityHidden(true)
             Text(name).foregroundStyle(.secondary)
             Spacer(minLength: 2)
-            Text(value).fontWeight(.medium).lineLimit(1).minimumScaleFactor(0.8)
+            Text(value).fontWeight(.medium).lineLimit(2).minimumScaleFactor(0.8)
                 .multilineTextAlignment(.trailing).monospacedDigit()
         }
         .font(.subheadline).accessibilityElement(children: .combine)

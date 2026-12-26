@@ -717,6 +717,7 @@ struct ImportTests {
         model.read(.camera, source: card)
         try await until { !model.suggestions.isEmpty && service.previewActive > 0 }
         #expect(!releaseSlow && model.processing && model.canDecide)
+        #expect(model.progress.previewBurstsInFlight == 1 && model.progress.jpegDownloadsDone == 1)
         #expect(service.rawPaths.count == 1 && service.jobs.count == 2)
         let edit = try #require(model.suggestions.first)
         await model.decide(edit, keep: true)
@@ -725,6 +726,34 @@ struct ImportTests {
         try await until { !model.processing }
         #expect(model.error == nil && service.jobs.count == 2 && service.previews.count == 3)
         #expect(try await history().pending().isEmpty)
+    }
+
+    @Test func finishedServerEditsRemainDistinctFromQueuedAndActiveJPEGDownloads() async throws {
+        defer { clean() }
+        let model = ImportModel(service: service, library: library, root: root)
+        let card = Card()
+        card.files = (0..<3).flatMap { [file("frame\($0).ARW", 10), file("frame\($0).JPG", 10)] }
+        let choices = (0..<3).map { PhotoChoice(pick: $0, score: nil, auto: nil, job: UUID()) }
+        service.shortlist = true
+        service.choices = choices
+        service.onStatus = { [service] id in
+            if id == service.jobs.first { return PhotoStatus(stage: .ranked, choices: choices, shortlist: true) }
+            return PhotoStatus(stage: .ready, pick: 0, result: "\(service.userID)/\(id)/result.jpg".lowercased(),
+                               verdict: EditVerdict(decision: .review, score: 8))
+        }
+        var release = false
+        service.onDownload = { _ in while !release { try await Task.sleep(for: .milliseconds(10)) } }
+        defer { release = true; model.stop(); service.onDownload = nil; service.onStatus = nil }
+        model.read(.camera, source: card)
+        try await until { model.progress.jpegDownloadsInFlight == 2 && model.progress.jpegDownloadsQueued == 1 }
+        #expect(model.progress.serverEditsDone == 3 && model.progress.editsDone == 0)
+        #expect(model.progress.jpegDownloadsDone == 0 && model.suggestions.isEmpty)
+        release = true
+        try await until { !model.isRunning }
+        #expect(model.error == nil && model.progress.serverEditsDone == 3)
+        #expect(model.progress.jpegDownloadsQueued == 0 && model.progress.jpegDownloadsInFlight == 0)
+        #expect(model.progress.jpegDownloadsDone == 3 && model.progress.usage.downloaded > 0)
+        #expect(model.suggestions.count == 3 && library.dates.isEmpty)
     }
 
     @Test func resumedSlowTransferDoesNotGateReadyEditAndNoGlobalBarrierIsCalled() async throws {
