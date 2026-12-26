@@ -134,6 +134,9 @@ struct ListeningView: View {
             if player.preparing { ProgressView("Preparing audio…") }
             if let message = player.error { Text(message).foregroundStyle(.secondary) }
         }
+        if let trial = book.edition?.trial {
+            BlindTrial(shelf: shelf, book: book, trial: trial, index: player.index).id(book.slug)
+        }
         Section("Downloads") {
             if book.edition != nil {
                 if chapters.indices.contains(current) {
@@ -338,5 +341,47 @@ struct NowListening: View {
                 }
             }.buttonStyle(.borderless)
         }
+    }
+}
+
+private struct BlindTrial: View {
+    let shelf: BookShelf
+    let book: Book
+    let trial: Book.Trial
+    let index: Int
+    @State private var revealed: Int?
+    @State private var busy = false
+    @State private var failed = false
+
+    var body: some View {
+        Section("Blind voice trial · " + trial.status.capitalized) {
+            if trial.status == "available" {
+                Text("Next six sections in random order. Three Full, three Turbo. Up to 4,000 characters each.")
+                Text(String(format: "Up to $%.2f total · $%.2f extra vs Turbo", Double(trial.total_cents)/100, Double(trial.extra_cents)/100))
+            } else {
+                Text("Starts at section \(trial.first + 1) · \(trial.count) sections")
+            }
+            if trial.can_manage {
+                let start = trial.status == "available"
+                if !start { Text("Stopping keeps audio already committed.").font(.caption) }
+                Button(start ? "Start paid trial" : "Stop future trial sections") {
+                    busy = true
+                    Task {
+                        defer { busy = false }
+                        do {
+                            _ = try await shelf.api.rpc("audiobook_trial", ["p_user": shelf.api.id, "p_slug": book.slug,
+                                "p_first": trial.first, "p_action": start ? "start" : "stop"])
+                            failed = false
+                        } catch { failed = true }
+                        await shelf.refresh()
+                    }
+                }.disabled(busy)
+            }
+            if failed { Text("Couldn’t confirm the change. Refresh before retrying.") }
+            if let parts = book.edition?.segments, parts.indices.contains(index), let model = parts[index].model {
+                if revealed == index { Text(model) }
+                else { Button("Reveal current section’s model") { revealed = index } }
+            }
+        }.onChange(of: index) { revealed = nil }
     }
 }

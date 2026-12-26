@@ -65,6 +65,15 @@ export async function checkMuffly(origin, remote) {
         assert.equal(saved.user_id, owner);
         rows.account_profiles.dot_url = saved.dot_url;
       }
+      if (name === "audiobook_trial") {
+        const data = request.postDataJSON();
+        const edition = rows.audiobook_editions[book];
+        const start = edition.trial.status==="available";
+        assert.deepEqual(data,{p_user:owner,p_slug:book,p_first:4,p_action:start?"start":"stop"});
+        edition.trial.status=start?"active":"stopped";
+        edition.trial.can_manage=start;
+        return route.fulfill({status:204,headers});
+      }
       if (name === "audiobook_sync") {
         if (request.postDataJSON().p_slug !== book) return route.fulfill({json:[],headers});
         const {p_entries,p_user} = request.postDataJSON();
@@ -250,6 +259,24 @@ export async function checkMuffly(origin, remote) {
     await page.locator(".book").filter({hasText:"Synthetic book"}).getByText(/1.55×/).waitFor();
     await page.locator(".book").filter({hasText:"Cellular edition"}).getByText(/1.50×/).waitFor();
     await page.locator(".book").filter({hasText:"Second edition"}).getByText(/1.55×/).waitFor();
+    const sample = rows.audiobook_editions[book];
+    sample.estimated_seconds=9300;
+    sample.trial={status:"available",first:4,count:6,total_cents:144,extra_cents:48,can_manage:true};
+    await open("/audiobooks/?book="+book);
+    await page.getByText(/≈1h 40m left in book at 1.55×/).waitFor();
+    await page.getByText(/Blind voice trial · available/).click();
+    await page.getByText(/1.44 total.*0.48 extra/).waitFor();
+    await page.getByRole("button",{name:"Start paid trial"}).click();
+    await page.getByText(/Blind voice trial · active/).waitFor();
+    await page.getByRole("button",{name:"Stop future trial sections"}).click();
+    await page.getByText(/Blind voice trial · stopped/).waitFor();
+    sample.trial={...sample.trial,status:"complete",can_manage:false,first:0};
+    for (const segment of sample.segments) segment.model="elevenlabs/eleven-v4";
+    await page.evaluate(()=>window.dispatchEvent(new Event("focus")));
+    await page.getByText(/Blind voice trial · complete/).waitFor();
+    assert.equal(await page.getByText(/elevenlabs/).count(),0);
+    await page.getByText("Reveal current section’s model").click();
+    await page.getByText("elevenlabs/eleven-v4").waitFor();
     await open("/sites/");
     await page.getByRole("link", { name: "My site" }).click();
     const frame = page.frameLocator("iframe");

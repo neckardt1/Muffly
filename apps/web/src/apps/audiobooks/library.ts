@@ -3,8 +3,9 @@ import { siteConfig } from "../../shell/site-client";
 import { sharingClient } from "../sites/sharing";
 
 type Functions = Database["public"]["Functions"];
-export type Segment = { title: string; seconds: number; paths: string[] };
-export type Edition = { status: "queued" | "ready" | "complete" | "credits" | "paused"; segments: Segment[] };
+export type Segment = { title: string; seconds: number; paths: string[]; model?:string };
+export type Trial = {status:"available"|"active"|"stopped"|"complete";first:number;count:number;can_manage:boolean;extra_cents:number;total_cents:number};
+export type Edition = { estimated_seconds?:number; trial?:Trial; status: "queued" | "ready" | "complete" | "credits" | "paused"; segments: Segment[] };
 export type Book = Omit<Functions["audiobook_library"]["Returns"][number],"household"> & { household?: boolean; edition?: Edition };
 export type Listen = Functions["audiobook_sync"]["Returns"][number] & { played?: boolean };
 
