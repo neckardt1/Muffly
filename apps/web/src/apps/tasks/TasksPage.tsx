@@ -1,4 +1,3 @@
-import { inMuffly } from "../../shell/muffly";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useLocation } from "react-router";
 import type { CompletedTask, Task, TaskFields, TaskList, TaskSnapshot, TasksAdapter } from "./contract";
@@ -22,7 +21,9 @@ function patchTask(task: Task, fields: Partial<TaskFields>): Change {
   const gateChanged = ("showAfterDate" in fields && fields.showAfterDate !== task.showAfterDate)
     || ("showAfterTime" in fields && fields.showAfterTime !== task.showAfterTime);
   return data => gateChanged ? data : { ...data, tasks: data.tasks.map(item =>
-    item.id === task.id && item.version === task.version ? { ...item, ...fields, version: item.version + 1 } : item) };
+    item.id === task.id && item.version === task.version ? { ...item, ...fields, version: item.version + 1 } : item),
+    focus: fields.plannedDate && fields.plannedDate > data.focusDay && fields.plannedDate !== task.plannedDate
+      ? data.focus.map(choice => choice.taskId === task.id && choice.state === "promoted" ? {...choice, punted: true} : choice) : data.focus };
 }
 const weekday = new Intl.DateTimeFormat("en-US", { weekday: "long", timeZone: taskTimeZone });
 const agendaDate = new Intl.DateTimeFormat("en-US", { weekday: "short", month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
@@ -225,7 +226,7 @@ export function TasksPage({ adapter, isCurrent, renderHome, footer }: TaskLayout
     close();
     setPanel({ kind: "create", listId: list.id, requestId: crypto.randomUUID() });
   }
-  const command = useRef(inMuffly ? new URLSearchParams(location.search).get("edit") : null);
+  const command = useRef(new URLSearchParams(location.search).get("edit"));
   useEffect(() => {
     if (!command.current || !snapshot || busy) return;
     const id = command.current;

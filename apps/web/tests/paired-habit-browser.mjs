@@ -10,7 +10,7 @@ import { checkStudyDesk } from "./study-desk-browser.mjs";
 import { checkNewCardIntervals } from "./hosted-scenarios/review-intervals.mjs";
 
 const migrations = new URL("../../backend/supabase/migrations/", import.meta.url);
-const studyRpcs = new Set(["recall_feedback","recall_learning_round","recall_set_new_limit","recall_study_home","recall_start_study_set","recall_study_manifest","recall_card_categories","recall_release_study_set"]);
+const studyRpcs = new Set(["daily_home","daily_practice_skip","recall_feedback","recall_learning_round","recall_set_new_limit","recall_study_home","recall_start_study_set","recall_study_manifest","recall_card_categories","recall_release_study_set"]);
 const userRpcs = new Set([...studyRpcs,"tasks_read","tasks_change","recall_action_queue","recall_latest_round", "recall_open_round", "recall_finish_round",
   "recall_browse_cards", "recall_round_preview", "recall_set_cards_active", "recall_record_action", "recall_check_in", "recall_due", "recall_opportunities"]);
 
@@ -224,7 +224,7 @@ export async function openBrowser(browser, origin, remote, db, owner, fault = {}
         fault.finished = args.p_round_id ?? args.p_id;
       }
       let result = rows;
-      if (["tasks_read","tasks_change","recall_learning_round","recall_set_new_limit","recall_record_action","recall_set_cards_active","recall_study_home","recall_start_study_set","recall_release_study_set","recall_card_categories"].includes(name)) result = rows[0][name];
+      if (["daily_home","daily_practice_skip","tasks_read","tasks_change","recall_learning_round","recall_set_new_limit","recall_record_action","recall_set_cards_active","recall_study_home","recall_start_study_set","recall_release_study_set","recall_card_categories"].includes(name)) result = rows[0][name];
       if (req.headers().accept?.includes("vnd.pgrst.object")) {
         assert.equal(rows.length, 1);
         result = rows[0];

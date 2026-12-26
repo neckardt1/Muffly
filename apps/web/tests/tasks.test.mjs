@@ -80,3 +80,13 @@ test("Inbox collects unscheduled private tasks when their Show after gate opens"
   assert.deepEqual(ids(inboxTasks(saved, new Date("2026-03-08T16:00Z"))), ["capture"]);
   assert.deepEqual(ids(inboxTasks(saved, new Date("2026-03-09T02:00Z"))), ["capture", "deferred"]);
 });
+
+test("punting a pinned task hides it until the plan date, while an urgent deadline remains visible", () => {
+  const now = new Date("2026-03-08T15:00Z");
+  const later = task("later", {plannedDate:"2026-03-10"});
+  const deadline = task("deadline", {plannedDate:"2026-03-11",deadlineDate:today});
+  const chosen = snapshot([later,deadline],[{taskId:later.id,state:"promoted",punted:true}]);
+  assert.deepEqual(ids(todaySections(chosen,now).focus),["deadline"]);
+  assert.deepEqual(ids(todaySections(chosen,new Date("2026-03-10T15:00Z")).focus),["later","deadline"]);
+  assert.deepEqual(ids(todaySections({...chosen,focus:[{taskId:later.id,state:"promoted"}]},now).focus),["later","deadline"]);
+});

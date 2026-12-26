@@ -157,18 +157,30 @@ async function checkTaskRefresh(page, remote) {
   await box("One").waitFor();
   assert.equal(await page.getByText(/Couldn’t refresh Tasks/).count(), 0);
 
-  await page.evaluate(url => localStorage.setItem("home.daily." + url + ".fixture-owner.planned",
-    new Intl.DateTimeFormat("sv-SE", { timeZone: "America/Los_Angeles" }).format(new Date())), remote);
+  const day = new Intl.DateTimeFormat("sv-SE", { timeZone: "America/Los_Angeles" }).format(new Date());
+  await page.route("**/rest/v1/rpc/daily_home", route => {
+    if (route.request().method() !== "POST") return route.fallback();
+    assert.equal(route.request().postDataJSON().p_owner, "fixture-owner");
+    reads++;
+    if (denied) return route.fulfill({ status: 403, json: { code: "42501", message: "Fixture" } });
+    return route.fulfill({ json: {
+      day, state: "prepared", updated_at: null, practice: {status: "empty", round_id: null},
+      actions: [{ id:"pick", kind:"task", target:"One", title:"One", status:"ready", version:1 }],
+      urgent_tasks: [], fallback_tasks: []
+    } });
+  });
   await page.getByRole("link", { name: "Home", exact: true }).tap();
-  await page.getByRole("heading", { name: "Today’s picks" }).waitFor();
-  await box("One").waitFor();
+  await page.getByRole("heading", { name: "Today", exact:true }).waitFor();
+  const pick = page.getByRole("button", { name: "Complete One", exact:true });
+  await pick.waitFor();
   const before = reads;
   denied = true;
   await page.evaluate(() => {
     window.dispatchEvent(new Event("focus"));
     document.dispatchEvent(new Event("visibilitychange"));
   });
-  await page.getByText(/Couldn’t load Tasks/).waitFor();
+  await page.getByText(/Couldn’t load today’s plan/).waitFor();
   assert.equal(reads, before + 1);
-  assert.equal(await box("One").count(), 0, "Access denial clears private rows");
+  assert.equal(await pick.count(), 0, "Access denial clears private rows");
+  assert.equal(await page.evaluate(url => localStorage.getItem("daily.home." + url + ".fixture-owner"),remote),null);
 }

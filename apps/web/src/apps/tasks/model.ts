@@ -39,7 +39,7 @@ export function todaySections(snapshot: TaskSnapshot, now: Date) {
   const suppressed = new Set<string>();
   for (const choice of snapshot.focus) {
     const task = byId.get(choice.taskId);
-    if (task && choice.state === "promoted") {
+    if (task && choice.state === "promoted" && !(choice.punted && task.plannedDate && task.plannedDate > today)) {
       manual.push(task);
       byId.delete(task.id);
     } else if (choice.state === "deprioritized" && snapshot.focusDay === today) {
@@ -49,7 +49,8 @@ export function todaySections(snapshot: TaskSnapshot, now: Date) {
   const suggested: Task[] = [];
   const everythingElse: Task[] = [];
   for (const task of byId.values()) {
-    if (task.plannedDate && task.plannedDate > today && !suppressed.has(task.id)) continue;
+    if (task.plannedDate && task.plannedDate > today && !suppressed.has(task.id)
+      && !(task.deadlineDate && task.deadlineDate <= tomorrow)) continue;
     const timely = (task.plannedDate && task.plannedDate <= today)
       || (task.deadlineDate && task.deadlineDate <= tomorrow);
     if (timely && !suppressed.has(task.id)) suggested.push(task);
