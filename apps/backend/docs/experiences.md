@@ -35,8 +35,8 @@ The host supplies `muffly(action, args = {}, requestId = crypto.randomUUID())`. 
 ```sql
 insert into muffly_private.apps(owner_id,id,title,position,badge) values ($1,'tasks','Tasks',-10,2)
 on conflict(owner_id,id) do update set position=excluded.position,badge=excluded.badge;
-insert into muffly_private.notifications(owner_id,title,target,at,alert)
-values ($1,'Feedback available','exercise',now(),true);
+insert into muffly_private.notifications(owner_id,title,target,at,alert,push_title,push_body)
+values ($1,'Feedback available','exercise',now(),true,'Practice','Your feedback is ready.');
 ```
 
 Set `muffly_private.apps.tier` to `primary` for the main grid, `secondary` for More or `link` for direct access without a launcher tile or app badge. A null tier places built-ins, replacements and Home on the main grid and other screens under More. The `position` orders apps within each group. New screens without a position follow the stable tools. Changing placement leaves the screen, direct URL, account permissions and saved work intact.
@@ -124,4 +124,11 @@ The browser displays due alerts in the open app. The iOS Debug build schedules t
 
 A due alert signals the VPS after commit through the empty `muffly_push_due` channel. The provider reads the durable queue on startup, on reconnect and once a minute for scheduled notices or missed signals. The iPhone’s push test uses the same path, limited to that production installation and current login.
 
-For TestFlight users who enable notifications, the VPS sends a generic APNs alert instead. It checks opt-in, due time, and unread status again before sending. An alert must be less than a day old and due after the latest opt-in. APNs acceptance is tracked per installation and notice. Acceptance alone never marks a notice read or proves it was displayed. Offline devices can still retrieve unread messages from [Apps](https://apps.neckardt.com/apps/).
+For TestFlight users who enable notifications, Dot chooses the iOS preview on each notice. Write a separate `push_title` and `push_body`, or use the inbox text as shown below. A body alone uses “Muffly” as its title. For a generic “Muffly — You have a new message.” alert, leave both null. The provider only shortens the body if the encoded JSON exceeds Apple’s 4096-byte limit. The inbox text and tap destination stay unchanged.
+
+```sql
+insert into muffly_private.notifications(owner_id,title,body,target,alert,push_title,push_body)
+values ($1,$2,$3,$4,true,$2,nullif($3,''));
+```
+
+The provider checks opt-in, due time, and unread status again before sending. An alert must be less than a day old and due after the latest opt-in. APNs acceptance is tracked per installation and notice. Acceptance alone never marks a notice read or proves it was displayed. Offline devices can still retrieve unread messages from [Apps](https://apps.neckardt.com/apps/).

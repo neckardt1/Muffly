@@ -98,3 +98,36 @@ test('provider signs, reuses its token and handles delivery receipts',async () =
     assert(sql.startsWith(status===410?'delete':kind==='dot'?'insert':'update'));
   }
 });
+
+test('custom previews fit the APNs byte budget and retain the same opaque tap route',async () => {
+  const stamp='634509d8-f624-4c8d-8c4d-96a947d5404b';
+  const payload=async fields=>{
+    const request=new EventEmitter();
+    let output;
+    request.end=data=>{
+      assert.ok(Buffer.byteLength(data)<=4096);
+      output=JSON.parse(data);
+      request.emit('response',{':status':200});
+      request.emit('end');
+    };
+    const open=()=>Object.assign(new EventEmitter(),{setTimeout(){},close(){},request:()=>request});
+    assert.equal(await deliver({stamp,kind:'dot',badge:2,...fields},'synthetic',open),'sent');
+    assert.equal(output.muffly,'dot');
+    assert.equal(output.dotNotice,stamp);
+    assert.equal(output.aps.badge,2);
+    assert.equal(output.aps.sound,'default');
+    return output.aps.alert;
+  };
+  assert.deepEqual(await payload({push_title:'Ready',push_body:'Plan a day 🚲'}),
+    {title:'Ready',body:'Plan a day 🚲'});
+  assert.deepEqual(await payload({push_body:'Just a note'}),{title:'Muffly',body:'Just a note'});
+  assert.deepEqual(await payload({push_title:'All done'}),{title:'All done',body:''});
+  const fits='水'.repeat(1000);
+  assert.equal((await payload({push_body:fits})).body,fits);
+  for (const text of ['🍊','\u0001','"\\\u0001\u0002\u0003']) {
+    const body=text.repeat(1000/[...text].length);
+    const alert=await payload({push_title:'🚲'.repeat(120),push_body:body});
+    assert.ok(alert.body.endsWith('…') && alert.body.isWellFormed());
+    assert.ok(body.startsWith(alert.body.slice(0,-1)));
+  }
+});

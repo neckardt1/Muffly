@@ -266,3 +266,58 @@ test('only committed, due and unread alerts signal the provider, with no payload
   assert.deepEqual(events,['','']);
   await stop();
 });
+
+test('previews are private until the final opted-in send, with a generic fallback and account isolation', async t => {
+  const {db,as,a,b,device,token}=await fixture(t);
+  const register=(owner,installation,key)=>as(owner,'select public.muffly_device($1,$2,false,true)',[installation,key]);
+  await register(a,device,token);
+  await register(b,randomUUID(),'b'.repeat(64));
+  const publish=async(owner,title=null,body=null)=>(await db.query(
+    `insert into muffly_private.notifications(owner_id,title,body,target,alert,push_title,push_body)
+       values($1,'inbox only','private text','private-target',true,$2,$3) returning id`,[owner,title,body])).rows[0].id;
+  const own=await publish(a,'Public title','Public text'), other=await publish(b,'Unrelated','Unrelated text');
+  const generic=await publish(a);
+  const changed=await publish(a,'Revoke','Old');
+  const run=async sql=>{
+    const {rows}=await db.query(sql);
+    return rows.length ? JSON.stringify(Object.values(rows[0])[0]) : '';
+  };
+  const raw=await run(queue);
+  assert.doesNotMatch(raw,/inbox only|private|Public|Unrelated|Revoke/);
+  const rows=JSON.parse(raw), row=id=>rows.find(r=>r.stamp===id);
+  const sent=[];
+  const open=()=>Object.assign(new EventEmitter(),{setTimeout(){},close(){},request(){
+    const req=new EventEmitter();
+    req.end=data=>{
+      assert.doesNotMatch(data,/inbox only|private|Unrelated|Revoke/);
+      sent.push(JSON.parse(data));
+      req.emit('response',{':status':200});
+      req.emit('end');
+    };
+    return req;
+  }});
+  const send=r=>sendDue(r,()=>'mock',run,open);
+  await send({...row(own),stamp:other});
+  assert.equal(sent.length,0);
+  await send(row(own));
+  assert.deepEqual(sent[0].aps.alert,{title:'Public title',body:'Public text'});
+  await send({...row(generic),push_title:'Revoke'});
+  await db.query('update muffly_private.notifications set push_title=null,push_body=null where id=$1',[changed]);
+  await send(row(changed));
+  for (const p of sent.slice(1)) assert.deepEqual(p.aps.alert,{title:'Muffly',body:'You have a new message.'});
+  assert.deepEqual(sent.map(x=>x.dotNotice),[own,generic,changed]);
+  await send(row(own));
+  assert.equal(sent.length,3);
+  // Dot can reuse the exact inbox text, including punctuation and emoji.
+  const full=(await db.query(`insert into muffly_private.notifications(owner_id,title,body,alert,push_title,push_body)
+    values ($1,$2,$3,true,$2,nullif($3,'')) returning id`,[a,'Good morning','Let’s plan your day! ☀️'])).rows[0].id;
+  await send(JSON.parse(await run(queue)).find(r=>r.stamp===full));
+  assert.deepEqual(sent[3].aps.alert,{title:'Good morning',body:'Let’s plan your day! ☀️'});
+  assert.equal(sent[3].dotNotice,full);
+  const inbox=(await as(a,'select public.muffly_shell($1) s',[a])).rows[0].s.notifications;
+  assert.equal(inbox.find(n=>n.id===own).body,'private text');
+  assert.ok(!JSON.stringify(inbox).includes('Public text'));
+  await assert.rejects(as(b,'select push_title from muffly_private.notifications'),{code:'42501'});
+  await assert.rejects(publish(a,'x'.repeat(121)),{code:'23514'});
+  await assert.rejects(publish(a,null,'y'.repeat(1001)),{code:'23514'});
+});
