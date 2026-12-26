@@ -34,6 +34,13 @@ struct CommandData {
         let recalls: Int
         let actions: Int
         let rounds: [Round]
+        let guided_finished_at: String?
+        var completedToday: Bool {
+            guard let date = PracticeAnswer.date(guided_finished_at) else { return false }
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = TimeZone(identifier: "America/Los_Angeles") ?? .current
+            return calendar.isDate(date, inSameDayAs: .now)
+        }
         struct Round: Decodable {
             let id: UUID
             let independent: Bool
@@ -51,6 +58,13 @@ struct CommandData {
     var practice: Practice?
     var sites: [Entry]?
     var books: [Entry]?
+
+    var complete: Bool { tasks != nil && practice != nil && sites != nil && books != nil }
+
+    func fillingMissing(from previous: Self) -> Self {
+        Self(tasks: tasks ?? previous.tasks, practice: practice ?? previous.practice,
+             sites: sites ?? previous.sites, books: books ?? previous.books)
+    }
 
     @MainActor
     static func load(account: PhotoAccount, owner: UUID) async throws -> Self {

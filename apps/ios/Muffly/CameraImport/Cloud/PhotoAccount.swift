@@ -36,7 +36,7 @@ final class PhotoAccount {
         var errorDescription: String? {
             switch self {
             case .credentials: "Sign-in failed. Check your email and password."
-            case .expired: "Sign in again with the account that started this import."
+            case .expired: "Sign in again with this account to continue."
             case .unavailable: "The sign-in service is unavailable. Try again shortly."
             case .keychain: "Muffly couldn’t update your session in Keychain. Unlock this iPhone and try again."
             }

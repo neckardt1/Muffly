@@ -9,7 +9,7 @@ To test in the simulator, use the temporary Xcode launch argument pair `-hasSeen
 
 ## Command center
 
-**Home** shows task and practice counts, pinned tasks and shortcuts. Tap a row for that app’s commands. **Apps** switches to the last open view of each app. The second dock button returns to the current app’s command list. **Resume** reopens your work. Choosing a different command starts that view fresh. Pull down to refresh counts.
+**Home** shows the account’s current plan (or a useful default), device alarm, photo picks and app shortcuts. **Apps** opens the last working view of an app or its useful default on a first visit. The current app's dock button returns to its commands while working; tap it again to resume. Choosing a different explicit web command opens that destination fresh. A request arriving while a sheet is open can be opened from the strip above the dock after dismissing the sheet; it doesn't redirect you later without a tap. Now Playing stays accessible while working elsewhere.
 
 **Account** uses the existing iPhone Keychain session. Photos runs natively. The other tools need the matching web build at `https://apps.neckardt.com`. Their WebViews ask the native account for an access token when making requests. Only the main frame on the approved origin and the configured Supabase project qualify. A sign-out closes these views. Downloads and unsynced work stay in separate per-account WebKit stores. Cold launches of web tools require a connection.
 
@@ -19,7 +19,7 @@ For a simulator smoke test, use a test account. Start a task draft, switch to Ha
 
 Tap **Dot** from Home or an app. On first use, paste your private ChatGPT Dot link in **Account → Edit profile** and save it. Clear the field to remove the shortcut. Each account has its own destination. On the website, a saved link appears in **Apps → Dot**.
 
-Share normal HTTPS links such as `https://apps.neckardt.com/recall/`, `/tasks/`, `/audiobooks/`, `/nounly/` or `/sites/`. The iPhone opens the matching command list or view after sign-in. A Habits link doesn't start a set. Desktop and devices without the associated build use the website.
+Share normal HTTPS links such as `https://apps.neckardt.com/recall/`, `/tasks/`, `/audiobooks/`, `/nounly/` or `/sites/`. The iPhone opens the matching module after sign-in. An exact saved Habit set uses `/recall/?set=<uuid>`; a generic Habits link doesn't start a new set. Use `/photos/review`, `/photos/activity` and `/alarm/` for native destinations. Links unsupported by the installed version open in a separate browser rather than doing nothing. Desktop and devices without the associated build use the website, which explains native-only destinations.
 
 Pages publishes the association for `63J3699TPK.com.neckardt.Muffly`. Debug and Release use `MufflyLinks.entitlements` by default. After deployment, check the JSON at [the origin](https://apps.neckardt.com/.well-known/apple-app-site-association) and [Apple’s CDN](https://app-site-association.cdn-apple.com/a/v1/apps.neckardt.com).
 

@@ -23,6 +23,6 @@ struct MufflyApp: App {
     }
 
     private func receive(_ url: URL) {
-        if let link = MufflyLink(url) { incoming = link }
+        if let link = MufflyLink(url) ?? MufflyLink.browserFallback(url) { incoming = link }
     }
 }
