@@ -25,7 +25,7 @@ Tap **Dot** from Home or an app. On first use, paste your private ChatGPT Dot li
 
 Share normal HTTPS links such as `https://apps.neckardt.com/recall/`, `/tasks/`, `/audiobooks/`, `/nounly/` or `/sites/`. The iPhone opens the matching module after sign-in. An exact saved Habit set uses `/recall/?set=<uuid>`. A generic Habits link doesn't start a new set. A published app uses `/experience/?id=<slug>`. These links require sign-in and resolve to that account’s own screen. Use `/photos/review`, `/photos/activity` and `/alarm/` for native destinations. Links unsupported by the installed version open in a separate browser rather than doing nothing. Desktop and devices without the associated build use the website, which explains native-only destinations.
 
-Pages publishes the association for `63J3699TPK.com.neckardt.Muffly`. Debug and Release use `MufflyLinks.entitlements` by default. After deployment, check the JSON at [the origin](https://apps.neckardt.com/.well-known/apple-app-site-association) and [Apple’s CDN](https://app-site-association.cdn-apple.com/a/v1/apps.neckardt.com).
+Pages publishes the association for `63J3699TPK.com.neckardt.Muffly`. Debug uses `MufflyLinks.entitlements` and Release uses `Muffly.entitlements`. Both include the same associated domain. After deployment, check the JSON at [the origin](https://apps.neckardt.com/.well-known/apple-app-site-association) and [Apple’s CDN](https://app-site-association.cdn-apple.com/a/v1/apps.neckardt.com).
 
 Test from Messages or Dot on a freshly installed signed build, first cold and then while running. Check the same URL on desktop. Opening a link from Safari on the same domain can stay in Safari by design.
 
@@ -110,27 +110,23 @@ Open **Apps** to read a message from Dot or mark it read. The Apps badge include
 
 **Account → Device settings & sign out → Enable notifications** allows alerts. **Account → Dot alerts and app icon badges** controls Dot delivery separately from photo alerts on this iPhone.
 
-The default build schedules local Dot alerts up to seven days ahead. Updates and cancellations take effect when the phone syncs. If Muffly is suspended, open it to fetch newer alerts.
+Debug builds schedule local Dot alerts up to seven days ahead. Updates and cancellations take effect when the phone syncs. If Muffly is suspended, open it to fetch newer alerts.
 
-Push-enabled builds retire scheduled local Dot alerts and register this device’s preference with the server. APNs carries a generic message, badge count and notice ID. Tapping needs a connection to look up the destination in the signed-in account’s due, unread alerts. An unavailable message stays closed. A pending server update means generic alerts can still arrive. Reopen Muffly while connected to sync a mute. After offline sign-out, the phone retries removal the next time the same account signs in.
+TestFlight builds retire scheduled local Dot alerts and register this device’s preference with the server. APNs carries a generic message, badge count and notice ID. Tapping needs a connection to look up the destination in the signed-in account’s due, unread alerts. An unavailable message stays closed. A pending server update means generic alerts can still arrive. Reopen Muffly while connected to sync a mute. After offline sign-out, the phone retries removal the next time the same account signs in.
 
 The local **Photo picks ready** alert works independently of APNs. Enable it under **Account → Device settings & sign out → Enable notifications**. For earlier imports the iPhone posts one alert when a batch finishes with optional edits still awaiting review. Dot decides whether to send an alert for new directed imports. Later batches can keep processing. Tap to open those suggestions under the same account. Automatic-only imports, samples, and retries of an already announced batch stay quiet. No photo or filename goes into the alert.
 
 Muffly needs runtime on that iPhone to fetch and store the finished edits. If iOS suspends work or you force quit, you may need to reopen Muffly to finish and receive the alert.
 
-Push registration stays off until the provider is configured. When enabling it,
-copy the associated-domains entry into `Muffly.entitlements` so links keep working,
-set `MUFFLY_APNS_ENTITLEMENTS = Muffly.entitlements` and verify the signed archive.
-
-Account → Device settings & sign out → Enable notifications opts a configured iPhone into
-morning practice reminders and alerts for completed photo edits. Turn these off in
-Notification settings. Alerts use generic wording. Tapping opens the matching app.
-Test both a development device and a signed TestFlight build. Simulators and local
-provider tests do not verify APNs delivery.
+The Release target selects `Muffly.entitlements` for push, Universal Links and HomeKit.
+TestFlight requires production APNs. Open the app while connected and enable
+notifications to register for Dot alerts, morning practice reminders and photo
+updates. Verify the production entitlement in the signed export and test a new
+alert on the iPhone. Older inbox messages stay in Apps without triggering a push.
 
 The VPS user service in `ops/muffly-push.service` checks once a minute. It starts
 only with private mode-0600 `apns.p8` and `apns.json` in the existing private
-`~/db-release-state` directory. Use a push-enabled Apple signing key for
+`~/db-release-state` directory. Use a production APNs authentication key for
 `com.neckardt.Muffly` and a JSON object with its `keyId` and `team` (Team ID).
 Run `systemctl --user start muffly-push` after provisioning. Practice reminders run
 once per device between 8 and 10 a.m. Pacific when practice is pending. Photo edits
