@@ -25,7 +25,7 @@ extension SourceActivity {
 
 extension RankedFrame {
     var rating: String {
-        if let verdict { return "Edited · \(verdict.score)/10" }
+        if let verdict { return "Edited · \(verdict.scoreText)/10" }
         if let score = choice.score { return "Earlier import · \(score)/10" }
         return "Shortlisted for editing"
     }

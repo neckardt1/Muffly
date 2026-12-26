@@ -6,7 +6,7 @@ struct RankedFrame: Codable, Sendable {
     let rank: Int
     let choice: PhotoChoice
     var verdict: EditVerdict?
-    var rankScore: Int { (verdict?.score ?? choice.score ?? 0) * 10 }
+    var rankScore: Int { verdict?.rankScore ?? (choice.score ?? 0) * 10 }
 }
 
 struct PhotoSuggestion: Identifiable, Sendable {
