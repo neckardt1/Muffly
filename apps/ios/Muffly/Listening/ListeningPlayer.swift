@@ -48,6 +48,8 @@ final class ListeningPlayer {
     private var selection: String?
 
     func select(_ id: String) {
+        selection = nil
+        proposed = nil
         if let item = shelf.books.first(where: { $0.slug == id }) { browse(item); return }
         selection = id
         Task {
@@ -61,6 +63,7 @@ final class ListeningPlayer {
     }
 
     func browse(_ book: Book) {
+        selection = nil
         if wantsPlayback && book.slug != slug { proposed = book }
         else { open(book) }
     }
@@ -73,6 +76,7 @@ final class ListeningPlayer {
     func open(_ book: Book) {
         browsing = false
         selection = nil
+        proposed = nil
         guard book.slug != slug else { return }
         close()
         slug = book.slug
@@ -98,6 +102,7 @@ final class ListeningPlayer {
 
     func close() {
         selection = nil
+        proposed = nil
         pause()
         generation += 1
         loading?.cancel()
@@ -290,7 +295,6 @@ final class ListeningPlayer {
             defer { if key == generation { preparing = false } }
             do {
                 let previousItem = player.currentItem
-                let previousIndex = loadedIndex
                 let item: AVPlayerItem
                 let length: Double
                 if let previousItem, next == loadedIndex, previousItem.duration.seconds.isFinite,
@@ -312,7 +316,9 @@ final class ListeningPlayer {
                                                 toleranceBefore: .zero, toleranceAfter: .zero)
                 guard generation == key, shelf.api.active else { return }
                 if !reached {
-                    replaceItem(previousItem, index: previousIndex)
+                    // A replacement can reset the former item's local playhead.
+                    // Retain the old bookmark but fail paused, and reload on Play.
+                    replaceItem(nil)
                     throw URLError(.cannotDecodeContentData)
                 }
                 if book.edition == nil { singleDuration = length; shelf.duration(length, for: book) }
@@ -356,6 +362,14 @@ final class ListeningPlayer {
 
     private func finishedItem(_ identity: ObjectIdentifier) {
         guard let book, playing, let item = player.currentItem, ObjectIdentifier(item) == identity else { return }
+        guard index < book.count else {
+            playing = false
+            refreshOnPlay = true
+            ahead?.cancel()
+            replaceItem(nil)
+            publish()
+            return
+        }
         position = book.start(index) + (book.edition?.segments[index].seconds ?? singleDuration)
         checkpoint()
         playing = false

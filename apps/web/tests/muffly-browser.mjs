@@ -8,6 +8,8 @@ export async function checkMuffly(origin, remote) {
     ? { executablePath: process.env.CHROME_BIN } : { channel: "chrome" });
   const owner = "55555555-5555-4555-8555-555555555555";
   const book = "audio-" + owner;
+  const legacy = "audio-legacy-fixture";
+  let delayLegacySync = false;
   const fetched = [];
   let token = "first";
   const seen = [];
@@ -75,6 +77,9 @@ export async function checkMuffly(origin, remote) {
         return route.fulfill({status:204,headers});
       }
       if (name === "audiobook_sync") {
+        if (request.postDataJSON().p_slug === legacy && delayLegacySync) {
+          await new Promise(resolve=>setTimeout(resolve,1000));
+        }
         if (request.postDataJSON().p_slug !== book) return route.fulfill({json:[],headers});
         const {p_entries,p_user} = request.postDataJSON();
         assert.equal(p_user,owner);
@@ -358,6 +363,46 @@ export async function checkMuffly(origin, remote) {
     assert.equal(await page.locator("audio").count(),0);
     assert.equal(fetched.length,storageBefore);
 
+    // Legacy single-file Play also waits for a fresh bookmark. Pause and
+    // switching books must invalidate that async request, not start a hidden
+    // player when the RPC finally resolves.
+    rows.audiobook_library.push({slug:legacy,household:true,owner_id:owner,title:"Legacy fixture",parts:1,mime:"audio/mpeg"});
+    await page.evaluate(async ({remote,owner,legacy})=>{
+      const wave=new Uint8Array(44+180*8000).fill(128),view=new DataView(wave.buffer);
+      const write=(offset,str)=>wave.set([...str].map(c=>c.charCodeAt(0)),offset);
+      for(const [offset,str] of [[0,"RIFF"],[8,"WAVEfmt "],[36,"data"]]) write(offset,str);
+      for(const [offset,n] of [[4,wave.length-8],[16,16],[24,8000],[28,8000],[40,wave.length-44]]) view.setUint32(offset,n,true);
+      for(const [offset,n] of [[20,1],[22,1],[32,1],[34,8]]) view.setUint16(offset,n,true);
+      const cache=await caches.open("books:"+remote+":"+owner);
+      await cache.put("/offline-audio/"+legacy,new Response(wave,{headers:{"Content-Type":"audio/wav"}}));
+    },{remote,owner,legacy});
+    await open("/audiobooks/?book="+legacy);
+    await page.getByRole("button",{name:"Play",exact:true}).waitFor();
+    await page.evaluate(()=>{
+      window.legacyAudio=document.querySelector(".books audio[src]");
+      window.legacyStarts=0;
+      window.legacyAudio.addEventListener("play",()=>window.legacyStarts++);
+    });
+    await page.waitForTimeout(2100); // Expire the just-refreshed bookmark.
+    delayLegacySync=true;
+    const legacyRead=()=>page.waitForRequest(r=>r.url().endsWith("/audiobook_sync") &&
+      r.method()==="POST" && r.postDataJSON().p_slug===legacy);
+    let pending=legacyRead();
+    await page.getByRole("button",{name:"Play",exact:true}).click();
+    await pending;
+    await page.getByRole("button",{name:"Pause",exact:true}).click();
+    await page.waitForTimeout(1300);
+    assert.ok(await page.evaluate(()=>window.legacyAudio.paused && window.legacyStarts===0));
+    await page.waitForTimeout(2100);
+    pending=legacyRead();
+    await page.getByRole("button",{name:"Play",exact:true}).click();
+    await pending;
+    await page.getByRole("button",{name:/‹ Library/}).click();
+    await page.locator(".book").filter({hasText:"Synthetic book"}).click();
+    await page.getByRole("button",{name:"Play Synthetic book"}).click();
+    await page.waitForTimeout(1300);
+    assert.ok(await page.evaluate(()=>!window.legacyAudio.isConnected && window.legacyAudio.paused && window.legacyStarts===0));
+    delayLegacySync=false;
     await open("/sites/");
     await page.getByRole("link", { name: "My site" }).click();
     const frame = page.frameLocator("iframe");

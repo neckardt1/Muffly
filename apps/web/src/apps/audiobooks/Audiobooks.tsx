@@ -52,6 +52,11 @@ function Player({user, book,auto,transport}: {user: string; book: Book; auto:boo
   const [progress, setProgress] = useState<number>();
   const [message, setMessage] = useState("");
   const [playing,setPlaying] = useState(false);
+  const [legacyPreparing,setLegacyPreparing] = useState(false);
+  const legacyMounted=useRef(false);
+  const legacyRequest=useRef(0);
+  const legacyWants=useRef(false);
+  const legacyStarting=useRef(false);
   const [time,setTime] = useState(0);
   const [length,setLength] = useState(0);
   const [jump,setJump] = useState<{seconds:number}>();
@@ -116,6 +121,7 @@ function Player({user, book,auto,transport}: {user: string; book: Book; auto:boo
     return () => { active = false; if (src) URL.revokeObjectURL(src); };
   }, [attempt,book.slug,user,resumeReady]);
   useEffect(() => {
+    legacyMounted.current=true;
     const el = ref.current;
     const hide = () => { if (el && !el.paused) save(el); };
     const background = () => { if (document.hidden) hide(); };
@@ -130,7 +136,15 @@ function Player({user, book,auto,transport}: {user: string; book: Book; auto:boo
       window.removeEventListener("focus",update);
       window.removeEventListener("online",update);
       clearInterval(interval);
-      if (el && !el.paused) { save(el); el.pause(); }
+      legacyMounted.current=false;
+      ++legacyRequest.current;
+      legacyWants.current=false;
+      legacyStarting.current=false;
+      if (el) {
+        if (!el.paused) save(el);
+        // Cancel the play promise even when the detached element is paused.
+        el.pause();
+      }
     };
   }, [user,book.slug]);
   useEffect(() => {
@@ -165,18 +179,49 @@ function Player({user, book,auto,transport}: {user: string; book: Book; auto:boo
     </button>;
   }
 
-  async function toggleLegacy() {
+  async function startLegacy(el: HTMLAudioElement, refresh: boolean) {
+    const request=++legacyRequest.current;
+    const current=()=>legacyMounted.current && ref.current===el && legacyRequest.current===request;
+    if (!current()) return;
+    legacyWants.current=true;
+    legacyStarting.current=true;
+    setLegacyPreparing(true);
+    try {
+      if (refresh) {
+        const latest=await latestPosition();
+        if (!current()) return;
+        if (Math.abs(latest-el.currentTime)>0.5) el.currentTime=Math.min(el.duration,latest);
+      }
+      if (!current()) return;
+      if (el.currentTime>=el.duration) el.currentTime=0;
+      playingFrom.current=el.currentTime;
+      await el.play();
+      // Don't let an obsolete request start sound after its view was removed.
+      // Don't pause a newer intentional play on the same element either.
+      if (!current() && (!legacyMounted.current || ref.current!==el || !legacyWants.current)) el.pause();
+    } catch {
+      if (current()) setMessage("Tap Play to continue.");
+    } finally {
+      if (current()) {
+        legacyStarting.current=false;
+        if (el.paused) legacyWants.current=false;
+        setLegacyPreparing(false);
+      }
+    }
+  }
+  function toggleLegacy() {
     const el=ref.current;
     if (!el || !length) return;
-    if (!el.paused) {el.pause();return;}
-    const latest=await latestPosition();
-    if (Math.abs(latest-el.currentTime)>0.5) el.currentTime=Math.min(length,latest);
-    if (el.currentTime>=length) el.currentTime=0;
-    playingFrom.current=el.currentTime;
-    void el.play().catch(()=>setMessage("Tap Play to continue."));
+    if (legacyWants.current || legacyStarting.current || !el.paused) {
+      ++legacyRequest.current;
+      legacyWants.current=false;
+      legacyStarting.current=false;
+      setLegacyPreparing(false);
+      el.pause();
+    } else void startLegacy(el,true);
   }
   useEffect(()=>{
-    if (!book.edition) transport({toggle:()=>void toggleLegacy(),active:playing});
+    if (!book.edition) transport({toggle:toggleLegacy,active:playing || legacyPreparing});
   });
 
   return <article>
@@ -191,11 +236,15 @@ function Player({user, book,auto,transport}: {user: string; book: Book; auto:boo
         if (Number.isFinite(el.duration)) {
           try { localStorage.setItem(shelf(user)+":"+book.slug+":duration",JSON.stringify(el.duration)); } catch {}
         }
-        if (auto) void el.play().catch(()=>setMessage("Tap Play to continue."));
+        if (auto) void startLegacy(el,false);
       }}
       onError={() => { if (url) setMessage("This browser couldn’t play the file."); }}
-      onPlay={() => { setPlaying(true); last.current = Date.now(); }}
-      onPause={e => { setPlaying(false); save(e.currentTarget); }}
+      onPlay={() => { legacyWants.current=true; setPlaying(true); last.current = Date.now(); }}
+      onPause={e => {
+        if (!legacyStarting.current) legacyWants.current=false;
+        setPlaying(false); save(e.currentTarget);
+      }}
+      onEnded={()=>{legacyWants.current=false;}}
       onTimeUpdate={e => {
         const el = e.currentTarget;
         setTime(el.currentTime);
@@ -211,7 +260,7 @@ function Player({user, book,auto,transport}: {user: string; book: Book; auto:boo
       {length>0 && <ChapterNav time={time} seek={seek} list={chapters([{title:book.title,seconds:length}])}>
       <div className="transport">
         <button aria-label="Back 15 seconds" onClick={() => seek(time-15)}>−15</button>
-        <button className="primary" onClick={()=>void toggleLegacy()}>{playing ? "Pause" : "Play"}</button>
+        <button className="primary" onClick={toggleLegacy}>{playing || legacyPreparing ? "Pause" : "Play"}</button>
         <button aria-label="Forward 30 seconds" onClick={() => seek(time+30)}>+30</button>
       </div>
       <div className="transport">

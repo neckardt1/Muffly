@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ListeningView: View {
     let player: ListeningPlayer
+    let presented: Bool
     @State private var saving = false
     @State private var saved = 0
     @State private var downloadNote = ""
@@ -41,7 +42,10 @@ struct ListeningView: View {
             .toolbar {
                 if !player.browsing && player.book != nil { ToolbarItem(placement: .topBarLeading) { Button("Library") { player.browsing = true } } }
             }
-            .sheet(item: Binding(get: { player.proposed }, set: { player.proposed = $0 })) { book in
+            // The player remains mounted across modules. A deep link that
+            // resolves while hidden must not present a sheet over another app.
+            .sheet(item: Binding(get: { presented ? player.proposed : nil },
+                                 set: { if presented { player.proposed = $0 } })) { book in
                 NavigationStack {
                     List {
                         Section {
