@@ -21,7 +21,7 @@ ipa = packages[0]
 with tempfile.TemporaryDirectory() as folder:
     subprocess.run(['ditto', '-x', '-k', str(ipa), folder], check=True)
     app = Path(folder, 'Payload', 'Muffly.app')
-    signed = plistlib.loads(subprocess.check_output(['codesign', '-d', '--entitlements', '-', str(app)]))
+    signed = plistlib.loads(subprocess.check_output(['codesign', '--display', '--entitlements', '-', '--xml', str(app)]))
     info = plistlib.loads((app / 'Info.plist').read_bytes())
     if (signed.get('aps-environment') != 'production'
             or signed.get('com.apple.developer.homekit') is not True
