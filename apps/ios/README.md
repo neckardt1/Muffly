@@ -38,6 +38,16 @@ Test from Messages or Dot on a freshly installed signed build, first cold and th
 
 The supplied still may lack original metadata, HDR, depth, Live motion or edit history. Recognizable Live Photos, video and RAW are excluded from this path. Keep Shared Library originals and paired media. Compare five separate stills with a known Camera Burst in separate selections. Count the delivered files in each. PhotoKit’s [includeAllBurstAssets](https://developer.apple.com/documentation/photos/phfetchoptions/includeallburstassets) applies to fetches and gives no guarantee about picker or Share results. Muffly cannot inspect album membership. Even equal counts cannot establish an exact match. Check each original manually before considering any deletion in Photos. Removing an item from an album leaves the library copy in place.
 
+## Video clips
+
+1. In **Apps → Photos → Video clips**, use **Choose from Files** for a mounted card or **Choose from Photos** for the system picker. Select up to 20 SDR H.264 or HEVC movies with at most one audio track. Choose the Sony original in `PRIVATE/M4ROOT/CLIP` or the DJI MP4/MOV. Muffly uses the supplied file, so skip Sony SUB proxies and DJI LRF sidecars.
+2. Keep Muffly open and the card connected until the whole selection is copied. Each selection gets a separate local batch. An interrupted Files copy can resume by reselecting the indicated file. Reselect a missing Photos clip in a new batch. Keep your originals.
+3. Review locally or tap **Ask Dot** after all previews are ready and before making any decisions. The button shows the request size. Only timed stills and clip properties leave the device. The file-backed upload uses the photo Wi-Fi preference and can continue in the background. Reopen after force quit. You can withdraw a request or keep choosing while waiting.
+4. **Play and trim** opens a local preview or the staged movie. Apply a suggested range, use the sliders or set the endpoints at the playhead. Play the selection, then keep one range or reset for the full clip. Keep Muffly open for export. Full clips use the supplied file. AVFoundation re-encodes trims from that file at source dimensions with the original audio track when present. HDR, log grading, stabilization and multi-track mixes are outside the trial.
+5. **Keep** adds a copy using add-only Photos access. Look in **Library → Sort by Recently Added**. Check there before retrying an interrupted write. **Dismiss** frees only Muffly’s working files.
+
+For a device check use disposable SDR clips with a visible clock and a synchronized beep, including one portrait take. Disconnect during a second copy, retry the missing file, switch accounts and reopen review. Verify the range, orientation and sound in the new Photos item. Check the originals independently.
+
 ## Camera import
 
 1. Sign in with an existing Neckardt Apps email and password. Signing in allows private preview and finalist uploads. The phone keeps the session in Keychain. Use the account button to sign out.

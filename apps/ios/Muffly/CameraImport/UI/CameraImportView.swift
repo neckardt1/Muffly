@@ -6,7 +6,7 @@ struct CameraImportView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
-    enum Command { case activity, setup, review, folder, phone }
+    enum Command { case activity, setup, review, folder, phone, videos }
     let model: ImportModel
     @Binding var command: Command?
     var presented = true
@@ -18,6 +18,7 @@ struct CameraImportView: View {
     @State private var activityPresented = false
     @State private var folderPresented = false
     @State private var phonePresented = false
+    @State private var videosPresented = false
     @State private var folderError: String?
     @State private var previewIndex = 0
     @State private var cameraDetails = false
@@ -37,7 +38,7 @@ struct CameraImportView: View {
     private var photosBlocked: Bool { photos == .denied || photos == .restricted }
     private var presenting: Bool {
         accountPresented || cancelPresented || setupPresented || reviewPresented ||
-            activityPresented || folderPresented || phonePresented || folderError != nil || skipIssue != nil || cameraDetails
+            activityPresented || folderPresented || phonePresented || videosPresented || folderError != nil || skipIssue != nil || cameraDetails
     }
 
     private let accent = Color(red: 1, green: 0.48, blue: 0.32)
@@ -53,7 +54,11 @@ struct CameraImportView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
                     if !model.needsSignIn {
-                        if !sample { PhoneInboxPanel(model: model) { phonePresented = true } }
+                        if !sample {
+                            Button("Video clips", systemImage: "film") { videosPresented = true }
+                                .buttonStyle(.bordered)
+                            PhoneInboxPanel(model: model) { phonePresented = true }
+                        }
                         TimelineView(.periodic(from: .now, by: 2)) { _ in stages }
                         if model.lastReceipt == nil && !sample {
                             Text("Muffly stages originals on this iPhone. Dot compares previews before requesting full-size files.")
@@ -120,6 +125,7 @@ struct CameraImportView: View {
             case .review: reviewPresented = true
             case .folder: folderPresented = true
             case .phone: phonePresented = true
+            case .videos: videosPresented = true
             }
         }
         .tint(accent)
@@ -129,7 +135,14 @@ struct CameraImportView: View {
         .sheet(isPresented: $phonePresented) {
             if let owner = model.account.userID { PhonePicker(model: model, owner: owner, presented: $phonePresented).id(owner) }
         }
-        .onChange(of: model.account.userID) { reviewPresented = false; phonePresented = false }
+        .fullScreenCover(isPresented: $videosPresented) {
+            VideoInboxView(model: model).id(model.account.userID)
+        }
+        .onChange(of: model.account.userID) {
+            reviewPresented = false
+            phonePresented = false
+            videosPresented = false
+        }
         #if targetEnvironment(simulator)
         .onChange(of: model.suggestions.isEmpty) { _, empty in
             if !empty && sample && ProcessInfo.processInfo.arguments.contains("-SampleReview") { reviewPresented = true }

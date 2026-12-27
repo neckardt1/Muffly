@@ -6,6 +6,7 @@ import Foundation
 final class PhotoTransfers: NSObject, URLSessionDataDelegate, URLSessionDownloadDelegate {
     static let shared = PhotoTransfers()
     static let identifier = "com.neckardt.Muffly.photo-uploads"
+    static let videoHeader = "X-Muffly-Video"
     private lazy var session: URLSession = {
         let config = URLSessionConfiguration.background(withIdentifier: Self.identifier)
         config.sessionSendsLaunchEvents = true
@@ -59,7 +60,8 @@ final class PhotoTransfers: NSObject, URLSessionDataDelegate, URLSessionDownload
 
     static func waitForPrevious(_ tasks: [URLSessionTask], matching request: URLRequest) async throws -> Bool {
         let previous = tasks.filter {
-            $0.originalRequest?.url == request.url && $0.originalRequest?.httpMethod == request.httpMethod
+            $0.originalRequest?.url == request.url && $0.originalRequest?.httpMethod == request.httpMethod &&
+            $0.originalRequest?.value(forHTTPHeaderField: videoHeader) == request.value(forHTTPHeaderField: videoHeader)
         }
         do {
             try Task.checkCancellation()
@@ -73,11 +75,20 @@ final class PhotoTransfers: NSObject, URLSessionDataDelegate, URLSessionDownload
         }
     }
 
+    func cancelVideos(owner: UUID) async {
+        for task in await allTasks() {
+            if let video = task.originalRequest?.value(forHTTPHeaderField: Self.videoHeader),
+               video.hasPrefix(owner.uuidString.lowercased() + "/") { task.cancel() }
+        }
+    }
+
     func cancel(owner: UUID, onlyCellularEligible: Bool = false) async {
         let prefix = PhotoProject.url.appending(path: "storage/v1/object/photos/\(owner.uuidString.lowercased())/").absoluteString
         let downloadPrefix = PhotoProject.url.appending(path: "storage/v1/object/authenticated/photos/\(owner.uuidString.lowercased())/").absoluteString
         for task in await allTasks() {
             if onlyCellularEligible && task.originalRequest?.allowsCellularAccess != true { continue }
+            if let video = task.originalRequest?.value(forHTTPHeaderField: Self.videoHeader),
+               video.hasPrefix(owner.uuidString.lowercased() + "/") { task.cancel() }
             if let url = task.originalRequest?.url?.absoluteString,
                url.hasPrefix(prefix) || url.hasPrefix(downloadPrefix) { task.cancel() }
         }

@@ -43,6 +43,8 @@ final class ImportModel {
     private(set) var issues: [PhotoIssue] = []
     private(set) var lastReceipt: ImportReceipt?
     private(set) var inbox = [InboxReceipt]()
+    private(set) var videos: VideoInbox?
+    private(set) var videoError: String?
     private(set) var inboxError: String?
     private(set) var inboxProgress: String?
     private var takingInbox = false
@@ -108,6 +110,12 @@ final class ImportModel {
     }
 
     func accountChanged(openCamera: Bool) {
+        if let prior = videos {
+            prior.detach()
+            Task { await PhotoTransfers.shared.cancelVideos(owner: prior.store.owner) }
+        }
+        videos = nil
+        videoError = nil
         PhoneInbox.setOwner(account.userID)
         inbox = []
         inboxError = nil
@@ -185,6 +193,7 @@ final class ImportModel {
         restorePause()
         do {
             let db = try queue(owner)
+            if testService == nil { resumeVideos() }
             if !takingInbox, testService == nil {
                 PhoneInbox.setOwner(owner)
                 takingInbox = true
@@ -684,7 +693,30 @@ final class ImportModel {
         if input == .sample, let sampleService { return sampleService }
         if let testService { return testService }
         guard let owner = account.userID else { throw PhotoAccount.Failure.expired }
-        return SupabasePhotoService(userID: owner, transfers: .shared,
+        return photoClient(owner)
+    }
+
+    func resumeVideos() {
+        guard let owner = account.userID, input != .sample else { return }
+        if videos == nil {
+            do {
+                let store = try VideoStore(root: root.appendingPathComponent("Videos"), owner: owner)
+                let service = photoClient(owner)
+                videos = try VideoInbox(store: store, media: VideoMedia(), active: { [account] in
+                    account.userID == owner
+                }, add: { [account] url, date in
+                    try await VideoMedia.save(url, captured: date, owner: owner, account: account)
+                }, review: { batch, packet, close in
+                    try await service.videoReview(batch: batch, packet: packet, close: close)
+                })
+                videoError = nil
+            } catch { videoError = error.localizedDescription }
+        }
+        videos?.resume()
+    }
+
+    private func photoClient(_ owner: UUID) -> SupabasePhotoService {
+        SupabasePhotoService(userID: owner, transfers: .shared,
             allowCellular: { [weak self] in self?.allowsCellularPhotos ?? false },
             wifiOrWired: { PhotoConnectivity.shared.wifiOrWired }) { [account] refresh in
             while (refresh || account.needsTokenRefresh) && !UIApplication.shared.isProtectedDataAvailable {
@@ -720,6 +752,7 @@ final class ImportModel {
             await previous?.value
             guard id == networkChangeID, owner == (testService?.userID ?? account.userID) else { return }
             changingPhotoNetwork = false
+            videos?.refresh()
             if !stopped { await resumeSaved() }
         }
     }

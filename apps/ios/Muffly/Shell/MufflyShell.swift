@@ -338,6 +338,7 @@ struct MufflyShell: View {
             guard phase == .active, let owner = account.userID else { return }
             await ShellUpdates(owner: owner).watch(account) {
                 async let directory: Void = store.refresh(account)
+                if camera.videos?.store.owner == owner { camera.videos?.refresh() }
                 if camera.reviewsPending || camera.suggestions.contains(where: { $0.directed && $0.pending == nil }) {
                     await camera.syncReviews(pull: true)
                 }
@@ -543,6 +544,7 @@ struct MufflyShell: View {
                 row("Camera import", "camera", .orange, camera.activity.events.isEmpty ? nil : camera.title) { photos() }
                 if account.userID != nil && camera.input != .sample {
                     row("Choose iPhone photos", "photo.on.rectangle", .orange) { photos(.phone) }
+                    row("Video clips", "film", .orange) { photos(.videos) }
                 }
                 if account.userID != nil && !camera.copying && !camera.deciding && camera.input != .sample {
                     row("Import a folder", "folder", .orange) { photos(.folder) }

@@ -392,15 +392,40 @@ final class SupabasePhotoService: PhotoService {
         else { usage.previewUploaded += bytes }
     }
 
+    // A background transfer carries a contact sheet packet only. Its identity
+    // must survive relaunch because all batches share the same RPC path.
+    func videoReview(batch: UUID, packet: URL?, close: Bool) async throws -> VideoReply {
+        let path = "rest/v1/rpc/video_review"
+        let body = try JSONSerialization.data(withJSONObject: [
+            "p_owner": owner, "p_batch": batch.uuidString, "p_close": close] as [String: Any])
+        func state() async throws -> VideoReply {
+            let data = try await send(path, type: "application/json", body: body)
+            return try JSONDecoder().decode(VideoReply.self, from: data)
+        }
+        let current = try await state()
+        guard !close, current.stage == .new, let packet else { return current }
+        guard packet.lastPathComponent == "previews.json", packet.isFileURL,
+              (1...4_194_304).contains(VideoStore.size(packet)) else { throw VideoIssue.incomplete }
+        do {
+            let data = try await send(path, type: "application/json", upload: packet, video: batch)
+            return try JSONDecoder().decode(VideoReply.self, from: data)
+        } catch PhotoServiceError.transferSettled {
+            return try await state()
+        }
+    }
+
     @discardableResult
     private func send(_ path: String, type: String? = nil, body: Data? = nil,
-                      upload: URL? = nil, download: URL? = nil,
+                      upload: URL? = nil, download: URL? = nil, video: UUID? = nil,
                       queued: @MainActor () -> Void = {}) async throws -> Data {
         var request = URLRequest(url: PhotoProject.url.appending(path: path), cachePolicy: .reloadIgnoringLocalCacheData)
         request.httpMethod = download == nil ? "POST" : "GET"
         request.setValue(PhotoProject.key, forHTTPHeaderField: "apikey")
         request.setValue(type, forHTTPHeaderField: "Content-Type")
         request.httpBody = body
+        if let video {
+            request.setValue(owner + "/" + video.uuidString.lowercased(), forHTTPHeaderField: PhotoTransfers.videoHeader)
+        }
 
         // Only replay after authentication fails. A lost upload must go through photo_status first.
         for refresh in [false, true] {
