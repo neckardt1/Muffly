@@ -7,7 +7,7 @@ import { getSiteClient, siteConfig } from "./site-client";
 import { retryChoices } from "./photo-choices";
 
 export type Tile = {
-  id: string; name: string; path: string; badge: number; revision?: string;
+  id: string; name: string; path: string; badge: number; revision?: string; ready?: string;
   tier: "primary" | "secondary" | "link" | "fallback";
 };
 type Notice = { id: string; title: string; body: string; target: string | null; at: string; alert: boolean };
@@ -40,7 +40,8 @@ export async function readRegistry(owner: string): Promise<Registry> {
     if (row.builtin === true) {
       if (base) tiles.push({ ...base, name: row.title, badge, tier });
     } else if (row.builtin === false && !base && typeof row.revision === "string" && uuid.test(row.revision)) {
-      tiles.push({ id: row.id, name: row.title, path: "/experience/?id=" + row.id, badge, tier, revision: row.revision });
+      const ready = row.id === data.home && typeof row.ready === "string" && uuid.test(row.ready) ? row.ready : undefined;
+      tiles.push({ id: row.id, name: row.title, path: "/experience/?id=" + row.id, badge, tier, revision: row.revision, ready });
     }
   }
   // The full task list and other built-ins stay reachable even if the registry is incomplete.
@@ -163,12 +164,12 @@ export function RegistryProvider({children}: {children: ReactNode}) {
     else void navigator.clearAppBadge?.().catch(() => {});
   }, [count]);
 
-  function read(id: string) {
+  const read = useCallback((id: string) => {
     if (!owner || !siteConfig || !isCurrent()) return;
     void getSiteClient(siteConfig).rpc("muffly_read", {p_owner: owner, p_id: id}).then(({error}) => {
       if (!error && isCurrent()) refresh();
     });
-  }
+  }, [owner, isCurrent, refresh]);
   return <context.Provider value={{ ...(registry ?? fallback), notices: due, count, change: current?.change ?? 0,
     loading: enabled && !registry, standardEntry, onStandard, covered, refresh, read }}>
     {children}

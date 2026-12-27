@@ -67,7 +67,7 @@ export function deliver(row, bearer, open = connect) {
     const request = client.request({
       ':method':'POST', ':path':'/3/device/'+row.token, authorization:'bearer '+bearer,
       'apns-push-type':'alert', 'apns-topic':'com.neckardt.Muffly', 'apns-collapse-id':dot ? row.stamp : row.kind,
-      'apns-expiration':dot ? '0' : String(Math.floor(Date.now()/1000)+1800)
+      'apns-expiration':dot || row.kind==='badge' ? '0' : String(Math.floor(Date.now()/1000)+1800)
     });
     let status, body='';
     request.on('response',headers => { status=headers[':status']; });
@@ -79,6 +79,11 @@ export function deliver(row, bearer, open = connect) {
       else if (status===410 || (status===400 && body.includes('BadDeviceToken'))) resolve('retire');
       else reject(Error('Delivery failed'));
     });
+    // A badge is an APNs alert-type delivery, with no presentation or tap route.
+    if (row.kind==='badge') {
+      request.end(JSON.stringify({aps:{badge:row.badge}}));
+      return;
+    }
     const text = dot ? 'You have a new message.' :
       row.kind==='photos' ? 'Your photo edits are ready.' : 'Habit practice is ready.';
     const aps = {alert:{title:'Muffly',body:text},sound:'default'};
@@ -108,12 +113,15 @@ export function deliver(row, bearer, open = connect) {
 
 const quote = value => "'" + value.replaceAll("'","''") + "'";
 const device = row => ' where installation='+quote(row.installation)+' and seen='+quote(row.seen);
-const notice = row => ' from muffly_push.dot_pending() d where installation='+quote(row.installation)
+const notice = row => ' from muffly_push.'+(row.kind==='badge' ? 'badge_pending' : 'dot_pending')
+  +'() d where installation='+quote(row.installation)
   +' and binding='+quote(row.binding)+' and stamp='+quote(row.stamp);
 
 export function acknowledge(row,result) {
   if (result==='retire') return 'delete from muffly_push.devices'+device(row);
   if (result!=='sent') throw Error('No receipt');
+  if (row.kind==='badge') return 'update muffly_push.devices set home_stamp='+quote(row.stamp)
+    +' where installation='+quote(row.installation)+' and binding='+quote(row.binding);
   if (row.kind==='dot') return 'insert into muffly_push.dot_accepted(installation,notice) select installation,stamp::uuid'
     +notice(row)+' on conflict do nothing';
   const match = device(row);
@@ -124,17 +132,19 @@ export function acknowledge(row,result) {
 
 export const queue = `select coalesce(json_agg(d),'[]') from (
   select p.*, null::bigint badge, null::uuid binding from muffly_push.pending() p
-  union all select * from muffly_push.dot_pending()) d`;
+  union all select * from muffly_push.dot_pending()
+  union all select * from muffly_push.badge_pending()) d`;
 
 export async function sendDue(row,bearer,run=query,open=connect) {
   // Earlier network requests can take seconds. Discard superseded alerts
   // and get the current badge immediately before contacting APNs.
-  if (row.kind==='dot') {
+  if (row.kind==='dot' || row.kind==='badge') {
     // Only fetch explicitly published preview text for the still-eligible
     // installation, in the same snapshot as the final delivery check.
-    const current = await run(`select to_jsonb(d) || (
+    const select = row.kind==='badge' ? 'select to_jsonb(d)' : `select to_jsonb(d) || (
       select jsonb_build_object('push_title',n.push_title,'push_body',n.push_body)
-      from muffly_private.notifications n where n.id=d.stamp::uuid)`+notice(row)+' and seen='+quote(row.seen));
+      from muffly_private.notifications n where n.id=d.stamp::uuid)`;
+    const current = await run(select+notice(row)+' and seen='+quote(row.seen));
     if (!current.trim()) return;
     row = JSON.parse(current);
   }

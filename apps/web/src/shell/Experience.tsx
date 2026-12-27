@@ -6,14 +6,25 @@ import { inMuffly } from "./muffly";
 import { nativeCovered, useRegistry, type Tile } from "./registry";
 import { useSiteSession } from "./session";
 
-function InteractiveFrame({ owner, screen, title, hidden }: {owner: string; screen: Screen; title: string; hidden: boolean}) {
+function InteractiveFrame({ owner, screen, title, hidden, ready }: {owner: string; screen: Screen; title: string; hidden: boolean; ready?: string}) {
   const frame = useRef<HTMLIFrameElement>(null);
   const {isCurrent} = useSiteSession();
-  const {refresh, change} = useRegistry();
+  const {refresh, change, read} = useRegistry();
+  const [loaded, setLoaded] = useState(false);
   const previous = useRef(change);
   const navigate = useNavigate();
   const [nonce] = useState(() => crypto.randomUUID());
   const source = useMemo(() => documentFor(screen.html, nonce), [screen.html, nonce]);
+
+  // Reading the registry, preloading the frame or keeping a hidden draft
+  // alive must never acknowledge today's Home. Retry on foreground/reconnect.
+  useEffect(() => {
+    if (!ready || !loaded || hidden) return;
+    const paint = requestAnimationFrame(() => {
+      if (isCurrent() && !document.hidden && !nativeCovered() && frame.current?.getClientRects().length) read(ready);
+    });
+    return () => cancelAnimationFrame(paint);
+  }, [ready, loaded, hidden, change, isCurrent, read]);
 
   useEffect(() => {
     if (hidden || nativeCovered()) return;
@@ -32,7 +43,7 @@ function InteractiveFrame({ owner, screen, title, hidden }: {owner: string; scre
     return () => { active = false; window.removeEventListener("message", receive); };
   }, [owner, screen, isCurrent, refresh, navigate, nonce]);
 
-  return <iframe ref={frame} hidden={hidden} className={"experience" + (inMuffly ? " native" : "")} title={title}
+  return <iframe ref={frame} onLoad={() => setLoaded(true)} hidden={hidden} className={"experience" + (inMuffly ? " native" : "")} title={title}
     sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={source} />;
 }
 
@@ -55,7 +66,7 @@ function Published({owner, tile, fallback}: {owner: string; tile?: Tile | null; 
   }, [owner, publication, isCurrent, hidden, screen, change]);
   // Only the authored document belongs to a revision. Standard Home keeps its own Undo.
   return <>
-    {tile && screen && <InteractiveFrame key={publication} owner={owner} screen={screen} title={tile.name} hidden={hidden}/>}
+    {tile && screen && <InteractiveFrame key={publication} owner={owner} screen={screen} title={tile.name} hidden={hidden} ready={tile.ready}/>}
     {tile && !hidden && screen === undefined && <p className="launcher" role="status">Opening {tile.name}…</p>}
     {tile && !hidden && screen === null && <section className="launcher" role="alert">
       <p>Couldn’t open {tile.name}.</p>
