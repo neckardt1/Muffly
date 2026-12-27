@@ -218,6 +218,14 @@ export async function checkExperience(origin, remote) {
     assert.equal(await published.evaluate(async () => {
       try { await muffly("outcome",{kind:"hidden"}); return false; } catch { return true; }
     }),true);
+    // A retained, covered Home and the registry request alone are not a view.
+    const ready = async () => (await db.query(`select muffly_private.home_ready($1,'bridges',
+      (now() at time zone 'America/Los_Angeles')::date) id`,[owner])).rows[0].id;
+    const unread = async id => (await db.query("select read_at is null as pending from muffly_private.notifications where id=$1",[id])).rows[0].pending;
+    const first = await ready();
+    (await joined(owner)).changed();
+    await page.locator(".apps-toggle .app-badge").filter({hasText:/^4$/}).waitFor();
+    assert.equal(await unread(first),true);
     const complete = page.getByRole("button",{name:"Complete Check diagram"});
     await complete.click();
     const undo = page.getByRole("button",{name:"Undo last change"});
@@ -226,6 +234,8 @@ export async function checkExperience(origin, remote) {
     await page.locator("iframe.experience").waitFor();
     assert.equal(await frame.locator("textarea").inputValue(),"Unsent design");
     assert.equal(page.frames()[1],published);
+    await page.locator(".apps-toggle .app-badge").filter({hasText:/^3$/}).waitFor();
+    assert.equal(await unread(first),false);
     await page.getByRole("button",{name:"Apps",exact:true}).click();
     await page.getByText("Standard Home").click();
     await today.waitFor();
@@ -346,6 +356,10 @@ export async function checkExperience(origin, remote) {
         window.mufflyCovered=true;
       }
     });
+    await home.click();
+    await today.waitFor();
+    await db.query("update muffly_private.notifications set home_day=home_day-1 where id=$1",[first]);
+    const second = await ready();
     await embedded.goto(origin + "/#pages:/experience/?id=bridges");
     const local = embedded.frameLocator("iframe.experience");
     await nativeJoined(owner);
@@ -353,9 +367,15 @@ export async function checkExperience(origin, remote) {
     const resume = () => embedded.evaluate(()=>window.dispatchEvent(new Event("mufflyresume")));
     await resume();
     await embedded.getByRole("alert").waitFor();
+    assert.equal(await unread(second),true);
     denyScreen = false;
+    const seen = embedded.waitForResponse(r => r.url().endsWith("/rpc/muffly_read") && r.request().method()==="POST");
     await resume();
     await local.getByText("available").waitFor();
+    await seen;
+    assert.equal(await unread(second),false);
+    await home.click();
+    await frame.getByText("available").waitFor();
     const nativeFrame = embedded.frames()[1];
     // SwiftUI has sized the host already. A second dock-sized scroll range
     // here would move the whole frame (including its fixed toolbar) on swipe.

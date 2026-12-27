@@ -132,3 +132,19 @@ values ($1,$2,$3,$4,true,$2,nullif($3,''));
 ```
 
 The provider checks opt-in, due time, and unread status again before sending. An alert must be less than a day old and due after the latest opt-in. APNs acceptance is tracked per installation and notice. Acceptance alone never marks a notice read or proves it was displayed. Offline devices can still retrieve unread messages from [Apps](https://apps.neckardt.com/apps/).
+
+### A quiet daily Home badge
+
+In the publication transaction, after filling the current Home, mark it ready for its Pacific date. Pass the verified owner, Home slug and intended local date. The tile gains one badge and opted-in phones get only the combined icon count. Leave the app’s own badge unchanged.
+
+```sql
+select muffly_private.home_ready($1,$2,$3);
+```
+
+The first visible load of that Home on the web or in the iPhone host acknowledges the item through `muffly_read`. A registry refresh or a covered page leaves it unread. To check later, use the same three arguments and the desired push title and body. This statement checks and promotes the original item atomically.
+
+```sql
+select muffly_private.remind_home($1,$2,$3,$4,$5);
+```
+
+Each private SQL call returns the notice UUID on success or null when nothing changed. A repeated call, another date, a changed Home destination or an already reviewed item requires no follow-up alert. For inspection, read `id,read_at,alert` from `muffly_private.notifications` by `owner_id,target,home_day`. The next Pacific day excludes the old item automatically. Delivery uses the existing push listener and missed-signal check.

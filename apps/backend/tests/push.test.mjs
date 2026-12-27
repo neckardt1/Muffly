@@ -321,3 +321,110 @@ test('previews are private until the final opted-in send, with a generic fallbac
   await assert.rejects(publish(a,'x'.repeat(121)),{code:'23514'});
   await assert.rejects(publish(a,null,'y'.repeat(1001)),{code:'23514'});
 });
+
+test('one Home readiness receipt drives a quiet count, optional alert and clear', async t => {
+  const {db,as,a,b,device,token}=await fixture(t);
+  const sql=async (q,...args)=>(await db.query(q,args)).rows;
+  const run=async q=>{
+    const [v]=await sql(q);
+    return v ? JSON.stringify(Object.values(v)[0]) : '';
+  };
+  const register=(owner,enabled)=>as(owner,'select public.muffly_device($1,$2,false,$3)',[device,token,enabled]);
+  await register(a,true);
+  await as(b,'select public.muffly_device($1,$2,false,true)',[randomUUID(),'b'.repeat(64)]);
+  await sql(`insert into muffly_private.apps(owner_id,id,title,html,home,badge,tier) values
+    ($1,'today','Today','<main/>',true,2,null), ($2,'today','Other','<main/>',true,8,null),
+    ($1,'lab','Lab','<main/>',false,88,'link')`,a,b);
+  await sql("insert into muffly_private.notifications(owner_id,title) values ($1,'Another item')",a);
+  const shell=async actor=>(await as(actor,'select public.muffly_shell($1) s',[actor])).rows[0].s;
+  const tile=async actor=>(await shell(actor)).apps.find(x=>x.id==='today');
+  const pending=async()=>JSON.parse(await run(queue)).filter(r=>['badge','dot'].includes(r.kind));
+  assert.deepEqual(await pending(),[]);
+  await assert.rejects(as(a,'select * from muffly_push.badge_pending()'),{code:'42501'});
+  const signals=[];
+  const stop=await db.listen('muffly_push_due',s=>signals.push(s));
+  const day="(now() at time zone 'America/Los_Angeles')::date";
+  const morning=async()=> (await sql(`select muffly_private.home_ready($1,'today',${day}) id`,a))[0].id;
+  const remind=async()=> (await sql(`select muffly_private.remind_home($1,'today',${day},'Morning','Ready?') id`,a))[0].id;
+  await assert.rejects(as(a,`select muffly_private.home_ready($1,'today',${day})`,[a]),{code:'42501'});
+  assert.equal((await sql(`select muffly_private.home_ready($1,'today',${day}-1) id`,a))[0].id,null);
+  assert.equal(await remind(),null);
+  const sent=[];
+  const send=row=>sendDue(row,()=>'mock',run,()=>Object.assign(new EventEmitter(),{
+    setTimeout(){},close(){},request(headers){
+      const req=new EventEmitter();
+      req.end=data=>{
+        assert.equal(headers['apns-push-type'],'alert');
+        assert.equal(headers['apns-expiration'],'0');
+        assert.equal(headers['apns-collapse-id'],row.kind==='badge'?'badge':row.stamp);
+        sent.push(JSON.parse(data)); req.emit('response',{':status':200}); req.emit('end');
+      };
+      return req;
+    }
+  }));
+  const id=await morning();
+  assert.equal(await morning(),null);
+  assert.deepEqual(signals,['']);
+  const [quiet]=await pending();
+  assert.equal(quiet.kind,'badge');
+  assert.equal(quiet.installation,device);
+  assert.equal((await pending()).length,1);
+  assert.equal((await tile(a)).ready,id);
+  assert.equal((await tile(a)).badge,3);
+  assert.equal((await shell(a)).notifications.length,1);
+  assert.equal((await tile(b)).ready,null);
+  await as(b,'select public.muffly_read($1,$2)',[b,id]);
+  await send(quiet);
+  await register(a,true);
+  await send(quiet);
+  assert.deepEqual(sent,[{aps:{badge:4}}]);
+  assert.deepEqual(await pending(),[]);
+  assert.equal((await tile(a)).ready,id);
+  // Midnight clears the ready unit even if a device missed the alert.
+  assert.deepEqual(await sql("select kind,badge from muffly_push.badge_pending(now()+interval '1 day')"),[{kind:'badge',badge:3}]);
+  await as(a,'select public.muffly_read($1,$2)',[a,id]);
+  assert.equal(await remind(),null);
+  assert.equal(await morning(),null);
+  assert.equal((await tile(a)).badge,2);
+  assert.deepEqual(signals,['','']);
+  await send((await pending())[0]);
+  assert.deepEqual(sent.pop(),{aps:{badge:3}});
+  assert.deepEqual(await pending(),[]);
+  // Simulate the next morning, leaving the existing receipt in history.
+  await sql('update muffly_private.notifications set home_day=home_day-1 where id=$1',id);
+  const next=await morning();
+  await send((await pending())[0]);
+  assert.equal(await remind(),next);
+  assert.equal(await remind(),null);
+  const [alert]=await pending();
+  assert.equal(alert.kind,'dot');
+  assert.equal((await pending()).length,1);
+  assert.equal((await tile(a)).badge,2);
+  assert.equal((await tile(a)).ready,next);
+  assert.equal((await shell(a)).notifications.length,2);
+  await send(alert);
+  await send(alert);
+  assert.deepEqual(sent.pop(),{aps:{alert:{title:'Morning',body:'Ready?'},sound:'default',badge:4},
+    muffly:'dot',dotNotice:next});
+  assert.deepEqual(await pending(),[]);
+  await sql("update muffly_private.apps set badge=0 where owner_id=$1 and home",a);
+  await sql("update muffly_private.notifications set read_at=now() where owner_id=$1 and read_at is null",a);
+  const [clear]=await pending();
+  await send(clear);
+  assert.deepEqual(sent.pop(),{aps:{badge:0}});
+  assert.deepEqual(await pending(),[]);
+  // A queued send is bound to this login, preference and current publication.
+  await sql('update muffly_private.notifications set home_day=home_day-2 where id=$1',next);
+  await morning();
+  const [stale]=await pending();
+  await sql("update muffly_private.apps set home=false where owner_id=$1",a);
+  await send(stale);
+  assert.equal(await remind(),null);
+  await register(a,false);
+  assert.deepEqual(await pending(),[]);
+  await register(b,true);
+  await send(stale);
+  assert.deepEqual(await pending(),[]);
+  assert.equal(sent.length,2);
+  await stop();
+});
