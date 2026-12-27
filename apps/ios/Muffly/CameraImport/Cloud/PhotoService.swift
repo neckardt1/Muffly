@@ -52,6 +52,7 @@ struct PhotoBatchPart: Codable, Sendable, Equatable {
     let index: Int
     let count: Int
     var autoSaveTenths: Int?
+    var focusNote: String?
 }
 
 struct PreviewUpload: Sendable {
@@ -270,6 +271,7 @@ final class SupabasePhotoService: PhotoService {
                                      "p_part": part.index, "p_count": part.count]
         if let cutoff = part.autoSaveTenths {
             params["p_auto_save_tenths"] = cutoff
+            params["p_focus_note"] = part.focusNote
             let status = try await rpc("begin_with_policy", job: job, parameters: params)
             guard status.directed == true else { throw PhotoServiceError.invalidResponse }
             return status

@@ -60,6 +60,7 @@ struct CameraImportView: View {
                                 Button("Video clips", systemImage: "film") { videosPresented = true }
                                 Button("Reprocess photos", systemImage: "arrow.clockwise") { reprocessPresented = true }
                             }.buttonStyle(.bordered)
+                            BatchNoteField(text: Binding(get: { model.nextFocus }, set: model.setNextFocus))
                             DisclosureGroup(model.savePolicy.summary) {
                                 SavePolicyControls(policy: Binding(get: { model.savePolicy }, set: model.setSavePolicy))
                                     .padding(.top, 8)
@@ -445,6 +446,7 @@ struct CameraImportView: View {
                 }
                 Text("\(recent.copied)/\(recent.planned) copied · \(recent.saved) saved · \(recent.suggestions) to review")
                     .font(.subheadline.monospacedDigit())
+                if let note = recent.focusNote { Text(note).font(.subheadline).lineLimit(3) }
                 if recent.issues > 0 || recent.pending > 0 {
                     Text("\(recent.issues) issues · \(recent.pending) jobs pending").font(.caption).foregroundStyle(.secondary)
                 }

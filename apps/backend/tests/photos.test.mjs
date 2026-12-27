@@ -453,7 +453,10 @@ curate.apply(owner,UUID(job['batch']),UUID(job['ticket']),action,picks)
     const card=randomUUID(),other=randomUUID(),left=randomUUID(),right=randomUUID();
     const begin=async(job,group,part,count=2)=>{
       id=job;
-      assert.equal((await rpc(a,"begin_directed",formats,group,part,count)).directed,true);
+      const status=group===card?await rpc(a,"begin_with_policy",formats,group,part,count,90,"  Include everyone 🌻  "):
+        await rpc(a,"begin_directed",formats,group,part,count);
+      assert.equal(status.directed,true);
+      assert.ok(!JSON.stringify(status).includes("Include everyone"));
       for (const index of [0,1]) await put(a,"preview/"+index+".jpg");
     };
     const open=async()=> (await db.query("select kind from muffly_private.work where reference=$1 and owner_id=$2 and resolved_at is null",
@@ -465,6 +468,13 @@ curate.apply(owner,UUID(job['batch']),UUID(job['ticket']),action,picks)
     await assert.rejects(run(a,"select photos.catalog_ready($1)",[before.ticket]),/permission/);
     assert.equal((await db.query("select photos.finish_batch($1,'[]')",[before.ticket])).rows[0].finish_batch,false);
     await handoff(before);
+    const checkNote=async()=>{
+      assert.equal((await db.query("select focus_note from photos.batches where owner_id=$1 and id=$2",[a,card])).rows[0].focus_note,
+        "Include everyone 🌻");
+      assert.ok(!JSON.stringify((await db.query("select * from muffly_private.work where reference=$1",[card])).rows).includes("Include everyone"));
+    };
+    await checkNote();
+    await assert.rejects(run(b,"select focus_note from photos.batches where id=$1",[card]),/permission/);
     assert.deepEqual(await open(),["photo.previews.ready"]);
     assert.equal((await rpc(a,"status")).waiting,"previews_ready");
     assert.equal((await db.query("select photos.catalog_ready($1)",[before.ticket])).rows[0].catalog_ready,false);
@@ -562,6 +572,7 @@ with tempfile.TemporaryDirectory() as tmp:
     const edits=await next();
     await handoff(edits);
     assert.deepEqual(await open(),["photo.edits.ready"]);
+    await checkNote();
     assert.equal(await next(),undefined);
     assert.equal(await claim(),undefined);
     await assert.rejects(direct(edits,"reedit",[{frame:2}]),/unavailable/);
@@ -735,6 +746,24 @@ with tempfile.TemporaryDirectory() as tmp:
     await assert.rejects(direct(cancel,"select",[{frame:1}]),/unavailable/);
     assert.equal(await next(),undefined);
   });
+  await t.test("one immutable private note per owner and batch, including phone stills and old RPC clients",async()=>{
+    const batch=randomUUID(), note="Only the top 3.\nAvoid repeats.";
+    for(const [actor,focus] of [[a,note],[b,null]]) {
+      id=randomUUID();
+      const begin=(...extra)=>rpc(actor,"begin_with_policy",["heic"],batch,0,2,90,...extra);
+      await assert.rejects(begin("A".repeat(2001)),/too long/);
+      if (focus) await begin(focus);
+      else await begin();
+      await begin(focus??"  \n");
+      await assert.rejects(begin("different note"),/note differs/);
+      if(focus) await assert.rejects(begin(),/note differs/);
+      id=randomUUID();
+      await assert.rejects(rpc(actor,"begin_with_policy",["jpg"],batch,1,2,90,"replacement"),/note differs/);
+      await rpc(actor,"begin_with_policy",["jpg"],batch,1,2,90,focus);
+      assert.equal((await db.query("select focus_note from photos.batches where owner_id=$1 and id=$2",[actor,batch])).rows[0].focus_note,focus);
+    }
+  });
+
   await t.test("a frozen save policy limits Dot's picks before delivery and survives retries",async()=>{
     const old=randomUUID(),current=randomUUID();
     await db.query("insert into photos.batches(owner_id,id,parts,directed,auto_save_tenths) values($1,$2,1,true,null)",[a,old]);
