@@ -55,7 +55,7 @@ final class PushDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCen
 // Only copy routing primitives across the notification delegate's queue.
 enum PushAction: Equatable, Sendable {
     case dot(String), device(String, String, String?)
-    case local(String, String, String?, Bool), review(String), test, unknown
+    case local(String, String, String?, Bool), review(String), inbox(String), test, unknown
 
     init(_ request: UNNotificationRequest) {
         let info = request.content.userInfo
@@ -67,6 +67,8 @@ enum PushAction: Equatable, Sendable {
             self = .local(owner, notice, info["target"] as? String, info["custom"] as? Bool ?? false)
         } else if let owner = info["reviewOwner"] as? String {
             self = .review(owner)
+        } else if let owner = info["inboxOwner"] as? String {
+            self = .inbox(owner)
         } else { self = .unknown }
     }
 
@@ -126,6 +128,7 @@ final class PushDevice {
         case .local(let owner, let notice, let target, let custom):
             openNotice(owner: owner, notice: notice, target: target, custom: custom)
         case .review(let owner): openReview(owner: owner)
+        case .inbox(let owner): openReview(owner: owner, inbox: true)
         case .test, .unknown: break
         }
     }
@@ -137,7 +140,7 @@ final class PushDevice {
         case .local(let raw, _, _, _):
             guard !Self.configured, let owner = UUID(uuidString: raw) else { return false }
             return ImportModel.shared.account.userID == owner && DotAlerts.enabled(owner)
-        case .review(let raw):
+        case .review(let raw), .inbox(let raw):
             guard let owner = UUID(uuidString: raw) else { return false }
             return ImportModel.shared.account.userID == owner
         case .device, .unknown: return false
@@ -162,14 +165,27 @@ final class PushDevice {
         if account.userID != owner { clearReview() }
     }
 
-    func openReview(owner: String) {
+    func inboxReady(_ batch: InboxReceipt, for owner: UUID, account: PhotoAccount) async throws {
+        let center = UNUserNotificationCenter.current()
+        guard account.userID == owner else { throw CancellationError() }
+        let content = UNMutableNotificationContent()
+        content.title = "Muffly Inbox processed"
+        content.body = batch.suggestions > 0 ? "Review your picks in Muffly." : "Check your batch in Muffly."
+        content.sound = .default
+        content.userInfo = ["inboxOwner": owner.uuidString]
+        let id = "com.neckardt.Muffly.inbox." + batch.id.uuidString
+        try await center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
+        if account.userID != owner { center.removeDeliveredNotifications(withIdentifiers: [id]) }
+    }
+
+    func openReview(owner: String, inbox: Bool = false) {
         let model = ImportModel.shared
         model.account.restoreIfUnlocked()
         guard let signedIn = model.account.userID, UUID(uuidString: owner) == signedIn else { return }
         // Take the user to the destination immediately, even if a fetch has yet
         // to finish. Awaiting background reconciliation before navigating can
         // unexpectedly redirect the user after they have moved to another app.
-        destination = .init(owner: signedIn, link: .photos(.review))
+        destination = .init(owner: signedIn, link: .photos(inbox ? .main : .review))
     }
 
     func openNotice(owner: String, notice: String, target: String?, custom: Bool) {

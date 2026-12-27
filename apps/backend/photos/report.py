@@ -15,7 +15,7 @@ QUEUE = """
 select json_build_object(
   'previews waiting for upload',count(*) filter(where stage='previews' and cardinality(photos.missing(j))>0),
   'ready for shortlist',count(*) filter(where stage='previews' and cardinality(photos.missing(j))=0),
-  'waiting for RAW',count(*) filter(where stage='need_raw' and not exists
+  'waiting for original',count(*) filter(where stage='need_raw' and not exists
       (select 1 from storage.objects where bucket_id='photos' and name=photos.raw_path(j))),
   'ready for edit',count(*) filter(where stage='need_raw' and exists
       (select 1 from storage.objects where bucket_id='photos' and name=photos.raw_path(j))),

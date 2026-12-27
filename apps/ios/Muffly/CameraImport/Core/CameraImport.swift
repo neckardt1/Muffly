@@ -751,7 +751,7 @@ final class CameraImport {
         switch error {
         case is PhotoLibrary.AccessDenied: kind = .photos
         case is PhotoLibrary.NeedsForeground: kind = .foreground
-        case ImportFailure.worker, ImportFailure.photoSave, PhotoServiceError.invalidRAW,
+        case is InboxError, ImportFailure.worker, ImportFailure.photoSave, PhotoServiceError.invalidRAW,
              PhotoServiceError.invalidPreview, PhotoServiceError.http(413), is PhotoProcessor.ProcessingError:
             kind = .processing
         default: return nil
@@ -856,6 +856,7 @@ final class CameraImport {
         return try missing.map { index in
             let url = previewURL(job, index)
             guard FileManager.default.fileExists(atPath: url.path) else {
+                if job.shots[index].original.isPhoneStill { throw InboxError.incomplete }
                 throw ImportFailure.needsCard(job.shots[index].original.name)
             }
             return PreviewUpload(job: job.id, index: index, url: url)
@@ -969,6 +970,7 @@ final class CameraImport {
                     guard path == prefix + "raw/\(index).\(file.fileExtension)" else { throw PhotoServiceError.invalidResponse }
                     guard file.byteCount <= 52_428_800 else { throw PhotoServiceError.invalidRAW }
                     guard let original = await history.staged(job, index) else {
+                        if file.isPhoneStill { throw InboxError.incomplete }
                         throw ImportFailure.needsCard(file.name)
                     }
                     planRAW(job, file: file)
@@ -980,7 +982,7 @@ final class CameraImport {
                     try await service.uploadRAW(original, path: path)
                     wait = false
                 } else {
-                    announce(.queued, picked.original, detail: "RAW received. Waiting for darktable.")
+                    announce(.queued, picked.original, detail: "Original received. Waiting for processing.")
                 }
                 if submitting && job.shortlisted { return .submitted }
             case .developing:
@@ -997,7 +999,13 @@ final class CameraImport {
                         guard let verdict = status.verdict, (1...10).contains(verdict.score), verdict.decision != .reject
                         else { throw PhotoServiceError.invalidResponse }
                     } else if status.verdict != nil { throw PhotoServiceError.invalidResponse }
-                    if recoverJobFailures {
+                    if picked.original.isPhoneStill {
+                        guard job.directed == true, let unchanged = status.original_copy else {
+                            throw PhotoServiceError.invalidResponse
+                        }
+                        job.originalCopy = unchanged
+                    }
+                    if recoverJobFailures && job.originalCopy != true {
                         let cached = history.deliveryURL(job.id)
                         if !FileManager.default.fileExists(atPath: cached.path) {
                             announce(.downloading, picked.original)
@@ -1053,6 +1061,10 @@ final class CameraImport {
                 }
                 return .finished
             case .rejected, .saved:
+                if status.stage == .saved, job.shots.first?.original.isPhoneStill == true, !job.delivered {
+                    // A remote terminal flag alone does not prove a local Photos write.
+                    throw ImportFailure.photoSave("Missing local save receipt. Check Photos and keep the originals.")
+                }
                 if status.stage == .rejected { announce(.rejected) }
                 try await history.record(job.ids)
                 return .finished
@@ -1083,20 +1095,27 @@ final class CameraImport {
         let downloaded = scratch.appendingPathComponent("Muffly.jpg")
         let file = shot.original
         let durable = recoverJobFailures ? history.deliveryURL(job.id) : nil
-        let output = durable ?? downloaded
-        if FileManager.default.fileExists(atPath: output.path) {
+        let output: URL
+        if job.originalCopy == true {
+            guard file.isPhoneStill, let supplied = await history.staged(job, 0) else { throw InboxError.incomplete }
+            output = supplied
+            try await processor.validateSupplied(output, original: file)
+        } else {
+            output = durable ?? downloaded
+        }
+        if job.originalCopy != true && FileManager.default.fileExists(atPath: output.path) {
             do { try await processor.validateJPEG(output) }
             catch PhotoProcessor.ProcessingError.invalidResult {
                 try FileManager.default.removeItem(at: output)
                 if durable != nil { throw PhotoProcessor.ProcessingError.invalidResult }
             }
         }
-        if !FileManager.default.fileExists(atPath: output.path) {
+        if job.originalCopy != true && !FileManager.default.fileExists(atPath: output.path) {
             announce(.downloading, file)
             try await service.download(path: result, to: output)
             try await processor.validateJPEG(output)
         }
-        try await history.markReceived(job.id)
+        if job.originalCopy != true { try await history.markReceived(job.id) }
         if verdict?.decision == .review {
             let preview = try await processor.preview(output)
             try Task.checkCancellation()
@@ -1120,7 +1139,7 @@ final class CameraImport {
             try await history.store(writing)
             do {
                 try Task.checkCancellation()
-                try await destination.save(output, capturedAt: shot.date)
+                try await destination.save(output, shot: shot)
             } catch {
                 try await history.store(job) // Known failure. A normal retry is safe.
                 try Task.checkCancellation()
@@ -1142,7 +1161,11 @@ final class CameraImport {
     }
 
     private func previewURL(_ job: PhotoJob, _ index: Int) -> URL {
-        history.directory.appendingPathComponent(job.id.uuidString.lowercased()).appendingPathComponent("\(index).jpg")
+        let file = job.shots[index].original
+        if file.isPhoneStill, let batch = job.batch {
+            return history.phoneDirectory(batch).appendingPathComponent(file.name + ".preview")
+        }
+        return history.directory.appendingPathComponent(job.id.uuidString.lowercased()).appendingPathComponent("\(index).jpg")
     }
 
     private struct Preview: Sendable {
@@ -1186,7 +1209,12 @@ final class CameraImport {
                 if recoverJobFailures && source == nil && !job.started {
                     var incomplete = false
                     for i in job.shots.indices where await history.staged(job, i) == nil { incomplete = true }
-                    if incomplete { missingCards.insert(job.id); continue }
+                    if incomplete {
+                        if job.shots.first?.original.isPhoneStill == true {
+                            stageIssues[job.id] = PhotoJobIssue(kind: .processing, message: InboxError.incomplete.localizedDescription)
+                        } else { missingCards.insert(job.id) }
+                        continue
+                    }
                 }
                 let directory = history.directory.appendingPathComponent(job.id.uuidString.lowercased())
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -1219,7 +1247,7 @@ final class CameraImport {
                           !FileManager.default.fileExists(atPath: output.path) else { continue }
                     let companion = shot.companion.flatMap { available.contains($0.id) ? $0 : nil }
                     let work = Preview(job: job.id, shot: shot, original: original, output: output, companion: companion)
-                    group.addTask { [self] in await encodeAndRelease(work, input: original) }
+                    group.addTask { [self] in await encodeAndRelease(work, input: original, lastChance: shot.original.isPhoneStill) }
                 }
                 if releaseDuringCopy {
                     completeCopyReads[job.id] = job

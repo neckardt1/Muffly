@@ -23,6 +23,13 @@ extension SourceActivity {
     }
 }
 
+extension PhotoSuggestion {
+    var rating: String {
+        if originalCopy, let verdict = frame.verdict { return "Unchanged · \(verdict.scoreText)/10" }
+        return frame.rating
+    }
+}
+
 extension RankedFrame {
     var rating: String {
         if let verdict { return "Edited · \(verdict.scoreText)/10" }
@@ -61,7 +68,7 @@ extension ImportProgress {
         case .uploadingPreview: "Sending previews"
         case .queued: "Waiting for the server"
         case .selecting: "Preparing the shortlist"
-        case .uploadingRAW: "Sending selected RAW"
+        case .uploadingRAW: "Sending selected original"
         case .developing: "Editing and reviewing"
         case .downloading: "Downloading JPEG"
         case .confirming: "Confirming delivery"

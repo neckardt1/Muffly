@@ -103,10 +103,11 @@ def main():
         pages={kind:len(files) for kind,files in pages.items()})))
     if state['phase']=='previews':
         print(db(f"""select json_build_object('first', 1+sum(cardinality(formats)) over(order by part)
-          -cardinality(formats),'count',cardinality(formats),'stage',stage) from photos.jobs
+          -cardinality(formats),'count',cardinality(formats),'formats',formats,'stage',stage) from photos.jobs
           where owner_id='{owner}' and batch_id='{args.batch}' and part is not null order by part""") or '[]')
     else:
         print(db(f"""select json_build_object('frame',j.frame,'job',j.id,'stage',j.stage,
+          'format',j.formats[1],'original_copy',photos.original_copy(j),
           'direction',j.direction,'edition',j.edition,'decision',j.verdict->>'decision',
           'score',(j.verdict->>'score_tenths')::numeric/10,'highlighted',coalesce(j.id=any(b.focus),false),
           'available_on_phone',j.available_at,'choice',j.choice,'receipt',j.receipt,'confirmed',j.confirmed_at)

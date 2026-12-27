@@ -6,12 +6,16 @@ struct CameraFile: Codable, Sendable {
     let folder: String
     let byteCount: Int64
     let capturedAt: Date?
+    struct Coordinates: Codable, Sendable { let latitude, longitude: Double }
+    var coordinates: Coordinates?
 
     static let rawExtensions = ["arw", "dng"]
-    static let supportedExtensions = rawExtensions + ["jpg", "jpeg", "heic", "heif"]
+    static let phoneExtensions = ["jpg", "jpeg", "heic", "heif"]
+    static let supportedExtensions = rawExtensions + phoneExtensions
 
     var fileExtension: String { (name as NSString).pathExtension.lowercased() }
     var isRAW: Bool { Self.rawExtensions.contains(fileExtension) }
+    var isPhoneStill: Bool { id.hasPrefix("inbox/") && Self.phoneExtensions.contains(fileExtension) }
     var isSupported: Bool { Self.supportedExtensions.contains(fileExtension) }
 }
 
@@ -43,4 +47,11 @@ extension CameraSource {
 protocol PhotoDestination: Sendable {
     func prepare() async throws
     func save(_ jpeg: URL, capturedAt: Date?) async throws
+    func save(_ image: URL, shot: Shot) async throws
+}
+
+extension PhotoDestination {
+    func save(_ image: URL, shot: Shot) async throws {
+        try await save(image, capturedAt: shot.date)
+    }
 }

@@ -43,6 +43,7 @@ struct PhotoSuggestion: Identifiable, Sendable {
     let onPhone: Bool
     let batch: UUID?
     var directed = false
+    var originalCopy = false
     var pending: ReviewRequest?
     var highlighted = false
     var savedWinner: SavedBurstWinner? = nil
@@ -127,6 +128,7 @@ struct PhotoJob: Codable, Sendable {
     // New ranked children elect one automatic keeper after the burst's
     // finished-edit judgments are available. Old manifests remain independent.
     var directed: Bool?
+    var originalCopy: Bool?
     var singleAutoPerBurst: Bool?
     var candidate: EditVerdict?
     var shortlisted: Bool { selection != nil && selection?.choice.auto == nil }
@@ -177,6 +179,10 @@ actor ImportHistory {
                        json_extract(CAST(manifest AS TEXT),'$.selection.verdict') IS NOT NULL OR
                        json_extract(CAST(manifest AS TEXT),'$.candidate') IS NOT NULL) delivered FROM pending);
             CREATE TABLE IF NOT EXISTS import_batches (id TEXT PRIMARY KEY, started REAL NOT NULL, source TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS phone_inbox (
+                id TEXT PRIMARY KEY, created REAL NOT NULL, expected INTEGER NOT NULL,
+                queued INTEGER DEFAULT 0, muted INTEGER DEFAULT 0, notified INTEGER DEFAULT 0, shared INTEGER DEFAULT 0
+            );
             CREATE TABLE IF NOT EXISTS import_facts (job TEXT NOT NULL, kind TEXT NOT NULL, batch TEXT NOT NULL,
                 count INTEGER NOT NULL, PRIMARY KEY(job, kind));
             """
@@ -221,10 +227,10 @@ actor ImportHistory {
             WHERE request IS NULL OR json_extract(CAST(request AS TEXT),'$.state')<>'dismissed'
             """).map { job in
             guard let frame = job.selection, let shot = job.shots.first else { throw HistoryError() }
-            let edit = frame.verdict == nil ? nil : editURL(job.id)
+            let edit = frame.verdict == nil ? nil : editURL(job)
             return PhotoSuggestion(frame: frame, shot: shot, preview: previewURL(job.id), edit: edit,
                                    onPhone: edit != nil || staged(job, 0) != nil, batch: job.batch, directed: job.directed == true,
-                                   pending: try reviewRequest(job.id), savedWinner: try savedWinner(for: job))
+                                   originalCopy: job.originalCopy == true, pending: try reviewRequest(job.id), savedWinner: try savedWinner(for: job))
         }
         return items.sorted { $0.precedes($1) }
     }
@@ -232,6 +238,9 @@ actor ImportHistory {
     // Ranked children still refer to the parent's original slot. The SQLite
     // transaction hands off ownership without copying or renaming a RAW.
     private func original(_ job: PhotoJob, _ index: Int) -> URL {
+        if let batch = job.batch, job.shots[index].original.isPhoneStill {
+            return phoneDirectory(batch).appendingPathComponent(job.shots[index].original.name)
+        }
         let id = (job.selection?.parent ?? job.id).uuidString.lowercased()
         let slot = job.selection?.choice.pick ?? index
         let ext = job.shots[index].original.fileExtension
@@ -244,7 +253,7 @@ actor ImportHistory {
     }
 
     private func validCopy(_ url: URL, of file: CameraFile) -> Bool {
-        guard file.isRAW,
+        guard file.isRAW || file.isPhoneStill,
               let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
               info.isRegularFile == true, info.isSymbolicLink != true,
               let size = info.fileSize, size > 0 else { return false }
@@ -266,6 +275,12 @@ actor ImportHistory {
     }
 
     private func release(_ job: PhotoJob, except kept: Set<Int> = []) {
+        if let batch = job.batch, job.shots.first?.original.isPhoneStill == true {
+            let folder = phoneDirectory(batch)
+            for shot in job.shots {
+                try? FileManager.default.removeItem(at: folder.appendingPathComponent(shot.original.name + ".preview"))
+            }
+        }
         for index in job.shots.indices where !kept.contains(index) {
             try? FileManager.default.removeItem(at: original(job, index))
         }
@@ -332,9 +347,13 @@ actor ImportHistory {
         try query("UPDATE current_import SET received=1 WHERE id=? AND received=0", [id.uuidString.lowercased()])
     }
 
-    func enqueue(_ jobs: [PhotoJob], source: String? = nil, copied: Bool = false) throws {
+    func enqueue(_ jobs: [PhotoJob], source: String? = nil, copied: Bool = false, phone: UUID? = nil) throws {
         guard !jobs.isEmpty else { return }
         try transaction {
+            if let phone {
+                try query("UPDATE phone_inbox SET queued=1 WHERE id=? AND queued=0 AND muted=0", [phone.uuidString])
+                guard sqlite3_changes(database) == 1 else { throw InboxError.incomplete }
+            }
             try beginIfIdle()
             for job in jobs {
                 try include(job)
@@ -419,6 +438,91 @@ actor ImportHistory {
                              saved: facts["saved", default: 0] + pending.count(where: \.saved),
                              suggestions: suggestions.count, issues: pending.count(where: { $0.issue != nil }),
                              pending: pending.count(where: { $0.issue == nil }))
+    }
+
+    nonisolated func phoneDirectory(_ batch: UUID) -> URL {
+        directory.appendingPathComponent("Inbox/" + batch.uuidString.lowercased(), isDirectory: true)
+    }
+
+    func beginInbox(_ batch: PhoneBatch, shared: Bool = false) throws {
+        guard batch.owner == owner, (1...10_000).contains(batch.expected) else { throw InboxError.incomplete }
+        try query("INSERT OR IGNORE INTO phone_inbox(id,created,expected,shared) VALUES (?,?,?,?)",
+                  [batch.id.uuidString, String(batch.created), String(batch.expected), shared ? "1" : "0"])
+    }
+
+    func hasInbox(_ id: UUID) throws -> Bool {
+        var found = false
+        try query("SELECT 1 FROM phone_inbox WHERE id=? AND (queued=1 OR muted=1)", [id.uuidString]) { _ in found = true }
+        return found
+    }
+
+    // No job reaches the uploader until every supplied still and its preview are
+    // local. The batch flag and all transport parts commit in one transaction.
+    func commitInbox(_ batch: PhoneBatch, images: [CameraFile]) throws {
+        guard batch.owner == owner, batch.complete else { throw InboxError.incomplete }
+        if try hasInbox(batch.id) { return }
+        let jobs = try batch.jobs(for: images)
+        for job in jobs {
+            for i in job.shots.indices {
+                guard let url = staged(job, i),
+                      FileManager.default.fileExists(atPath: url.appendingPathExtension("preview").path)
+                else { throw InboxError.incomplete }
+            }
+        }
+        try enqueue(jobs, source: "Muffly Inbox", copied: true, phone: batch.id)
+    }
+
+    private func recordSave(_ job: PhotoJob, verified: Bool) throws {
+        try fact(job, kind: "saved", count: 1)
+        if verified { try fact(job, kind: "verified", count: 1) }
+        else if job.originalCopy == true { try fact(job, kind: "unchanged", count: 1) }
+    }
+
+    func inboxReceipts() throws -> [InboxReceipt] {
+        var batches = [(UUID, Date, Int, Bool, Bool, Bool)]()
+        try query("SELECT id,created,expected,queued,notified,shared FROM phone_inbox WHERE muted=0 ORDER BY created DESC") { row in
+            guard let id = UUID(uuidString: String(cString: sqlite3_column_text(row, 0))) else { throw HistoryError() }
+            batches.append((id, Date(timeIntervalSince1970: sqlite3_column_double(row, 1)),
+                            Int(sqlite3_column_int64(row, 2)), sqlite3_column_int(row, 3) == 1,
+                            sqlite3_column_int(row, 4) == 1, sqlite3_column_int(row, 5) == 1))
+        }
+        if batches.isEmpty { return [] }
+        let outstanding = try pending()
+        let review = try jobs("SELECT manifest FROM suggestions")
+        let sync = try pendingReviews()
+        return try batches.map { id, started, count, queued, notified, shared in
+            var facts = [String: Int]()
+            try query("SELECT kind,SUM(count) FROM import_facts WHERE batch=? GROUP BY kind", [id.uuidString]) { row in
+                facts[String(cString: sqlite3_column_text(row, 0))] = Int(sqlite3_column_int64(row, 1))
+            }
+            let jobs = outstanding.filter { $0.batch == id }
+            let requests = sync.filter { $0.batch == id }
+            let verified = facts["verified", default: 0]
+            return InboxReceipt(id: id, date: started, expected: count, copied: queued ? facts["copied", default: 0] : 0,
+                stored: queued || shared || FileManager.default.fileExists(atPath: phoneDirectory(id).appendingPathComponent("manifest.json").path),
+                pending: jobs.count, issues: jobs.count { $0.issue != nil }, skipped: facts["skipped", default: 0],
+                suggestions: review.count { $0.batch == id }, syncing: requests.count,
+                saved: facts["saved", default: 0] - verified, unchanged: facts["unchanged", default: 0],
+                verified: verified, unresolvedKeeps: requests.count { $0.choice == .keep && !$0.confirmed },
+                notified: notified)
+        }
+    }
+
+    func keepOriginals(_ id: UUID) throws {
+        // Only hide this local reminder. A queued batch keeps its files and decisions.
+        try query("UPDATE phone_inbox SET muted=1 WHERE id=?", [id.uuidString])
+        try query("SELECT 1 FROM phone_inbox WHERE id=? AND queued=0", [id.uuidString]) { _ in
+            try? FileManager.default.removeItem(at: phoneDirectory(id))
+        }
+    }
+
+    func takeInboxAlert(_ id: UUID) throws -> Bool {
+        try query("UPDATE phone_inbox SET notified=1 WHERE id=? AND muted=0 AND queued=1 AND notified=0", [id.uuidString])
+        return sqlite3_changes(database) == 1
+    }
+
+    func retryInboxAlert(_ id: UUID) throws {
+        try query("UPDATE phone_inbox SET notified=0 WHERE id=?", [id.uuidString])
     }
 
     func workingBytes() -> Int64 {
@@ -574,7 +678,7 @@ actor ImportHistory {
         guard try jobs("SELECT manifest FROM pending WHERE id=?", [id]).first?.delivered == false,
               try jobs("SELECT manifest FROM suggestions WHERE id=?", [id]).isEmpty else { throw HistoryError() }
         let captured = String((job.shots[0].date ?? Date()).timeIntervalSince1970)
-        let edit = editURL(job.id)
+        let edit = editURL(job)
         let thumbnail = previewURL(job.id)
         do {
             try Data(contentsOf: jpeg, options: .mappedIfSafe).write(to: edit, options: .atomic)
@@ -659,6 +763,7 @@ actor ImportHistory {
         guard var current = try reviewRequest(request.id), current.state == request.state,
               current.choice == request.choice else { return } // JPEG arrived during the RPC.
         current.synced = true
+        let item = try jobs("SELECT manifest FROM suggestions WHERE id=?", [current.id.uuidString.lowercased()]).first
         try transaction {
             try storeReview(current)
             if current.state == .dismissed {
@@ -667,7 +772,7 @@ actor ImportHistory {
         }
         if current.state == .dismissed {
             try? FileManager.default.removeItem(at: previewURL(current.id))
-            try? FileManager.default.removeItem(at: editURL(current.id))
+            if let item { try? FileManager.default.removeItem(at: editURL(item)) }
         }
     }
 
@@ -709,7 +814,7 @@ actor ImportHistory {
                 try include(job)
                 try query("INSERT OR IGNORE INTO pending SELECT id, manifest FROM suggestions WHERE id=?", key)
             } else {
-                if keep { try fact(job, kind: "saved", count: 1) }
+                if keep { try recordSave(job, verified: verified) }
                 dismissed = job
             }
             try query("DELETE FROM suggestions WHERE id=?", key)
@@ -721,7 +826,7 @@ actor ImportHistory {
             try? pruneBurstReference(dismissed)
         }
         try? FileManager.default.removeItem(at: previewURL(id))
-        try? FileManager.default.removeItem(at: editURL(id))
+        if let dismissed { try? FileManager.default.removeItem(at: editURL(dismissed)) }
     }
 
     /// All bursts and their edits share a batch. A second card cannot hold
@@ -734,14 +839,15 @@ actor ImportHistory {
             let busy = Set(try pending().filter { $0.issue == nil && $0.copying != true }.map(\.batch))
             for job in alerts where !busy.contains(job.batch) {
                 try query("DELETE FROM review_alerts WHERE id=?", [job.id.uuidString.lowercased()])
-                if FileManager.default.fileExists(atPath: editURL(job.id).path) { ready = true }
+                if FileManager.default.fileExists(atPath: editURL(job).path) { ready = true }
             }
         }
         return ready
     }
 
-    private func editURL(_ id: UUID) -> URL {
-        directory.appendingPathComponent(id.uuidString.lowercased() + "-edited.jpg")
+    private func editURL(_ job: PhotoJob) -> URL {
+        let ext = job.originalCopy == true ? job.shots[0].original.fileExtension : "jpg"
+        return directory.appendingPathComponent(job.id.uuidString.lowercased() + "-edited." + ext)
     }
 
     private func previewURL(_ id: UUID) -> URL {
@@ -759,11 +865,14 @@ actor ImportHistory {
     func remove(_ job: PhotoJob, discarded: Bool = false) throws {
         try transaction {
             if discarded {
+                try fact(job, kind: "skipped", count: job.shots.count)
                 try query("DELETE FROM current_import WHERE id=?", [job.id.uuidString.lowercased()])
             }
             if job.saved {
-                try fact(job, kind: "saved", count: 1)
-                try query("UPDATE current_import SET automatic=1 WHERE id=?", [job.id.uuidString.lowercased()])
+                try recordSave(job, verified: job.verified == true)
+                if job.verified != true {
+                    try query("UPDATE current_import SET automatic=1 WHERE id=?", [job.id.uuidString.lowercased()])
+                }
             }
             try deletePending(job)
         }

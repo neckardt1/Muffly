@@ -1,5 +1,6 @@
 import Foundation
 import Photos
+import CoreLocation
 import UIKit
 
 struct PhotoLibrary: PhotoDestination {
@@ -29,10 +30,21 @@ struct PhotoLibrary: PhotoDestination {
     }
 
     func save(_ jpeg: URL, capturedAt: Date?) async throws {
+        try await add(jpeg, date: capturedAt, coordinates: nil)
+    }
+
+    func save(_ image: URL, shot: Shot) async throws {
+        try await add(image, date: shot.date, coordinates: shot.original.coordinates)
+    }
+
+    private func add(_ image: URL, date: Date?, coordinates: CameraFile.Coordinates?) async throws {
         try await PHPhotoLibrary.shared().performChanges {
             let request = PHAssetCreationRequest.forAsset()
-            request.addResource(with: .photo, fileURL: jpeg, options: nil)
-            if let capturedAt { request.creationDate = capturedAt }
+            request.addResource(with: .photo, fileURL: image, options: nil)
+            if let date { request.creationDate = date }
+            if let coordinates {
+                request.location = CLLocation(latitude: coordinates.latitude, longitude: coordinates.longitude)
+            }
         }
     }
 }
