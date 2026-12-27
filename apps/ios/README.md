@@ -38,6 +38,12 @@ Test from Messages or Dot on a freshly installed signed build, first cold and th
 
 The supplied still may lack original metadata, HDR, depth, Live motion or edit history. Recognizable Live Photos, video and RAW are excluded from this path. Keep Shared Library originals and paired media. Compare five separate stills with a known Camera Burst in separate selections. Count the delivered files in each. PhotoKit’s [includeAllBurstAssets](https://developer.apple.com/documentation/photos/phfetchoptions/includeallburstassets) applies to fetches and gives no guarantee about picker or Share results. Muffly cannot inspect album membership. Even equal counts cannot establish an exact match. Check each original manually before considering any deletion in Photos. Removing an item from an album leaves the library copy in place.
 
+### Share from Photos
+
+Sign in and open Muffly once. In your pinned **Muffly Inbox** album, use **Add Photos → select → Done → Select All → Share → Muffly** for a group of up to 500 supported stills. Compare the count, tap **Done**, then open Muffly to start the import. If needed, favorite Muffly under **More → Edit** on the share sheet. The extension stores one complete, owner-bound selection in the private App Group. The host app alone handles network access. Both routes accept the files Photos chooses to supply, which may omit metadata or original-only content.
+
+Signing requires App Group `group.com.neckardt.Muffly` on the existing host ID `com.neckardt.Muffly` and extension ID `com.neckardt.Muffly.Inbox`. Refresh both profiles together. The signed-export check verifies grouping, embedding and versions.
+
 ## Camera import
 
 1. Sign in with an existing Neckardt Apps email and password. Signing in allows private preview and finalist uploads. The phone keeps the session in Keychain. Use the account button to sign out.
