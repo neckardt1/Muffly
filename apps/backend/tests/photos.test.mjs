@@ -564,7 +564,12 @@ with tempfile.TemporaryDirectory() as tmp:
         id=choice.job;
         frames.push(id);
         await put(a,child.raw.split(id+"/")[1]);
-        await render(await claim());
+        const claimed=await claim();
+        assert.equal(claimed.owner,a);
+        assert.equal(claimed.batch,card);
+        assert.ok(claimed.directed_since>0 && claimed.large_batch===false);
+        assert.ok(!JSON.stringify(claimed).includes("Include everyone"));
+        await render(claimed);
         assert.equal((await rpc(a,"status")).stage,"developing");
         assert.deepEqual(await run(a,read),[]);
       }
@@ -815,6 +820,26 @@ with tempfile.TemporaryDirectory() as tmp:
       assert.equal((await status())[0].receipt,"saved");
       await assert.rejects(direct(edits,"final",[]),/unavailable/);
     }
+  });
+
+  await t.test("GPU eligibility counts only outstanding exports in the same directed batch",async()=>{
+    const batch=randomUUID();
+    await db.exec("update photos.jobs set until_at=now()+interval '1 hour'");
+    for(const owner of [a,b]){
+      await db.query("insert into photos.batches(owner_id,id,parts,directed,phase) values($1,$2,1,true,'edits')",[owner,batch]);
+      await db.query(`insert into photos.jobs(owner_id,id,batch_id,stage,formats,direction,pick)
+        select $1,gen_random_uuid(),$2,'need_raw',array['dng'],'{}',0 from generate_series(1,11)`,[owner,batch]);
+    }
+    const upload=async()=>{
+      const key=(await db.query("select photos.raw_path(j) as path from photos.jobs j where batch_id=$1 and owner_id=$2 and stage='need_raw' and formats[1]='dng' limit 1",[batch,a])).rows[0].path;
+      await db.query(insert,[key]);
+      return claim();
+    };
+    assert.equal((await upload()).large_batch,false);
+    await db.query("insert into photos.jobs(owner_id,id,batch_id,stage,formats,direction,pick) values ($1,$2,$3,'need_raw',array['dng'],'{}',0)",[a,randomUUID(),batch]);
+    assert.equal((await upload()).large_batch,true);
+    await db.query("update photos.jobs set rendered=true where batch_id=$1 and stage='developing'",[batch]);
+    assert.equal((await upload()).large_batch,false);
   });
 
   await t.test("video storyboards wake Dot once, accept trims and never reopen after close", async () => {
@@ -1092,4 +1117,9 @@ for invalid in [dict(frame=1,score=8.25),dict(frame=1,score=False),dict(frame=17
     except ValueError: continue
     raise AssertionError(invalid)
 `],{cwd:new URL("../photos/",import.meta.url)});
+});
+
+test("GPU leases are owner-bound, prepaid and cleaned up across retries, cancellation and restart",()=>{
+  execFileSync("python3",["-B","-c", "import runpy;runpy.run_path('../tests/photo-gpu.py')"],
+    {cwd:new URL("../photos/",import.meta.url)});
 });

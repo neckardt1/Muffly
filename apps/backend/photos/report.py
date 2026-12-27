@@ -71,7 +71,7 @@ def summarize(lines, minutes):
             phase = event['phase']
             phases[phase].append(event)
             group = 'job' if phase in ('edit','shortlist','cleanup') else phase.split('_')[0]
-            if group in ('job','codex','darktable'):
+            if group in ('job','codex','darktable','gpu'):
                 peaks[group] = max(peaks[group],event.get('concurrent',1))
     if not phases:
         print(f'No timed stages completed in the last {minutes} min.')
@@ -79,6 +79,11 @@ def summarize(lines, minutes):
     edits = sum('error' not in row for row in phases.get('edit',[]))
     print(f'Last {minutes} min · {edits} edits finished ({edits/minutes:.2f}/min) · {retries} reclaimed leases')
     print('Peak concurrency from completed stages',dict(peaks))
+    exports = [e for e in phases.get('gpu_export',[]) if 'render_ms' in e]
+    if exports:
+        render = sum(e['render_ms'] for e in exports)/1000/len(exports)
+        rest = sum(e['ms'] for e in exports)/1000/len(exports)-render
+        print(f'GPU per export · render {render:.2f}s · transport and queue {rest:.2f}s')
     print('Stage                 n    p50 s   p95 s   mean slot wait s   MB   errors')
     for name,rows in sorted(phases.items()):
         n = len(rows)

@@ -184,7 +184,34 @@ Each burst can fetch two previews at a time. Up to two Codex calls can overlap w
 two-thread darktable render. The 1120-pixel proofs use early downsampling. The full export
 keeps the original resolution and quality settings. A stage update renews the active
 30-minute ticket. Cancelled, expired and replaced tickets cannot renew. Codex receives stripped previews and rendered proofs. It returns ranked choices, a legacy
-frame index or bounded edit values. RAW decoding and JPEG rendering run without networking.
+frame index or bounded edit values. Local RAW decoding and JPEG rendering run in bubblewrap.
+
+### Optional GPU exports
+
+Only the VPS operator can enable this for one confirmed account. Place its UUID in
+`~/.config/runpod/photo-owner` and the restricted Runpod key in `~/.config/runpod/api-key`
+(both mode 0600). The owner file's modification time excludes existing batches.
+Removing it returns new worker runs to the VPS. Verify the current lease is gone
+before retiring the API key. The key stays on the VPS.
+
+For a directed batch with at least 12 outstanding darktable edits, the worker can
+start one Secure Cloud RTX A5000. Local exports continue during startup, roughly
+the time of ten local exports. Small batches, unchanged phone copies, delegated
+proofs, unrelated accounts and any unavailable GPU stay local. For a remote export
+an encrypted SSH stream to a pinned host carries the original bytes (including
+embedded metadata) and numeric sidecar. Up to three streams overlap one OpenCL
+render at a time. A forced command processes each file in a temporary directory.
+The worker sends no database tickets, account IDs or editorial notes.
+
+One private reservation directory per batch prevents a second lease on retries or
+re-edits. The renderer requires at least $1 in prepaid credits and a quoted rate up
+to $0.30/hour. The 75-minute lease with disk and shutdown padding budgets under
+$0.42. The worker retires the disposable pod before the next editorial decision,
+on failure, after 45 seconds idle or at the deadline. Runpod's stop time, an
+independent systemd timer and startup reconciliation cover crashes. Cleanup
+matches the unique recorded worker, confirms absence and leaves no attached volume.
+The journal distinguishes verified release from pending cleanup. The existing
+report splits GPU time from queue and transfer time.
 
 Run `node --test apps/backend/tests/photos.test.mjs` for isolation and protocol tests.
 

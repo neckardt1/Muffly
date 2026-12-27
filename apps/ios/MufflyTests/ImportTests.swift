@@ -19,6 +19,34 @@ struct ImportTests {
 
     private func clean() { try? FileManager.default.removeItem(at: root) }
 
+    @Test func pickerFreezesTheNoteBeforeCopyAndRestoresOnlyUncommittedDrafts() async throws {
+        defer { clean() }
+        let owner = service.userID
+        let model = ImportModel(service: service, library: library, root: root)
+        defer { model.setNextFocus(""); model.stop() }
+        model.setNextFocus("First selection")
+        await model.acceptStills(owner: owner, count: 1) { _, _ in throw InboxError.incomplete }
+        #expect(model.nextFocus == "First selection")
+        let sample = try #require(Bundle.main.url(forResource: "Peaks", withExtension: "jpg"))
+        service.onStatus = { _ in PhotoStatus(stage: .rejected) }
+        await model.acceptStills(owner: owner, count: 1) { _, directory in
+            #expect(model.nextFocus.isEmpty)
+            model.setNextFocus("Following selection")
+            let url = directory.appendingPathComponent("0000.jpg")
+            try FileManager.default.copyItem(at: sample, to: url)
+            return url
+        }
+        try await until { !model.isRunning }
+        let db = try history()
+        #expect(try await db.archive().batches.first?.focusNote == "First selection")
+        #expect(model.nextFocus == "Following selection")
+        await model.acceptStills(owner: owner, count: 1) { _, _ in
+            model.setNextFocus("Newer draft")
+            throw InboxError.incomplete
+        }
+        #expect(model.nextFocus == "Newer draft")
+    }
+
     @Test func rerunMatchesOnlySeenOriginalsAndLeavesFutureDefaultsAndOldSavesAlone() async throws {
         defer { clean() }
         let db = try history()

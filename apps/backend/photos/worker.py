@@ -4,15 +4,18 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import time
 from tempfile import TemporaryDirectory
 import urllib.request
 from uuid import uuid4
 
 import editorial
+import runpod
 from develop import select, develop, judge, sandbox
 from metrics import attempt, failure, timed
 
 MAX_JOBS = 3
+renderer = None
 CONFIG = json.loads((Path(__file__).resolve().parents[1]/'supabase/functions/_shared/public-config.json').read_text())
 
 
@@ -88,9 +91,12 @@ def process(job, folder):
                 raw = Path(job['raw']).name
                 camera_raw = Path(raw).suffix in ('.arw','.dng')
                 progress('Reading RAW' if camera_raw else 'Reading full-size still')
+                export = renderer.for_job(job) if renderer else None
                 download_file(job['raw'], folder/raw, 'raw_download' if camera_raw else 'still_download')
-                jpeg = (develop(folder,raw,progress) if job.get('direction') is None else
-                        develop(folder,raw,progress,job['direction']))
+                if job.get('direction') is None:
+                    jpeg = develop(folder,raw,progress)
+                else:
+                    jpeg = develop(folder,raw,progress,job['direction'],export)
                 progress('Uploading JPEG')
                 with timed('jpeg_upload', bytes=jpeg.stat().st_size):
                     storage(job,dest,'POST',jpeg.read_bytes())
@@ -140,6 +146,8 @@ def process(job, folder):
 def run_job(row):
     job = json.loads(row)
     if 'phase' in job:
+        if renderer and job['phase']=='edits' and job['owner']==renderer.owner:
+            renderer.tick(finished=job['batch'])
         with attempt('batch_'+job['phase'],job.get('age_s'),job['retry']) as event:
             try:
                 with TemporaryDirectory(prefix='batch-') as folder:
@@ -162,10 +170,14 @@ def drain():
     active = set()
     with ThreadPoolExecutor(max_workers=MAX_JOBS) as jobs:
         while True:
+            warm = renderer and renderer.tick()
             if len(active)<MAX_JOBS and (row := db(BATCH) or db(CLAIM)):
                 active.add(jobs.submit(run_job,row))
                 continue
             if not active:
+                if warm:
+                    time.sleep(4)  # Bridge gaps between phone uploads for at most IDLE.
+                    continue
                 return
             done,active = wait(active,timeout=10 if len(active)<MAX_JOBS else None,return_when=FIRST_COMPLETED)
             for job in done:
@@ -183,5 +195,9 @@ def configure_database():
 if __name__ == '__main__':
     os.umask(0o077)
     configure_database()
-    editorial.expire(db)
-    drain()
+    renderer = runpod.Renderer()
+    try:
+        editorial.expire(db)
+        drain()
+    finally:
+        renderer.close()
