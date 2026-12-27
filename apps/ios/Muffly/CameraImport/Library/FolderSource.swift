@@ -5,12 +5,15 @@ import ImageIO
 @MainActor
 final class FolderSource: CameraSource {
     private let directory: URL
+    private let reprocess: Set<String>
     private let onActivity: @MainActor @Sendable (SourceActivity) -> Void
     private var accessing = false
     private var originals: [String: URL] = [:]
 
-    init(directory: URL, onActivity: @escaping @MainActor @Sendable (SourceActivity) -> Void = { _ in }) {
+    init(directory: URL, reprocess: Set<String> = [],
+         onActivity: @escaping @MainActor @Sendable (SourceActivity) -> Void = { _ in }) {
         self.directory = directory
+        self.reprocess = reprocess
         self.onActivity = onActivity
     }
 
@@ -18,7 +21,7 @@ final class FolderSource: CameraSource {
         try Task.checkCancellation()
         onActivity(.scanning(files: 0, filename: nil))
         accessing = directory.startAccessingSecurityScopedResource()
-        let entries = try await Self.enumerate(directory, known: known, onActivity: onActivity)
+        let entries = try await Self.enumerate(directory, known: known, reprocess: reprocess, onActivity: onActivity)
         try Task.checkCancellation()
         onActivity(.scanning(files: entries.count, filename: nil))
         originals = Dictionary(entries.map { ($0.0.id, $0.1) }, uniquingKeysWith: { first, _ in first })
@@ -50,7 +53,7 @@ final class FolderSource: CameraSource {
     }
 
     private nonisolated static func enumerate(
-        _ root: URL, known: Set<String>, onActivity: @MainActor @Sendable (SourceActivity) -> Void
+        _ root: URL, known: Set<String>, reprocess: Set<String>, onActivity: @MainActor @Sendable (SourceActivity) -> Void
     ) async throws -> [(CameraFile, URL)] {
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
         var failure: Error?
@@ -89,12 +92,12 @@ final class FolderSource: CameraSource {
                 "folder|\(parts.dropFirst(offset).joined(separator: "/"))|\(size)|\(stamp?.timeIntervalSince1970 ?? 0)"
             }
             let relative = parts.dropFirst(start).joined(separator: "/")
-            let id = candidates.first(where: known.contains) ??
+            let id = candidates.first(where: reprocess.contains) ?? candidates.first(where: known.contains) ??
                 "folder|\(relative)|\(size)|\(stamp?.timeIntervalSince1970 ?? 0)"
             // A copy time shared by an entire folder would falsely collapse it into one burst.
             let capture = autoreleasepool { () -> Date? in
                 // Keep known filenames for pairing, without reopening each RAW over USB.
-                guard !known.contains(id) else { return nil }
+                guard !known.contains(id) || reprocess.contains(id) else { return nil }
                 let options = [kCGImageSourceShouldCache: false] as CFDictionary
                 guard let source = CGImageSourceCreateWithURL(url as CFURL, options),
                       let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],

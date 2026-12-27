@@ -50,6 +50,8 @@ final class ImportModel {
     private var takingInbox = false
     private(set) var workingBytes: Int64 = 0
     private(set) var allowsCellularPhotos = false
+    private(set) var savePolicy = PhotoSavePolicy()
+    private var choosingReprocess = false
     private(set) var changingPhotoNetwork = false
     private var networkChangeID = UUID()
     var waitingForUnlock: Bool {
@@ -106,10 +108,11 @@ final class ImportModel {
         self.library = library
         testService = service
         self.cameraFolder = cameraFolder ?? CameraFolder(owner: account.userID)
-        restorePhotoNetwork()
+        restorePhotoPreferences()
     }
 
     func accountChanged(openCamera: Bool) {
+        choosingReprocess = false
         if let prior = videos {
             prior.detach()
             Task { await PhotoTransfers.shared.cancelVideos(owner: prior.store.owner) }
@@ -124,7 +127,7 @@ final class ImportModel {
         cancelResume()
         networkChangeID = UUID()
         changingPhotoNetwork = false
-        restorePhotoNetwork()
+        restorePhotoPreferences()
         stopReader()
         task?.cancel()
         consumer = nil
@@ -350,7 +353,7 @@ final class ImportModel {
         }
         #endif
         guard input != .sample, signedIn else { return }
-        if !stopped && reader == nil && usb == nil && cameraFolder.name == nil { read(.camera) }
+        if !stopped && !choosingReprocess && reader == nil && usb == nil && cameraFolder.name == nil { read(.camera) }
         Task { await resumeSaved() }
     }
 
@@ -730,8 +733,35 @@ final class ImportModel {
         (testService?.userID ?? account.userID).map { "photo-cellular-enabled." + $0.uuidString }
     }
 
-    private func restorePhotoNetwork() {
+    private var savePolicyKey: String? {
+        (testService?.userID ?? account.userID).map { "photo-save-policy." + $0.uuidString }
+    }
+
+    func setSavePolicy(_ value: PhotoSavePolicy) {
+        guard let key = savePolicyKey, (10...100).contains(value.threshold) else { return }
+        savePolicy = value
+        UserDefaults.standard.set(try? JSONEncoder().encode(value), forKey: key)
+    }
+
+    private func restorePhotoPreferences() {
         allowsCellularPhotos = photoNetworkKey.map { UserDefaults.standard.bool(forKey: $0) } ?? false
+        savePolicy = savePolicyKey.flatMap { UserDefaults.standard.data(forKey: $0) }
+            .flatMap { try? JSONDecoder().decode(PhotoSavePolicy.self, from: $0) } ?? PhotoSavePolicy()
+    }
+
+    func importArchive(owner: UUID) async throws -> ImportArchive {
+        guard owner == (testService?.userID ?? account.userID), input != .sample else { throw PhotoAccount.Failure.expired }
+        choosingReprocess = true
+        if !copying { stopReader() }
+        let archive = try await queue(owner).archive()
+        guard owner == (testService?.userID ?? account.userID) else { throw PhotoAccount.Failure.expired }
+        return archive
+    }
+
+    func finishChoosingReprocess() {
+        guard choosingReprocess else { return }
+        choosingReprocess = false
+        activate()
     }
 
     func setAllowsCellularPhotos(_ enabled: Bool) {
@@ -847,8 +877,19 @@ final class ImportModel {
     }
 
     // Reading is foreground only. Closing a device must never cancel the queue consumer.
-    func read(_ input: Input, restored: Bool = false, source: CameraSource? = nil) {
+    struct Rerun {
+        let owner: UUID
+        let ids: Set<String>
+        var policy = PhotoSavePolicy.reviewFirst
+    }
+
+    func read(_ input: Input, restored: Bool = false, source: CameraSource? = nil, rerun: Rerun? = nil) {
         guard signedIn, !copying, !isStopping, !stopped, input != .sample, self.input != .sample else { return }
+        if let rerun {
+            guard rerun.owner == (testService?.userID ?? account.userID) else { return }
+            choosingReprocess = false
+            if case .folder = input { cameraFolder.useForRerun() }
+        } else if choosingReprocess { return }
         let previous = reader
         stopReader()
         let id = readerID
@@ -870,19 +911,20 @@ final class ImportModel {
                 }
             }
             do {
-                if case .folder(let url) = input, !restored { await cameraFolder.remember(url) }
+                if case .folder(let url) = input, !restored, rerun == nil { await cameraFolder.remember(url) }
                 try Task.checkCancellation()
                 let service = try service()
                 let db = try queue(service.userID)
                 let capture = CameraImport(service: service, destination: nil, history: db)
+                capture.savePolicy = { [weak self] in rerun?.policy ?? self?.savePolicy ?? .reviewFirst }
                 capture.copiedWork = { [weak model = self] in
                     guard let model, id == model.readerID, !model.stopped else { return }
                     if model.testService == nil { PhotoBackground.schedule() }
                     if model.processing { model.consumer?.addedWork = true }
                     else if model.error == nil && !model.changingPhotoNetwork { Task { await model.resumeSaved() } }
                 }
-                let device = source ?? self.source(for: input, id: id)
-                let result = try await capture.run(source: device, copyOnly: true) { [self] state in
+                let device = source ?? self.source(for: input, id: id, reprocess: rerun?.ids ?? [])
+                let result = try await capture.run(source: device, copyOnly: true, reprocess: rerun?.ids) { [self] state in
                     guard id == readerID else { return }
                     copying = true
                     sourceEvent = nil
@@ -913,7 +955,7 @@ final class ImportModel {
         }
     }
 
-    private func source(for input: Input, id: UUID) -> CameraSource {
+    private func source(for input: Input, id: UUID, reprocess: Set<String>) -> CameraSource {
         let report: @MainActor @Sendable (SourceActivity) -> Void = { [weak self] event in
             guard let self, id == self.readerID else { return }
             self.sourceEvent = event
@@ -921,7 +963,9 @@ final class ImportModel {
             self.activity.receive(event)
             self.updateIdleTimer()
         }
-        if case .folder(let directory) = input { return FolderSource(directory: directory, onActivity: report) }
+        if case .folder(let directory) = input {
+            return FolderSource(directory: directory, reprocess: reprocess, onActivity: report)
+        }
         let device = USBCameraSource(onActivity: report)
         device.onRemoval = { [weak self] in
             guard let self, id == self.readerID else { return }
@@ -1065,7 +1109,7 @@ final class ImportModel {
 }
 
 extension ImportModel {
-    func acceptStills(owner: UUID, count: Int,
+    func acceptStills(owner: UUID, count: Int, policy: PhotoSavePolicy? = nil,
                       copyItem: @MainActor (_ index: Int, _ directory: URL) async throws -> URL) async {
         guard owner == (testService?.userID ?? account.userID), input != .sample, count > 0 else { return }
         guard !takingInbox else { inboxError = "Another selection is still copying. Try again when it finishes."; return }
@@ -1084,7 +1128,8 @@ extension ImportModel {
         var stored = false
         do {
             let db = try queue(owner)
-            var batch = PhoneBatch(id: token, owner: owner, expected: count, created: Date().timeIntervalSince1970, files: [])
+            var batch = PhoneBatch(id: token, owner: owner, expected: count, created: Date().timeIntervalSince1970,
+                                   files: [], autoSaveTenths: (policy ?? savePolicy).cutoff)
             try await db.beginInbox(batch)
             let folder = db.phoneDirectory(token)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

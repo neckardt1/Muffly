@@ -19,6 +19,133 @@ struct ImportTests {
 
     private func clean() { try? FileManager.default.removeItem(at: root) }
 
+    @Test func rerunMatchesOnlySeenOriginalsAndLeavesFutureDefaultsAndOldSavesAlone() async throws {
+        defer { clean() }
+        let db = try history()
+        let card = Card()
+        card.files = card.files.map {
+            CameraFile(id: "usb|camera|\($0.folder)|\($0.name)|123|100", name: $0.name, folder: $0.folder,
+                       byteCount: 123, capturedAt: $0.capturedAt)
+        }
+        let input = card.files[0].id
+        let old = Set(card.files.map(\.id))
+        try await db.record(Array(old))
+        card.files += [file("new.ARW", 20), file("new.JPG", 20)]
+        let owner = service.userID
+        let model = ImportModel(service: service, library: library, root: root)
+        defer { model.stop() }
+        #expect(model.savePolicy.cutoff == 90)
+        model.setSavePolicy(PhotoSavePolicy(threshold: 94))
+        let archive = try await model.importArchive(owner: owner)
+        #expect(archive.batches.isEmpty && archive.raws.map(\.name) == ["first.ARW", "winner.DNG"])
+        let other = try ImportHistory(root: root, owner: UUID())
+        #expect(try await other.archive().raws.isEmpty)
+        await #expect(throws: ImportFailure.self) { try await other.validateReprocess([input]) }
+        let fresh = ImportModel(service: Server(), root: root)
+        #expect(fresh.savePolicy.cutoff == 90)
+        let rerun = ImportModel.Rerun(owner: owner, ids: [input])
+        model.read(.camera, source: card, rerun: .init(owner: UUID(), ids: [input]))
+        #expect(!model.copying)
+        let missing = Card()
+        model.read(.camera, source: missing, rerun: rerun)
+        try await until { !model.copying }
+        #expect(model.copyError != nil && !model.copy.safeToUnplug && missing.reads.isEmpty)
+        #expect(try await db.pending().isEmpty)
+
+        let pick = PhotoChoice(pick: 0, score: nil, auto: nil, job: UUID())
+        service.shortlist = true
+        service.choices = [pick]
+        service.onStatus = { job in
+            if job != pick.job { return PhotoStatus(stage: .ranked, choices: [pick], shortlist: true, directed: true) }
+            return PhotoStatus(stage: .ready, pick: 0, result: "\(owner)/\(job)/result.jpg".lowercased(),
+                               verdict: EditVerdict(decision: .review, score: 10), directed: true)
+        }
+        model.read(.camera, source: card, rerun: rerun)
+        model.finishChoosingReprocess()
+        try await until { !model.isRunning && model.suggestions.count == 1 }
+        #expect(model.copy.safeToUnplug && card.downloads == ["first.ARW"])
+        #expect(try await db.processed() == old)
+        let first = try #require(service.parts.values.first)
+        #expect(first.part.autoSaveTenths == 0 && model.savePolicy.cutoff == 94)
+        #expect(library.saved.isEmpty && service.receipts.isEmpty)
+        #expect(try await db.archive().batches.first?.rawIDs == [input])
+        _ = try await model.photoChoice(owner: owner, job: pick.job, choice: "keep", batch: first.batch)
+        try await until { !model.reviewsPending && library.saved.count == 1 }
+        let receipt = try #require(try await db.archive().batches.first)
+        #expect(receipt.saved == 1 && receipt.outputs.map(\.name) == ["first.ARW"])
+        let next = ImportModel(service: service, library: library, root: root)
+        defer { next.stop() }
+        #expect(next.savePolicy.cutoff == 94)
+        service.onStatus = { _ in PhotoStatus(stage: .rejected) }
+        next.read(.camera, source: card)
+        try await until { !next.isRunning && service.parts.count == 2 }
+        #expect(card.downloads == ["first.ARW", "new.ARW"])
+        let regular = try #require(service.parts.values.first { $0.batch != first.batch })
+        #expect(regular.part.autoSaveTenths == 94)
+        next.read(.camera, source: card, rerun: .init(owner: owner, ids: receipt.rawIDs))
+        try await until { !next.isRunning && service.parts.count == 3 }
+        #expect(card.downloads == ["first.ARW", "new.ARW", "first.ARW"])
+        #expect(Set(service.parts.values.map(\.batch)).count == 3)
+        #expect(library.saved.count == 1 && service.receipts == [pick.job])
+        #expect(try await db.archive().batches.last?.outputs.count == 1)
+    }
+
+    @Test func interruptedRerunRetainsItsPolicyAndCannotBeStagedTwice() async throws {
+        defer { clean() }
+        let db = try history()
+        let card = Card()
+        let ids = Set(card.files.filter(\.isRAW).map(\.id))
+        try await db.record(card.files.map(\.id))
+        let copy = try importer()
+        card.truncate = "winner.DNG"
+        await #expect(throws: (any Error).self) {
+            _ = try await copy.run(source: card, copyOnly: true, reprocess: ids) { _ in }
+        }
+        let job = try #require(try await db.pending().first)
+        #expect(job.copying == true && job.part?.autoSaveTenths == 0)
+        await #expect(throws: ImportFailure.self) { try await db.validateReprocess(ids) }
+        card.truncate = nil
+        let resumed = try await importer().run(source: card, copyOnly: true) { _ in }
+        let reopened = try #require(try await db.pending().first)
+        #expect(resumed.safeToUnplug && reopened.id == job.id && reopened.batch == job.batch)
+        #expect(reopened.part?.autoSaveTenths == 0 && card.downloads.count(where: { $0 == "first.ARW" }) == 1)
+    }
+
+    @Test func folderRerunSkipsNewFilesWithoutChangingAutomaticImportOnReplug() async throws {
+        defer { clean() }
+        let suite = "Rerun.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let folder = CameraFolder(defaults: defaults)
+        let model = ImportModel(cameraFolder: folder, service: service, library: library, root: root)
+        defer { model.stop() }
+        let dcim = root.appendingPathComponent("DCIM")
+        try FileManager.default.createDirectory(at: dcim, withIntermediateDirectories: true)
+        let camera = SimulatedCameraSource()
+        let files = try await camera.connect().files
+        for file in files.prefix(2) { _ = try await camera.download(file, to: dcim) }
+        service.onStatus = { _ in PhotoStatus(stage: .rejected) }
+        model.start(.folder(dcim))
+        try await until { !model.isRunning && service.parts.count == 1 }
+        let archive = try await model.importArchive(owner: service.userID)
+        let id = try #require(archive.raws.first?.id)
+        #expect(archive.raws.first?.usesFiles == true)
+        for file in files.dropFirst(2).prefix(2) { _ = try await camera.download(file, to: dcim) }
+        folder.rearm()
+        model.read(.folder(dcim), rerun: .init(owner: service.userID, ids: [id]))
+        model.finishChoosingReprocess()
+        try await until { !model.isRunning && service.parts.count == 2 }
+        #expect(model.copy.safeToUnplug && model.copy.copied == 1)
+        #expect(await folder.nextConnection() == nil)
+        #expect(try await history().archive().batches.first?.rawIDs == [id])
+        folder.rearm()
+        let next = try #require(await folder.nextConnection())
+        model.read(.folder(next), restored: true)
+        try await until { !model.isRunning && service.parts.count == 3 }
+        #expect(model.copy.copied == 1 && model.copy.knownShots == 1)
+        #expect(service.parts.values.compactMap(\.part.autoSaveTenths).sorted() == [0,90,90])
+    }
+
     @Test func directedImportWaitsTwiceAndOfflineKeepSurvivesReplacementAndLostReceipt() async throws {
         defer { clean() }
         let id = UUID()

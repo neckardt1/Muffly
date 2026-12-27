@@ -735,6 +735,59 @@ with tempfile.TemporaryDirectory() as tmp:
     await assert.rejects(direct(cancel,"select",[{frame:1}]),/unavailable/);
     assert.equal(await next(),undefined);
   });
+  await t.test("a frozen save policy limits Dot's picks before delivery and survives retries",async()=>{
+    const old=randomUUID(),current=randomUUID();
+    await db.query("insert into photos.batches(owner_id,id,parts,directed,auto_save_tenths) values($1,$2,1,true,null)",[a,old]);
+    for (const key of [old,current]) {
+      id=randomUUID();
+      await rpc(a,"begin_directed",["dng"],key,0,1);
+      await assert.rejects(rpc(a,"begin_with_policy",["dng"],key,0,1,0),/policy changed/);
+      assert.equal((await db.query("select auto_save_tenths k from photos.batches where owner_id=$1 and id=$2",[a,key])).rows[0].k,
+        key===old?null:90);
+    }
+    const batch=randomUUID();
+    for (const [owner,cutoff] of [[a,90],[b,0]]) {
+      const previews=randomUUID(), edits=randomUUID();
+      const begin=limit=>rpc(owner,"begin_with_policy",["arw","arw","arw"],batch,0,3,limit);
+      id=randomUUID();
+      for (const value of [null,-1,9,101]) await assert.rejects(begin(value),/Invalid save policy/);
+      assert.equal((await begin(cutoff)).directed,true);
+      await begin(cutoff);
+      await assert.rejects(begin(92),/policy changed/);
+      for (const part of [1,2]) {
+        id=randomUUID();
+        await rpc(owner,"begin_with_policy",["dng","dng"],batch,part,3,cutoff);
+      }
+      const stage=sql=>db.query(sql+" where owner_id=$1 and batch_id=$2",[owner,batch]);
+      const direct=(catalog,action,picks)=>db.query("select photos.direct($1,$2,$3,$4,$5)",
+        [owner,batch,catalog,action,JSON.stringify(picks)]);
+      await stage("update photos.jobs set stage='selecting'");
+      await db.query("update photos.batches set preview_set=$3,waiting='previews_ready' where owner_id=$1 and id=$2",
+        [owner,batch,previews]);
+      await direct(previews,"select",[1,2,3,4,5,6,7].map(frame=>({frame})));
+      await db.query("update photos.jobs set stage='developing',rendered=true where owner_id=$1 and batch_id=$2 and source_job is not null",
+        [owner,batch]);
+      await db.query("update photos.batches set edit_set=$3,waiting='edits_ready' where owner_id=$1 and id=$2",
+        [owner,batch,edits]);
+      const picks=[91,95,95,90,100,89].map((score_tenths,i)=>({frame:i+1,score_tenths,decision:i===4?"review":"save"}));
+      await direct(edits,"final",picks);
+      const status=async()=>(await db.query("select id,stage,receipt,verdict from photos.jobs where owner_id=$1 and batch_id=$2 and frame is not null order by frame",
+        [owner,batch])).rows;
+      const jobs=await status();
+      assert.deepEqual(jobs.filter(j=>j.verdict?.decision==="save").map(j=>jobs.indexOf(j)+1),cutoff?[2,4]:[]);
+      assert.deepEqual(jobs.slice(0,6).map(j=>j.verdict.score_tenths),picks.map(p=>p.score_tenths));
+      assert.equal(jobs[6].stage,"rejected");
+      id=jobs[0].id;
+      await rpc(owner,"action","available");
+      await assert.rejects(rpc(owner,"action","saved"),/does not match/);
+      await run(owner,"select public.photo_choice($1,$2,'keep',$3)",[owner,id,batch]);
+      await rpc(owner,"action","saved");
+      await direct(edits,"final",picks);
+      assert.equal((await status())[0].receipt,"saved");
+      await assert.rejects(direct(edits,"final",[]),/unavailable/);
+    }
+  });
+
   await t.test("video storyboards wake Dot once, accept trims and never reopen after close", async () => {
     const batch=randomUUID(), other=randomUUID();
     const submit=async(user,owner,key,clips=null,close=false)=>(await run(user,

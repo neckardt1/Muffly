@@ -6,6 +6,8 @@ struct PhonePicker: UIViewControllerRepresentable {
     let model: ImportModel
     let owner: UUID
     @Binding var presented: Bool
+    var policy: PhotoSavePolicy?
+    var didSelect: (() -> Void)?
 
     func makeUIViewController(context: Context) -> PHPickerViewController {
         var config = PHPickerConfiguration()
@@ -27,8 +29,9 @@ struct PhonePicker: UIViewControllerRepresentable {
         func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
             parent.presented = false
             guard !results.isEmpty else { return }
+            parent.didSelect?()
             Task { @MainActor [parent] in
-                await parent.model.acceptStills(owner: parent.owner, count: results.count) { index, folder in
+                await parent.model.acceptStills(owner: parent.owner, count: results.count, policy: parent.policy) { index, folder in
                     let provider = results[index].itemProvider
                     let type = try PhoneStill.typeIdentifier(for: provider)
                     return try await withCheckedThrowingContinuation { continuation in

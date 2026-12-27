@@ -42,6 +42,9 @@ struct PhotoServiceTests {
         let part = PhotoBatchPart(index: 1, count: 3)
         let status = try await client.beginBatch(job: job, formats: ["arw"], batch: batch, part: part)
         #expect(status.stage == .previews && status.missing == [0])
+        let review = PhotoBatchPart(index: 1, count: 3, autoSaveTenths: 0)
+        let fresh = try await client.beginBatch(job: job, formats: ["arw"], batch: batch, part: review)
+        #expect(fresh.directed == true)
         #expect(try await client.reviewFocus([batch]) == [batch: [job]])
         #expect(try await client.pendingChoices([job]) == [job: .keep])
         #expect(try await client.requestChoice(.keep, job: job, batch: batch) == "pending")
@@ -254,6 +257,10 @@ private final class PhotoProtocol: URLProtocol {
         default: return respond(403)
         }
         switch (request.httpMethod, request.url?.path) {
+        case ("POST", "/rest/v1/rpc/photo_begin_with_policy")
+            where matches(["p_job": burst, "p_batch": keeper, "p_formats": ["arw"], "p_part": 1, "p_count": 3,
+                           "p_auto_save_tenths": 0]):
+            respond(200, #"{"stage":"previews","missing":[0],"directed":true}"#)
         case ("POST", "/rest/v1/rpc/photo_begin_directed")
             where matches(["p_job": burst, "p_batch": keeper, "p_formats": ["arw"], "p_part": 1, "p_count": 3]):
             respond(200, #"{"stage":"previews","missing":[0]}"#)
