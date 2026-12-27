@@ -165,7 +165,7 @@ def render(folder, raw, name, settings, full=False):
         raise ValueError('Invalid export')
 
 
-def develop(folder, raw, progress, direction=None):
+def develop(folder, raw, progress, direction=None, export=None):
     phone = Path(raw).suffix in ('.jpg','.jpeg','.heic','.heif')
     if phone and direction == {}:
         # Dot compares a full-size JPEG. The phone saves the unchanged local
@@ -210,5 +210,13 @@ def develop(folder, raw, progress, direction=None):
             break
         settings = revised
     progress('Exporting JPEG')
+    target = folder/'result.jpg'
+    # Keep judgment and any small delegated proof on the VPS. The renderer
+    # sees just one image and its numeric sidecar, never the editorial note.
+    if export:
+        xmp = folder/'edit.xmp'
+        xmp.write_text(sidecar(*settings))
+        if export(folder/raw,xmp,target):
+            return target
     render(folder,raw,'result.jpg',settings,full=True)
-    return folder/'result.jpg'
+    return target

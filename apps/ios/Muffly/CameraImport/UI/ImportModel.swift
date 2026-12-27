@@ -763,6 +763,11 @@ final class ImportModel {
         return BatchNote.clean(nextFocus)
     }
 
+    private func restoreFocus(_ note: String?, owner: UUID) {
+        guard let note, nextFocus.isEmpty, (testService?.userID ?? account.userID) == owner else { return }
+        setNextFocus(note)
+    }
+
     private func restorePhotoPreferences() {
         nextFocus = focusKey.flatMap { UserDefaults.standard.string(forKey: $0) } ?? ""
         allowsCellularPhotos = photoNetworkKey.map { UserDefaults.standard.bool(forKey: $0) } ?? false
@@ -938,17 +943,15 @@ final class ImportModel {
                 let service = try service()
                 let db = try queue(service.userID)
                 let capture = CameraImport(service: service, destination: nil, history: db)
-                capture.savePolicy = { [weak self] in rerun?.policy ?? self?.savePolicy ?? .reviewFirst }
+                capture.savePolicy = { [weak model = self] in rerun?.policy ?? model?.savePolicy ?? .reviewFirst }
                 var claimed: String?
-                capture.takeFocusNote = { [weak self] in
+                capture.takeFocusNote = { [weak model = self] in
                     if let rerun { return rerun.focusNote }
-                    claimed = self?.takeFocus(owner: service.userID)
+                    claimed = model?.takeFocus(owner: service.userID)
                     return claimed
                 }
-                capture.restoreFocusNote = { [weak self] in
-                    guard let self, let claimed, self.nextFocus.isEmpty,
-                          (self.testService?.userID ?? self.account.userID) == service.userID else { return }
-                    self.setNextFocus(claimed)
+                capture.restoreFocusNote = { [weak model = self] in
+                    model?.restoreFocus(claimed, owner: service.userID)
                 }
                 capture.copiedWork = { [weak model = self] in
                     guard let model, id == model.readerID, !model.stopped else { return }
@@ -1158,11 +1161,15 @@ extension ImportModel {
                 updateIdleTimer()
             }
         }
+        // Freeze the note before the first provider can suspend. A draft
+        // typed while iCloud is copying belongs to the following selection.
+        let note = policy == nil ? takeFocus(owner: owner) : focusNote
         var stored = false
+        defer { if !stored && policy == nil { restoreFocus(note, owner: owner) } }
         do {
             let db = try queue(owner)
             var batch = PhoneBatch(id: token, owner: owner, expected: count, created: Date().timeIntervalSince1970,
-                                   files: [], autoSaveTenths: (policy ?? savePolicy).cutoff)
+                                   files: [], autoSaveTenths: (policy ?? savePolicy).cutoff, focusNote: note)
             try await db.beginInbox(batch)
             let folder = db.phoneDirectory(token)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -1176,9 +1183,7 @@ extension ImportModel {
             }
             // The manifest is a commit marker. Partial picker selections never
             // reach Dot. A complete manifest can finish preparation on relaunch.
-            batch.focusNote = policy == nil ? BatchNote.clean(nextFocus) : focusNote
             try batch.save(in: folder)
-            if policy == nil { setNextFocus("") }
             stored = true
             inboxProgress = "Preparing \(count) stills"
             try await PhoneInbox.prepare(batch, in: db)
