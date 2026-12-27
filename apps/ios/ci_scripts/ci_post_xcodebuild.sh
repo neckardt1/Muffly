@@ -28,5 +28,16 @@ with tempfile.TemporaryDirectory() as folder:
             or 'applinks:apps.neckardt.com' not in signed.get('com.apple.developer.associated-domains', [])
             or info.get('MufflyPushEntitlements') != 'Muffly.entitlements'):
         raise SystemExit('Muffly TestFlight push, HomeKit or Universal Links configuration is missing.')
+    group = 'group.com.neckardt.Muffly'
+    plugin = app / 'PlugIns' / 'MufflyInbox.appex'
+    ext = plistlib.loads((plugin / 'Info.plist').read_bytes())
+    entitlements = plistlib.loads(subprocess.check_output(['codesign', '--display', '--entitlements', '-', '--xml', str(plugin)]))
+    if (info.get('MufflyInboxGroup') != group
+            or any(group not in s.get('com.apple.security.application-groups', []) for s in (signed, entitlements))
+            or ext.get('CFBundleIdentifier') != 'com.neckardt.Muffly.Inbox'
+            or ext.get('NSExtension', {}).get('NSExtensionPointIdentifier') != 'com.apple.share-services'
+            or any(ext.get(k) != info[k] for k in ('CFBundleShortVersionString', 'CFBundleVersion'))):
+        raise SystemExit('Muffly Inbox signing, version or Share configuration does not match its host.')
+    print('Verified the embedded Muffly Share extension and its App Group.')
     print('Verified production APNs, HomeKit and Universal Links in the signed Muffly export.')
 PY
