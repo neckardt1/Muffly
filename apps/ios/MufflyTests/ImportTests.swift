@@ -43,7 +43,9 @@ struct ImportTests {
         await #expect(throws: ImportFailure.self) { try await other.validateReprocess([input]) }
         let fresh = ImportModel(service: Server(), root: root)
         #expect(fresh.savePolicy.cutoff == 90)
-        let rerun = ImportModel.Rerun(owner: owner, ids: [input])
+        model.setNextFocus("  Include the whole team  ")
+        #expect(fresh.nextFocus.isEmpty)
+        let rerun = ImportModel.Rerun(owner: owner, ids: [input], focusNote: "One candid")
         model.read(.camera, source: card, rerun: .init(owner: UUID(), ids: [input]))
         #expect(!model.copying)
         let missing = Card()
@@ -67,12 +69,16 @@ struct ImportTests {
         #expect(try await db.processed() == old)
         let first = try #require(service.parts.values.first)
         #expect(first.part.autoSaveTenths == 0 && model.savePolicy.cutoff == 94)
+        #expect(first.part.focusNote == "One candid" && !model.nextFocus.isEmpty)
         #expect(library.saved.isEmpty && service.receipts.isEmpty)
         #expect(try await db.archive().batches.first?.rawIDs == [input])
         _ = try await model.photoChoice(owner: owner, job: pick.job, choice: "keep", batch: first.batch)
         try await until { !model.reviewsPending && library.saved.count == 1 }
         let receipt = try #require(try await db.archive().batches.first)
         #expect(receipt.saved == 1 && receipt.outputs.map(\.name) == ["first.ARW"])
+        #expect(receipt.focusNote == "One candid")
+        #expect(try await db.lastReceipt()?.focusNote == "One candid")
+        #expect(try await other.archive().batches.isEmpty)
         let next = ImportModel(service: service, library: library, root: root)
         defer { next.stop() }
         #expect(next.savePolicy.cutoff == 94)
@@ -82,6 +88,12 @@ struct ImportTests {
         #expect(card.downloads == ["first.ARW", "new.ARW"])
         let regular = try #require(service.parts.values.first { $0.batch != first.batch })
         #expect(regular.part.autoSaveTenths == 94)
+        #expect(regular.part.focusNote == "Include the whole team" && next.nextFocus.isEmpty)
+        next.setNextFocus("Still waiting")
+        next.read(.camera, source: card)
+        try await until { !next.isRunning }
+        #expect(next.nextFocus == "Still waiting")
+        next.setNextFocus("")
         next.read(.camera, source: card, rerun: .init(owner: owner, ids: receipt.rawIDs))
         try await until { !next.isRunning && service.parts.count == 3 }
         #expect(card.downloads == ["first.ARW", "new.ARW", "first.ARW"])
@@ -97,6 +109,7 @@ struct ImportTests {
         let ids = Set(card.files.filter(\.isRAW).map(\.id))
         try await db.record(card.files.map(\.id))
         let copy = try importer()
+        copy.takeFocusNote = { "Three only" }
         card.truncate = "winner.DNG"
         await #expect(throws: (any Error).self) {
             _ = try await copy.run(source: card, copyOnly: true, reprocess: ids) { _ in }
@@ -108,6 +121,7 @@ struct ImportTests {
         let resumed = try await importer().run(source: card, copyOnly: true) { _ in }
         let reopened = try #require(try await db.pending().first)
         #expect(resumed.safeToUnplug && reopened.id == job.id && reopened.batch == job.batch)
+        #expect(reopened.part?.focusNote == "Three only")
         #expect(reopened.part?.autoSaveTenths == 0 && card.downloads.count(where: { $0 == "first.ARW" }) == 1)
     }
 

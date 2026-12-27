@@ -103,6 +103,7 @@ struct ImportWorkload: Sendable {
 }
 
 struct ImportReceipt: Sendable {
+    var focusNote: String?
     let source: String
     let date: Date
     let planned: Int
@@ -146,6 +147,7 @@ struct PastImport: Identifiable, Sendable {
     let phone: Bool
     let count: Int
     let saved: Int
+    var focusNote: String?
     var rawIDs = Set<String>()
     var outputs = [Output]()
 }
@@ -223,6 +225,7 @@ actor ImportHistory {
                        json_extract(CAST(manifest AS TEXT),'$.selection.verdict') IS NOT NULL OR
                        json_extract(CAST(manifest AS TEXT),'$.candidate') IS NOT NULL) delivered FROM pending);
             CREATE TABLE IF NOT EXISTS import_batches (id TEXT PRIMARY KEY, started REAL NOT NULL, source TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS import_notes (batch TEXT PRIMARY KEY, note TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS import_files (batch TEXT, id TEXT, name TEXT NOT NULL, captured REAL,
                 saved REAL, PRIMARY KEY(batch,id));
             CREATE TABLE IF NOT EXISTS phone_inbox (
@@ -274,14 +277,16 @@ actor ImportHistory {
         try query("""
             SELECT b.id, b.source, b.started, p.id IS NOT NULL,
                    sum(CASE WHEN f.kind='planned' THEN f.count ELSE 0 END),
-                   sum(CASE f.kind WHEN 'saved' THEN f.count WHEN 'verified' THEN -f.count ELSE 0 END)
+                   sum(CASE f.kind WHEN 'saved' THEN f.count WHEN 'verified' THEN -f.count ELSE 0 END), n.note
             FROM import_batches b JOIN import_facts f ON f.batch=b.id
-            LEFT JOIN phone_inbox p ON p.id=b.id GROUP BY b.id ORDER BY b.started DESC
+            LEFT JOIN phone_inbox p ON p.id=b.id
+            LEFT JOIN import_notes n ON n.batch=b.id GROUP BY b.id ORDER BY b.started DESC
             """) { row in
             guard let id = UUID(uuidString: String(cString: sqlite3_column_text(row, 0))) else { return }
             archive.batches.append(PastImport(id: id, source: String(cString: sqlite3_column_text(row, 1)),
                 started: Date(timeIntervalSince1970: sqlite3_column_double(row, 2)), phone: sqlite3_column_int(row, 3) != 0,
-                count: Int(sqlite3_column_int64(row, 4)), saved: Int(sqlite3_column_int64(row, 5))))
+                count: Int(sqlite3_column_int64(row, 4)), saved: Int(sqlite3_column_int64(row, 5)),
+                focusNote: sqlite3_column_text(row, 6).map { String(cString: $0) }))
         }
         let index = Dictionary(uniqueKeysWithValues: archive.batches.enumerated().map { ($0.element.id.uuidString, $0.offset) })
         try query("SELECT batch,id,name,captured,saved FROM import_files ORDER BY saved DESC") { row in
@@ -450,6 +455,9 @@ actor ImportHistory {
                 if let source, let batch = job.batch, job.selection == nil {
                     try query("INSERT OR IGNORE INTO import_batches VALUES (?, ?, ?)",
                               [batch.uuidString, String(Date().timeIntervalSince1970), source])
+                    if let note = job.part?.focusNote {
+                        try query("INSERT OR IGNORE INTO import_notes VALUES (?, ?)", [batch.uuidString, note])
+                    }
                     try fact(job, kind: "planned", count: job.shots.count)
                     for shot in job.shots {
                         try query("INSERT OR IGNORE INTO import_files(batch,id,name,captured) VALUES (?,?,?,nullif(?,''))",
@@ -506,10 +514,12 @@ actor ImportHistory {
         var batch: UUID?
         var date = Date()
         var source = ""
-        try query("SELECT id, started, source FROM import_batches ORDER BY rowid DESC LIMIT 1") { row in
+        var note: String?
+        try query("SELECT b.id, started, source, note FROM import_batches b LEFT JOIN import_notes ON batch=b.id ORDER BY b.rowid DESC LIMIT 1") { row in
             batch = UUID(uuidString: String(cString: sqlite3_column_text(row, 0)))
             date = Date(timeIntervalSince1970: sqlite3_column_double(row, 1))
             source = String(cString: sqlite3_column_text(row, 2))
+            note = sqlite3_column_text(row, 3).map { String(cString: $0) }
         }
         guard let batch else { return nil }
         var facts: [String: Int] = [:]
@@ -527,7 +537,7 @@ actor ImportHistory {
             copied += job.shots.indices.count(where: { staged(job, $0) != nil })
         }
         let suggestions = try jobs("SELECT manifest FROM suggestions").filter { $0.batch == batch }
-        return ImportReceipt(source: source, date: date, planned: facts["planned", default: 0],
+        return ImportReceipt(focusNote: note, source: source, date: date, planned: facts["planned", default: 0],
                              copied: copied,
                              saved: facts["saved", default: 0] + pending.count(where: \.saved),
                              suggestions: suggestions.count, issues: pending.count(where: { $0.issue != nil }),

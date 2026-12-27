@@ -144,6 +144,8 @@ final class CameraImport {
     var requestedReview: (() -> Void)?
     var copiedWork: (() -> Void)?
     var savePolicy: (() -> PhotoSavePolicy)?
+    var takeFocusNote: (() -> String?)?
+    var restoreFocusNote: (() -> Void)?
     private let processor = PhotoProcessor()
     private let service: PhotoService
     private let destination: (any PhotoDestination)?
@@ -295,15 +297,20 @@ final class CameraImport {
                 let batch = UUID()
                 let cutoff = (savePolicy?() ?? (reprocess == nil ? PhotoSavePolicy() : .reviewFirst)).cutoff
                 let firstNew = jobs.count - files.jobs.count
+                let note = files.jobs.isEmpty ? nil : takeFocusNote?()
                 for i in jobs.indices {
                     jobs[i].copying = true
                     if i >= firstNew {
                         jobs[i].batch = batch
                         jobs[i].part = PhotoBatchPart(index: i - firstNew, count: files.jobs.count,
-                                                     autoSaveTenths: cutoff)
+                                                     autoSaveTenths: cutoff, focusNote: note)
                     }
                 }
-                try await history.enqueue(jobs, source: catalog.name)
+                do { try await history.enqueue(jobs, source: catalog.name) }
+                catch {
+                    if note != nil { restoreFocusNote?() }
+                    throw error
+                }
             } else {
                 try await history.enqueue(files.jobs)
             }

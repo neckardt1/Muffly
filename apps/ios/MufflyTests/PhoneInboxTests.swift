@@ -66,8 +66,9 @@ struct PhoneInboxTests {
         #expect(jobs.allSatisfy { $0.batch == batch.id && $0.part?.count == 2 })
         #expect(jobs.allSatisfy { $0.part?.autoSaveTenths == nil })
         batch.autoSaveTenths = PhotoSavePolicy.reviewFirst.cutoff
+        batch.focusNote = BatchNote.clean("  Include everyone 🌻\n")
         let restored = try JSONDecoder().decode(PhoneBatch.self, from: JSONEncoder().encode(batch))
-        #expect(try restored.jobs(for: files).allSatisfy { $0.part?.autoSaveTenths == 0 })
+        #expect(try restored.jobs(for: files).allSatisfy { $0.part?.autoSaveTenths == 0 && $0.part?.focusNote == "Include everyone 🌻" })
         #expect(throws: InboxError.self) { try batch.jobs(for: Array(files.dropLast())) }
         #expect(throws: InboxError.self) { try selection().jobs(for: files) }
     }

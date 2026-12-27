@@ -541,6 +541,9 @@ struct MufflyShell: View {
             }
         case .photos:
             Section("Import") {
+                if account.userID != nil && camera.input != .sample {
+                    BatchNoteField(text: Binding(get: { camera.nextFocus }, set: camera.setNextFocus))
+                }
                 row("Camera import", "camera", .orange, camera.activity.events.isEmpty ? nil : camera.title) { photos() }
                 if account.userID != nil && camera.input != .sample {
                     row("Choose iPhone photos", "photo.on.rectangle", .orange) { photos(.phone) }

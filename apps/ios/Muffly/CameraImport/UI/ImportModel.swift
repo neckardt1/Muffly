@@ -51,6 +51,7 @@ final class ImportModel {
     private(set) var workingBytes: Int64 = 0
     private(set) var allowsCellularPhotos = false
     private(set) var savePolicy = PhotoSavePolicy()
+    private(set) var nextFocus = ""
     private var choosingReprocess = false
     private(set) var changingPhotoNetwork = false
     private var networkChangeID = UUID()
@@ -743,7 +744,27 @@ final class ImportModel {
         UserDefaults.standard.set(try? JSONEncoder().encode(value), forKey: key)
     }
 
+    private var focusKey: String? {
+        (testService?.userID ?? account.userID).map { "photo-next-focus." + $0.uuidString }
+    }
+
+    func setNextFocus(_ value: String) {
+        guard let key = focusKey else { return }
+        nextFocus = value
+        if value.isEmpty { UserDefaults.standard.removeObject(forKey: key) }
+        else { UserDefaults.standard.set(value, forKey: key) }
+    }
+
+    // Only a new, nonempty selection claims the draft. Reconnected parts carry
+    // their original note, even if a new draft is waiting.
+    private func takeFocus(owner: UUID) -> String? {
+        guard owner == (testService?.userID ?? account.userID) else { return nil }
+        defer { setNextFocus("") }
+        return BatchNote.clean(nextFocus)
+    }
+
     private func restorePhotoPreferences() {
+        nextFocus = focusKey.flatMap { UserDefaults.standard.string(forKey: $0) } ?? ""
         allowsCellularPhotos = photoNetworkKey.map { UserDefaults.standard.bool(forKey: $0) } ?? false
         savePolicy = savePolicyKey.flatMap { UserDefaults.standard.data(forKey: $0) }
             .flatMap { try? JSONDecoder().decode(PhotoSavePolicy.self, from: $0) } ?? PhotoSavePolicy()
@@ -881,6 +902,7 @@ final class ImportModel {
         let owner: UUID
         let ids: Set<String>
         var policy = PhotoSavePolicy.reviewFirst
+        var focusNote: String?
     }
 
     func read(_ input: Input, restored: Bool = false, source: CameraSource? = nil, rerun: Rerun? = nil) {
@@ -917,6 +939,17 @@ final class ImportModel {
                 let db = try queue(service.userID)
                 let capture = CameraImport(service: service, destination: nil, history: db)
                 capture.savePolicy = { [weak self] in rerun?.policy ?? self?.savePolicy ?? .reviewFirst }
+                var claimed: String?
+                capture.takeFocusNote = { [weak self] in
+                    if let rerun { return rerun.focusNote }
+                    claimed = self?.takeFocus(owner: service.userID)
+                    return claimed
+                }
+                capture.restoreFocusNote = { [weak self] in
+                    guard let self, let claimed, self.nextFocus.isEmpty,
+                          (self.testService?.userID ?? self.account.userID) == service.userID else { return }
+                    self.setNextFocus(claimed)
+                }
                 capture.copiedWork = { [weak model = self] in
                     guard let model, id == model.readerID, !model.stopped else { return }
                     if model.testService == nil { PhotoBackground.schedule() }
@@ -1109,7 +1142,7 @@ final class ImportModel {
 }
 
 extension ImportModel {
-    func acceptStills(owner: UUID, count: Int, policy: PhotoSavePolicy? = nil,
+    func acceptStills(owner: UUID, count: Int, policy: PhotoSavePolicy? = nil, focusNote: String? = nil,
                       copyItem: @MainActor (_ index: Int, _ directory: URL) async throws -> URL) async {
         guard owner == (testService?.userID ?? account.userID), input != .sample, count > 0 else { return }
         guard !takingInbox else { inboxError = "Another selection is still copying. Try again when it finishes."; return }
@@ -1143,7 +1176,9 @@ extension ImportModel {
             }
             // The manifest is a commit marker. Partial picker selections never
             // reach Dot. A complete manifest can finish preparation on relaunch.
+            batch.focusNote = policy == nil ? BatchNote.clean(nextFocus) : focusNote
             try batch.save(in: folder)
+            if policy == nil { setNextFocus("") }
             stored = true
             inboxProgress = "Preparing \(count) stills"
             try await PhoneInbox.prepare(batch, in: db)

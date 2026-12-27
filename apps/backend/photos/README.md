@@ -32,6 +32,13 @@ keepers from the edits (`photo.edits.ready`). These waits do not expire. Open wo
 the private VPS inbox survive a missed wake. Current working catalogs remain available
 until completion. The worker deletes old inspection images after seven days.
 
+The first JSON line for a selected batch includes its optional owner-written
+`focus_note` at both decisions. For example, “top three only” limits the final
+selection to three even if several more clear the save threshold. A request
+for everyone to be represented can guide the shortlist. Dot interprets the
+note in context. The ordinary save preference applies to the resulting picks.
+The private note stays with the batch, outside the work event and renderer.
+
 Run `python3 -B apps/backend/photos/curate.py --owner EMAIL` on the VPS for the confirmed
 account's inbox. Add `--batch UUID` for the current catalog ID, page counts, job IDs and
 receipts. Add `--sheet previews` or `--sheet edits` with `--page N` or `--frame N` to

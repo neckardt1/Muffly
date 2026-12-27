@@ -6,6 +6,23 @@ extension PhotoSavePolicy {
     var summary: String { enabled ? "Auto-save from \(score)/10" : "Auto-save off · Review first" }
 }
 
+struct BatchNoteField: View {
+    @Binding var text: String
+    var rerun = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            TextField("Anything to focus on?", text: Binding(get: { text }, set: { value in
+                text = String(value.replacingOccurrences(of: "\0", with: "").unicodeScalars.prefix(BatchNote.limit))
+            }), axis: .vertical)
+                .textFieldStyle(.roundedBorder)
+                .lineLimit(1...5)
+            Text(rerun ? "Optional · for this rerun only" : "Optional · for the next new photo batch only")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
 struct SavePolicyControls: View {
     @Binding var policy: PhotoSavePolicy
     var rerun = false
@@ -31,11 +48,13 @@ struct ReprocessPhotos: View {
     @State private var error: String?
     @State private var phone = false
     @State private var policy = PhotoSavePolicy.reviewFirst
+    @State private var note = ""
 
     var body: some View {
         NavigationStack {
             List {
                 Section {
+                    BatchNoteField(text: $note, rerun: true)
                     SavePolicyControls(policy: $policy, rerun: true)
                 } footer: {
                     Text("Starts a separate batch. Keep your old copies until you’ve checked the originals and new saves.")
@@ -82,19 +101,25 @@ struct ReprocessPhotos: View {
                 catch { self.error = error.localizedDescription }
             }
             .sheet(isPresented: $phone) {
-                PhonePicker(model: model, owner: owner, presented: $phone, policy: policy) { presented = false }
+                PhonePicker(model: model, owner: owner, presented: $phone, policy: policy,
+                            focusNote: BatchNote.clean(note)) { presented = false }
             }
         }
     }
 
     private func selection(_ shots: [PreviousRAW], all: Bool = false) -> some View {
-        RAWSelection(model: model, owner: owner, shots: shots, policy: policy, presented: $presented,
+        RAWSelection(model: model, owner: owner, shots: shots, policy: policy, note: $note, presented: $presented,
                      selected: all ? Set(shots.map(\.id)) : [])
     }
 
     private func details(_ batch: PastImport, in archive: ImportArchive) -> some View {
         List {
             Section {
+                if let prior = batch.focusNote {
+                    Text(prior).textSelection(.enabled)
+                    Button("Use this note for the rerun") { note = prior }
+                        .disabled(note == prior)
+                }
                 if batch.phone {
                     Text("Return to Reprocess photos and choose the original iPhone stills again.")
                 } else if batch.rawIDs.isEmpty {
@@ -127,6 +152,7 @@ private struct RAWSelection: View {
     let owner: UUID
     let shots: [PreviousRAW]
     let policy: PhotoSavePolicy
+    @Binding var note: String
     @Binding var presented: Bool
     @State var selected: Set<String>
     @State private var search = ""
@@ -143,6 +169,7 @@ private struct RAWSelection: View {
     var body: some View {
         List {
             Section {
+                BatchNoteField(text: $note, rerun: true)
                 Button("Select all shown (\(filtered.count))") { selected.formUnion(filtered.map(\.id)) }
                 Button("Clear selection") { selected.removeAll() }
             } footer: {
@@ -184,7 +211,7 @@ private struct RAWSelection: View {
 
     private func start(_ input: ImportModel.Input) {
         guard presented, owner == model.account.userID else { return }
-        model.read(input, rerun: .init(owner: owner, ids: selected, policy: policy))
+        model.read(input, rerun: .init(owner: owner, ids: selected, policy: policy, focusNote: BatchNote.clean(note)))
         presented = false
     }
 }
