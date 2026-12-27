@@ -77,11 +77,23 @@ struct VideoBatch: Identifiable, Codable, Sendable {
     var review = Review.local
     var hints = [VideoHint]()
     var uploadBytes = 0
+    // The RPC numbers just the submitted clips from 1. Freeze this order at
+    // Ask, including across relaunches. Older requests always sent every clip.
+    var packetIDs: [Int]?
+    var reviewIDs: [Int] { packetIDs ?? clips.map(\.id) }
+    var readyClips: [VideoClip] { clips.filter { $0.stage == .ready } }
     var copied: Int { clips.filter { $0.bytes > 0 }.count }
     var allCopied: Bool { !clips.isEmpty && copied == clips.count }
     var totalBytes: Int64 { clips.reduce(0) { $0 + $1.bytes } }
     var complete: Bool { clips.allSatisfy(\.decided) }
-    var canAsk: Bool { review == .local && uploadBytes > 0 && clips.allSatisfy { $0.stage == .ready } }
+    var canAsk: Bool {
+        review == .local && uploadBytes > 0 && !reviewIDs.isEmpty &&
+        !clips.contains { $0.stage == .staged && $0.problem == nil } &&
+        Set(reviewIDs).isSubset(of: readyClips.map(\.id))
+    }
+    var reviewFinished: Bool {
+        !clips.contains { !$0.decided && reviewIDs.contains($0.id) }
+    }
     var needsSync: Bool { [.queued,.waiting,.closing].contains(review) }
 
     init(owner: UUID, source: Source, names: [String]) throws {
@@ -96,12 +108,16 @@ struct VideoBatch: Identifiable, Codable, Sendable {
     mutating func accept(_ response: VideoReply) throws {
         switch response.stage {
         case .ready:
-            guard let notes = response.suggestions, Set(notes.map(\.clip)).count == notes.count,
-                  notes.allSatisfy({ note in
-                      clips.indices.contains(note.clip - 1) &&
-                      note.range.valid(for: clips[note.clip - 1].info?.duration ?? 0)
-                  }) else { throw VideoIssue.reply }
-            hints = notes
+            let ids = reviewIDs
+            guard let notes = response.suggestions, Set(notes.map(\.clip)).count == notes.count
+            else { throw VideoIssue.reply }
+            hints = try notes.compactMap { note in
+                guard note.clip > 0, note.clip <= ids.count,
+                      let clip = clips.first(where: { $0.id == ids[note.clip - 1] }) else { throw VideoIssue.reply }
+                guard !clip.decided, let info = clip.info else { return nil }
+                guard note.range.valid(for: info.duration) else { throw VideoIssue.reply }
+                return VideoHint(clip: clip.id, start_ms: note.start_ms, end_ms: note.end_ms, note: note.note)
+            }
             review = .ready
         case .waiting: review = .waiting
         case .closed: review = .closed
@@ -211,7 +227,7 @@ struct VideoStore: Sendable {
         return Int64(count)
     }
 
-    func buildPacket(_ batch: VideoBatch) throws -> Int {
+    func buildPacket(_ batch: inout VideoBatch) throws {
         struct Preview: Encodable {
             let clip, duration_ms, width, height: Int
             let codec: String
@@ -223,17 +239,27 @@ struct VideoStore: Sendable {
             let p_owner, p_batch: UUID
             let p_clips: [Preview]
         }
-        let clips = try batch.clips.map { clip -> Preview in
-            guard let info = clip.info, !clip.samples.isEmpty else { throw VideoIssue.incomplete }
-            let jpeg = try Data(contentsOf: sheet(batch.id, clip.id))
-            guard jpeg.starts(with: [0xff,0xd8,0xff]), jpeg.count <= 150_000 else { throw VideoIssue.incomplete }
-            return Preview(clip: clip.id, duration_ms: info.duration, width: info.width, height: info.height,
-                           codec: info.codec, fps: info.fps, samples_ms: clip.samples, jpeg: jpeg)
+        guard batch.review == .local, batch.owner == owner else { throw VideoIssue.storage }
+        var clips = [Preview]()
+        var ids = [Int]()
+        for clip in batch.readyClips {
+            guard let info = clip.info, !clip.samples.isEmpty,
+                  let jpeg = try? Data(contentsOf: sheet(batch.id, clip.id)),
+                  jpeg.starts(with: [0xff,0xd8,0xff]), jpeg.count <= 150_000 else { continue }
+            ids.append(clip.id)
+            clips.append(Preview(clip: ids.count, duration_ms: info.duration, width: info.width, height: info.height,
+                                 codec: info.codec, fps: info.fps, samples_ms: clip.samples, jpeg: jpeg))
+        }
+        batch.packetIDs = ids
+        guard !clips.isEmpty else {
+            batch.uploadBytes = 0
+            try? FileManager.default.removeItem(at: packet(batch.id))
+            return
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
         let data = try encoder.encode(Packet(p_owner: owner, p_batch: batch.id, p_clips: clips))
         try data.write(to: packet(batch.id), options: .atomic)
-        return data.count
+        batch.uploadBytes = data.count
     }
 }

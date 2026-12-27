@@ -95,6 +95,7 @@ final class VideoInbox {
 
     func resume() {
         guard current else { return }
+        for batch in batches where batch.review != .local && batch.reviewFinished { stopReview(batch.id) }
         refresh()
         guard worker == nil else { return }
         worker = Task {
@@ -121,14 +122,17 @@ final class VideoInbox {
                     catch { self.error = error.localizedDescription; return }
                 }
             }
-            for batch in batches where batch.review == .local && batch.uploadBytes == 0 &&
-                batch.clips.allSatisfy({ $0.stage == .ready }) {
-                do {
-                    let bytes = try store.buildPacket(batch)
-                    try change(batch.id) { $0.uploadBytes = bytes }
-                } catch { self.error = "Review locally. Couldn’t prepare a preview request." }
-            }
+            for batch in batches where batch.review == .local { prepareRequest(batch.id) }
         }
+    }
+
+    // Only a local draft follows changes to eligibility. Once queued, retries
+    // must use the exact same packet even if a clip is decided in the meantime.
+    private func prepareRequest(_ id: UUID) {
+        guard let batch = batch(id), batch.review == .local else { return }
+        if batch.packetIDs == batch.readyClips.map(\.id) && VideoStore.size(store.packet(id)) == batch.uploadBytes { return }
+        do { try change(id) { try store.buildPacket(&$0) } }
+        catch { self.error = "Review locally. Couldn’t prepare a preview request." }
     }
 
     func retryPreparation(_ id: UUID, _ n: Int) {
@@ -137,9 +141,13 @@ final class VideoInbox {
         catch { self.error = error.localizedDescription }
     }
 
+    func canAsk(_ batch: VideoBatch) -> Bool {
+        batch.canAsk && copying != batch.id && exporting?.batch != batch.id
+    }
+
     func ask(_ id: UUID) {
-        guard batch(id)?.canAsk == true else { return }
-        do { try change(id) { $0.review = .queued }; refresh() }
+        guard let batch = batch(id), canAsk(batch) else { return }
+        do { try change(id) { $0.review = .queued }; refresh(only: id) }
         catch { self.error = error.localizedDescription }
     }
 
@@ -174,7 +182,7 @@ final class VideoInbox {
         do {
             try change(id) { $0.review = .closing; $0.hints = [] }
             transfers[id]?.cancel()
-            refresh()
+            refresh(only: id)
         } catch { self.error = error.localizedDescription }
     }
 
@@ -206,7 +214,10 @@ final class VideoInbox {
             added = true
             try finish(id, n, .saved)
         } catch {
-            if !added { try? change(id) { $0.clips[n - 1].stage = .ready } }
+            if !added {
+                try? change(id) { $0.clips[n - 1].stage = .ready }
+                prepareRequest(id)
+            }
             if current { self.error = error.localizedDescription }
         }
     }
@@ -215,7 +226,10 @@ final class VideoInbox {
         guard exporting == nil, batch(id)?.clips.first(where: { $0.id == n })?.stage == .writing else { return }
         do {
             if present { try finish(id, n, .verified) }
-            else { try change(id) { $0.clips[n - 1].stage = .ready } }
+            else {
+                try change(id) { $0.clips[n - 1].stage = .ready }
+                prepareRequest(id)
+            }
         } catch { self.error = error.localizedDescription }
     }
 
@@ -229,13 +243,16 @@ final class VideoInbox {
     }
 
     private func finish(_ id: UUID, _ n: Int, _ stage: VideoClip.Stage) throws {
-        try change(id) { $0.clips[n - 1].stage = stage }
+        try change(id) {
+            $0.clips[n - 1].stage = stage
+            $0.hints.removeAll { $0.clip == n }
+        }
         guard let batch = batch(id) else { return }
         for file in [store.movie(id, batch.clips[n - 1]), store.proxy(id, n), store.sheet(id, n)] {
             try? FileManager.default.removeItem(at: file)
         }
-        if batch.review == .local { try? FileManager.default.removeItem(at: store.packet(id)) }
-        if batch.complete { stopReview(id) }
+        if batch.review == .local { prepareRequest(id) }
+        else if batch.reviewFinished { stopReview(id) }
     }
 
     func hide(_ id: UUID) {

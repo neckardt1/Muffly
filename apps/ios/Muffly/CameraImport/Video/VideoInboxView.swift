@@ -56,7 +56,7 @@ private struct VideoList: View {
                     set: { model.setAllowsCellularPhotos($0) }))
                     .disabled(model.changingPhotoNetwork)
             } footer: {
-                Text("Shared with photo imports. Clips and their sound stay here. Once all previews are ready, ask Dot before making picks to share sampled stills, times and video details.")
+                Text("Shared with photo imports. Clips and sound stay here. Ask Dot sends sampled stills, times and details for ready clips only.")
             }
             if let error = inbox.error {
                 Section { Text(error).foregroundStyle(.orange) }
@@ -186,11 +186,18 @@ private struct VideoList: View {
 
     @ViewBuilder private func editorial(_ batch: VideoBatch) -> some View {
         let waiting = !model.allowsCellularPhotos && PhotoConnectivity.shared.wifiOrWired == false
+        let count = batch.reviewIDs.count
+        let excluded = batch.clips.count - count
         switch batch.review {
         case .local:
-            if batch.canAsk {
-                Button("Ask Dot · Upload " + volume(Int64(batch.uploadBytes)), systemImage: "bubble.left") {
-                    inbox.ask(batch.id)
+            if inbox.canAsk(batch) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Button("Ask Dot · \(count) of \(batch.clips.count) · " + volume(Int64(batch.uploadBytes)),
+                           systemImage: "bubble.left") { inbox.ask(batch.id) }
+                    if excluded > 0 {
+                        Text("\(excluded) excluded · Saved, dismissed or unavailable")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
             }
         case .queued, .waiting, .closing:
@@ -198,7 +205,7 @@ private struct VideoList: View {
                 if batch.review == .queued {
                     Text((waiting ? "Waiting for Wi-Fi" : "Sending stills") + " · " + volume(Int64(batch.uploadBytes)))
                 } else if batch.review == .closing { Text("Clearing shared previews…") }
-                else { Text("Stills sent · Awaiting Dot’s picks") }
+                else { Text("Sent \(count) of \(batch.clips.count) · Awaiting Dot’s picks") }
                 if let error = inbox.networkErrors[batch.id] {
                     Text(error).font(.caption).foregroundStyle(.orange)
                     Button("Retry") { inbox.refresh(only: batch.id) }
@@ -208,7 +215,7 @@ private struct VideoList: View {
                 }
             }.font(.subheadline).buttonStyle(.borderless)
         case .ready:
-            Text("Dot suggested \(batch.hints.count) of \(batch.clips.count) clips. You choose what to keep.")
+            Text("Dot reviewed \(count) of \(batch.clips.count) · \(batch.hints.count) to consider")
                 .font(.subheadline)
         case .closed: Text("Review closed").foregroundStyle(.secondary)
         }
