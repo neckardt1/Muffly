@@ -7,12 +7,14 @@ capture dates and a lowercase UUID on the phone. Send no names, paths or EXIF in
 ## Batch curation
 
 New imports use `photo_begin_directed` with a job UUID, formats, a stable import UUID,
-a zero-based part index and the part count. Bursts carry files. A reconnected card retains
+a zero-based part index and the part count. A batch contains either camera RAWs
+(`arw`, `dng`) or supplied stills (`heic`, `heif`, `jpg`, `jpeg`). The existing
+`need_raw` stage requests a shortlisted original in its actual format. Bursts carry files. A reconnected card retains
 unfinished parts and starts a separate import for new shots. Skipping a part leaves holes
 in the frame numbers. Older `photo_begin_batch` imports keep their original workflow.
 
 The worker prepares stripped, numbered inspection images and contact sheets. It releases
-its tickets before Dot chooses RAWs (`photo.previews.ready`) and again before Dot chooses
+its tickets before Dot chooses originals (`photo.previews.ready`) and again before Dot chooses
 keepers from the edits (`photo.edits.ready`). These waits do not expire. Open work and
 the private VPS inbox survive a missed wake. Current working catalogs remain available
 until completion. The worker deletes old inspection images after seven days.
@@ -25,18 +27,26 @@ after re-editing. Pass the ID you inspected with `--catalog UUID` and one of the
 Supply a JSON list on stdin. Retrying the same catalog, action and JSON returns the
 current status without repeating the work. Conflicting retries fail.
 
-- `--apply select` accepts e.g. `[{"frame":1,"ev":0.3},{"frame":4,"delegate":"Keep the warm light"}]`.
-  Only listed frames upload RAWs. A frame number alone uses a neutral darktable export.
+- `--apply select` accepts e.g. `[{"frame":1,"ev":0.3},{"frame":4}]`.
+  Only listed frames upload originals. A frame number alone uses a neutral darktable export for RAW
+  or keeps the supplied phone still unchanged. `--batch` reports the formats and, after selection,
+  each frame's `original_copy` flag.
   Optional controls are EV (-5 to 5), vibrance (0 to 100), and an explicit delegation
   to the local model for a proof pass.
 - `--apply reedit` accepts the same shape for any subset of rendered frames. It reuses
-  the uploaded RAWs and creates a fresh catalog for inspection.
+  the uploaded originals and creates a fresh catalog for inspection.
 - `--apply final` accepts e.g. `[{"frame":1,"decision":"save","score_tenths":87},{"frame":4,"decision":"review","score_tenths":84}]`.
   Omitted frames are rejected. Only the operator decides, independent of the score.
   `--highlight 4` can still emphasize an undecided alternative.
 
+For `original_copy: true` in `photo_status`, the importing phone saves a separate copy
+of the exact staged still. The server JPEG is for comparison. An explicit edit uses
+the full-size file in darktable and saves its JPEG. An edited JPEG can lose metadata,
+HDR or depth. A shared still may lack Live Photo motion or other burst frames.
+Receipts cover the delivered files only. They cannot verify an album or authorize deletion.
+
 Review screens bind to the batch. `photo_reviews(p_owner,p_batch)` lists review jobs
-with status, choice, edition, frame and score. Only authenticated owners can fetch a
+with status, choice, edition, frame, score and `original_copy`. Only authenticated owners can fetch a
 stripped `review.jpg` (`review-N.jpg` for edition N) in that job's private directory.
 `photo_choice(p_owner,p_job,p_choice)` queues keep or dismiss by stable job ID. Replays
 of the same decision are safe. A cached JPEG gets an `available` receipt. Only
@@ -137,7 +147,8 @@ Never mark a failed save as imported. No local development fallback.
 
 The VPS user timer runs `python3 -B apps/backend/photos/worker.py` from the trusted checkout
 with the existing private SQL connection, Codex CLI login, bubblewrap, ImageMagick and
-darktable 5.4. The worker runs up to three independent jobs, each in its own temporary folder.
+darktable 5.4. Both image tools need HEIC decoding for phone stills (`libheif-plugin-libde265` on Ubuntu 26.04).
+The worker runs up to three independent jobs, each in its own temporary folder.
 Each burst can fetch two previews at a time. Up to two Codex calls can overlap with one
 two-thread darktable render. The 1120-pixel proofs use early downsampling. The full export
 keeps the original resolution and quality settings. A stage update renews the active

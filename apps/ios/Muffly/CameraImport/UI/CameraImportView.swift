@@ -6,7 +6,7 @@ struct CameraImportView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
-    enum Command { case activity, setup, review, folder }
+    enum Command { case activity, setup, review, folder, phone }
     let model: ImportModel
     @Binding var command: Command?
     var presented = true
@@ -17,6 +17,7 @@ struct CameraImportView: View {
     @State private var reviewPresented = false
     @State private var activityPresented = false
     @State private var folderPresented = false
+    @State private var phonePresented = false
     @State private var folderError: String?
     @State private var previewIndex = 0
     @State private var cameraDetails = false
@@ -36,7 +37,7 @@ struct CameraImportView: View {
     private var photosBlocked: Bool { photos == .denied || photos == .restricted }
     private var presenting: Bool {
         accountPresented || cancelPresented || setupPresented || reviewPresented ||
-            activityPresented || folderPresented || folderError != nil || skipIssue != nil || cameraDetails
+            activityPresented || folderPresented || phonePresented || folderError != nil || skipIssue != nil || cameraDetails
     }
 
     private let accent = Color(red: 1, green: 0.48, blue: 0.32)
@@ -52,9 +53,10 @@ struct CameraImportView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
                     if !model.needsSignIn {
+                        if !sample { PhoneInboxPanel(model: model) { phonePresented = true } }
                         TimelineView(.periodic(from: .now, by: 2)) { _ in stages }
                         if model.lastReceipt == nil && !sample {
-                            Text("Muffly copies RAWs to this iPhone and uploads small previews. Only the RAWs Dot selects upload for editing.")
+                            Text("Muffly stages originals on this iPhone. Dot compares previews before requesting full-size files.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
@@ -75,7 +77,7 @@ struct CameraImportView: View {
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(model.suggestions.count == 1 ? "Review 1 suggestion" : "Review \(model.suggestions.count) suggestions")
                                         .font(.headline)
-                                    Text("Optional · " + first.frame.rating)
+                                    Text("Optional · " + first.rating)
                                         .foregroundStyle(.secondary).font(.subheadline)
                                 }
                                 Spacer()
@@ -117,13 +119,17 @@ struct CameraImportView: View {
             case .setup: setupPresented = true
             case .review: reviewPresented = true
             case .folder: folderPresented = true
+            case .phone: phonePresented = true
             }
         }
         .tint(accent)
         .onChange(of: presenting, initial: true) { model.presentingUI = presenting }
         .sheet(isPresented: $accountPresented) { PhotoAccountView(account: model.account, photoContext: true) }
         .sheet(isPresented: $reviewPresented) { SuggestionReview(model: model).tint(accent) }
-        .onChange(of: model.account.userID) { reviewPresented = false }
+        .sheet(isPresented: $phonePresented) {
+            if let owner = model.account.userID { PhonePicker(model: model, owner: owner, presented: $phonePresented).id(owner) }
+        }
+        .onChange(of: model.account.userID) { reviewPresented = false; phonePresented = false }
         #if targetEnvironment(simulator)
         .onChange(of: model.suggestions.isEmpty) { _, empty in
             if !empty && sample && ProcessInfo.processInfo.arguments.contains("-SampleReview") { reviewPresented = true }
@@ -271,7 +277,7 @@ struct CameraImportView: View {
                 .foregroundStyle(copy.safeToUnplug && !sample ? doneColor : Color.primary)
             Divider()
             transferStages
-            row("Background", reading ? "Keep Muffly open" :
+            row("Background", reading || model.inboxProgress != nil ? "Keep Muffly open" :
                 (model.waitingForUnlock ? "Unlock to renew access" :
                     (model.processing ? (model.canSwitchApps ? "Can switch apps" : "Queuing transfers") : "Idle")),
                 "app.badge.checkmark")
@@ -315,8 +321,8 @@ struct CameraImportView: View {
 
     private var editDetail: String {
         let summary = model.queueCurrent && !work.outstanding.isEmpty
-            ? "\(model.waitingEdits) waiting for RAW · \(model.blockedEdits) blocked. " : ""
-        return summary + "New cards join unfinished imports. The total grows with the shortlist. Only uploaded RAWs queue. Dot compares finished edits before any JPEG downloads."
+            ? "\(model.waitingEdits) waiting for upload · \(model.blockedEdits) blocked. " : ""
+        return summary + "Progress includes unfinished batches. The total grows with the shortlist. Only uploaded originals queue. Dot compares finished edits before any JPEG downloads."
     }
 
     @ViewBuilder private var transferStages: some View {
@@ -329,15 +335,15 @@ struct CameraImportView: View {
             meter("Upload previews", sample ? state.previewsSent : work.previews, sample ? state.previewTotal : work.frames, "arrow.up.circle.fill", "",
                   rate: dataRate(state.rates.previews), color: uploadColor)
         }
-        expandable("Shortlist", detail: "Dot compares previews across each card import. Only shortlisted RAWs upload.") {
+        expandable("Shortlist", detail: "Dot compares previews in each batch. Only shortlisted originals upload.") {
             meter("Shortlist", ranked, bursts, "server.rack", "bursts",
                   rate: countRate(state.rates.shortlists), color: serverColor)
         }
-        expandable("RAW uploads", detail: "\(state.rawUploadsInFlight) active · \(state.rawUploadsQueued) queued. Up to three RAWs upload at once. \(bytes(state.usage.rawUploaded)) sent of \(bytes(state.plannedRAWBytes)) planned.") {
-            row("RAW uploads", transferStatus(state.rawUploadsInFlight, state.rawUploadsQueued, rate: state.rates.raws),
+        expandable("Original uploads", detail: "\(state.rawUploadsInFlight) active · \(state.rawUploadsQueued) queued. Up to three originals upload at once. \(bytes(state.usage.rawUploaded)) sent of \(bytes(state.plannedRAWBytes)) planned.") {
+            row("Original uploads", transferStatus(state.rawUploadsInFlight, state.rawUploadsQueued, rate: state.rates.raws),
                 "arrow.up.circle.fill", color: uploadColor)
         }
-        expandable("RAW edits", detail: editDetail) {
+        expandable("Server edits", detail: editDetail) {
             VStack(alignment: .leading, spacing: 4) {
                 meter("Server edits", edited, edits, "server.rack", "edited",
                       empty: ranked < bursts ? "Awaiting shortlist" : nil,
@@ -348,7 +354,7 @@ struct CameraImportView: View {
                 }
             }
         }
-        expandable("JPEG downloads", detail: "\(state.jpegDownloadsInFlight) active · \(state.jpegDownloadsQueued) queued on this phone. Up to two at once. \(bytes(state.usage.downloaded)) received this run.") {
+        expandable("JPEG downloads", detail: "\(state.jpegDownloadsInFlight) active · \(state.jpegDownloadsQueued) queued on this phone. Unchanged stills use the local file. Up to two downloads at once. \(bytes(state.usage.downloaded)) received this run.") {
             let transferring = state.jpegDownloadsInFlight + state.jpegDownloadsQueued > 0
             let detail = transferring ? " · " + transferStatus(state.jpegDownloadsInFlight, state.jpegDownloadsQueued,
                                                                rate: state.rates.downloads) : ""
@@ -402,7 +408,7 @@ struct CameraImportView: View {
     }
 
     @ViewBuilder private var receipt: some View {
-        if let recent = model.lastReceipt {
+        if let recent = model.lastReceipt, recent.source != "Muffly Inbox" {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("Latest import").font(.headline)
@@ -431,7 +437,7 @@ struct CameraImportView: View {
             if !permission.isEmpty {
                 Text("\(permission.count) approved \(permission.count == 1 ? "edit" : "edits") awaiting Photos")
                     .font(.headline)
-                Text("Finished JPEGs are saved in Muffly until Photos access is available.")
+                Text("Finished picks are saved in Muffly until Photos access is available.")
                     .font(.caption).foregroundStyle(.secondary)
                 if permission.contains(where: { $0.issue.kind == .photos }) {
                     Button("Allow Photos") {
@@ -525,7 +531,7 @@ struct CameraImportView: View {
         if state.picked == 0 {
             return "No photos were selected from this import."
         }
-        return model.previewOnly ? "Sample only. No uploads or changes to Photos." : "Find your edited JPEGs in Photos under Recently Saved."
+        return model.previewOnly ? "Sample only. No uploads or changes to Photos." : "Find your copies in Photos → Library → Sort by Recently Added."
     }
 
     private var delayHint: String {

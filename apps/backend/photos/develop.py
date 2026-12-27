@@ -166,6 +166,21 @@ def render(folder, raw, name, settings, full=False):
 
 
 def develop(folder, raw, progress, direction=None):
+    phone = Path(raw).suffix in ('.jpg','.jpeg','.heic','.heif')
+    if phone and direction == {}:
+        # Dot compares a full-size JPEG. The phone saves the unchanged local
+        # file, preserving the supplied HEIF container, color and metadata.
+        progress('Preparing original comparison')
+        result = folder/'result.jpg'
+        if Path(raw).suffix in ('.jpg','.jpeg'):
+            shutil.copyfile(folder/raw,result)
+        else:
+            with timed('still_export', render_slot):
+                subprocess.run(sandbox(folder)+['convert','-limit','memory','256MiB','-limit','disk','768MiB',
+                    f'heic:{raw}[0]','-auto-orient','-quality','95',result.name],
+                    check=True,capture_output=True,timeout=120)
+        return result
+
     # A directed frame defaults to one export. An explicit delegation can
     # ask the local helper for one proof pass before Dot reviews the result.
     settings = (0.5,0) if direction is None else (direction.get('ev',0),direction.get('vibrance',0))
@@ -175,8 +190,13 @@ def develop(folder, raw, progress, direction=None):
         proof = f'proof-{step}.jpg'
         render(folder,raw,proof,settings)
         progress(f'Inspecting proof {step+1}')
+        if phone:
+            subprocess.run(sandbox(folder)+['convert',f'jpeg:{proof}[0]','-strip','inspection.jpg'],
+                check=True,capture_output=True,timeout=30)
+            proof = 'inspection.jpg'
+        source = 'photo' if phone else 'RAW'
         answer = decide(f'codex_proof_{step+1}',folder,[proof],
-            f'You are developing this RAW in darktable. The rendered proof uses {settings[0]} EV '
+            f'You are developing this {source} in darktable. The rendered proof uses {settings[0]} EV '
             f'and vibrance {settings[1]}. Choose ABSOLUTE exposure EV (-2 to 3) and vibrance (0 to 40) '
             + ('for a natural polished JPEG. Preserve highlights, skin tones, mood and detail. '
                'Keep both current values when satisfied.' if direction is None else

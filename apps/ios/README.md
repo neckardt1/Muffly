@@ -29,7 +29,16 @@ Pages publishes the association for `63J3699TPK.com.neckardt.Muffly`. Debug uses
 
 Test from Messages or Dot on a freshly installed signed build, first cold and then while running. Check the same URL on desktop. Opening a link from Safari on the same domain can stay in Safari by design.
 
-## First import
+## iPhone stills
+
+1. In Photos, create and pin **Muffly Inbox**. Add one group of disposable Personal Library stills. Leave the originals in place for the entire first trial.
+2. Sign in, open **Apps → Photos → Choose iPhone photos** and select that group. The system picker grants only the supplied files. Leave Muffly open during copying. A complete selection resumes from its manifest. Reselect only after an incomplete handoff. Each new selection is a separate batch.
+3. Check the queued count. Dot receives small previews first and requests individual full-size files (JPEG or HEIC/HEIF, up to 50 MiB each including metadata). Wi-Fi is the default. Transfers can continue in the background. Reopen after force quit or for pending saves. Allow notifications for a local alert when this phone processes the result.
+4. **Review suggestions** adds an unchanged copy of the supplied still or an edited JPEG via add-only access. Capture date and location are carried over when provided. Look for the new items via **Photos → Library → Sort by Recently Added**. Check each copy separately. The Inbox reminder distinguishes successful writes from pending, skipped and manually verified saves. **Keep originals** hides the reminder. It never edits the source album.
+
+The supplied still may lack original metadata, HDR, depth, Live motion or edit history. Recognizable Live Photos, video and RAW are excluded from this path. Keep Shared Library originals and paired media. Compare five separate stills with a known Camera Burst in separate selections. Count the delivered files in each. PhotoKit’s [includeAllBurstAssets](https://developer.apple.com/documentation/photos/phfetchoptions/includeallburstassets) applies to fetches and gives no guarantee about picker or Share results. Muffly cannot inspect album membership. Even equal counts cannot establish an exact match. Check each original manually before considering any deletion in Photos. Removing an item from an album leaves the library copy in place.
+
+## Camera import
 
 1. Sign in with an existing Neckardt Apps email and password. Signing in allows private preview and finalist uploads. The phone keeps the session in Keychain. Use the account button to sign out.
 2. On the Sony α7C, turn off **Ctrl w/ Smartphone** and **PC Remote**. Choose **Mass Storage** under **Setup → USB Connection**. Shoot RAW or RAW + JPEG. Use a USB-C data cable, power on the camera and unlock the iPhone.
@@ -44,7 +53,7 @@ On later imports, connect the camera and open Muffly in either order. With Camer
 
 ## What gets sent
 
-The [photo API](../backend/photos/README.md) handles selection and editing. The phone groups up to 20 ARW or DNG shots within three seconds, newest first. Undated shots stay separate. JPEG and HEIF companions can provide a preview. Standalone JPEGs and HEIFs are skipped.
+The [photo API](../backend/photos/README.md) handles selection and editing. The phone groups up to 20 shots within three seconds, newest first. Undated shots stay separate. On camera cards, JPEG and HEIF companions can provide a preview for ARW and DNG originals. Standalone card JPEGs and HEIFs are skipped.
 
 - The manifest contains an opaque job ID and ordered RAW formats. Filenames, folder paths and capture dates stay on the phone.
 - The phone creates upright JPEG previews up to 1024 pixels and 2 MiB using camera thumbnails, companions or embedded previews. Camera metadata is stripped. Without a usable preview, include the matching JPEG.

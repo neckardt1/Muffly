@@ -11,7 +11,7 @@ struct SuggestionReview: View {
         NavigationStack {
             List {
                 Text(model.input == .sample ? "Sample edits stay in Muffly." :
-                       "Tap to inspect. Keep saves the edit to Photos. Dismiss removes the local copy.")
+                       "Tap to inspect. Keep adds a copy to Photos. Dismiss removes only Muffly’s copy.")
                     .font(.subheadline).foregroundStyle(.secondary)
                 if let error = model.reviewError { Text(error).foregroundStyle(.orange) }
                 Section(model.suggestions.contains(where: \.highlighted) ? "Dot’s picks first" : "Highest scores first") {
@@ -25,7 +25,7 @@ struct SuggestionReview: View {
                                             .clipShape(RoundedRectangle(cornerRadius: 8))
                                     } else { Image(systemName: "photo.badge.exclamationmark") }
                                     VStack(alignment: .leading, spacing: 4) {
-                                        Text(item.frame.rating).font(.subheadline.bold())
+                                        Text(item.rating).font(.subheadline.bold())
                                         if item.highlighted { Label("Dot’s pick", systemImage: "star.fill").font(.caption) }
                                         if let winner = item.savedWinner {
                                             Label(winner.rankScore > item.frame.rankScore ? "Higher score saved" : "Saved winner available",
@@ -78,6 +78,9 @@ private struct PickActions: View {
     var body: some View {
         if item.edit == nil {
             Text(item.onPhone ? "Preview only · Keep uploads the RAW for editing" : "Preview only · Reconnect the card to edit")
+                .font(.caption).foregroundStyle(.secondary)
+        } else {
+            Text(item.originalCopy ? "Supplied still · Unchanged copy" : "Edited JPEG")
                 .font(.caption).foregroundStyle(.secondary)
         }
         if item.pending?.state == .writing {
@@ -144,7 +147,7 @@ private struct PickInspector: View {
                     .accessibilityHint("Pinch or double tap to zoom.")
                 VStack(spacing: 8) {
                     if comparison == nil {
-                        Text(item.shot.original.name + " · " + item.frame.rating).font(.subheadline)
+                        Text(item.shot.original.name + " · " + item.rating).font(.subheadline)
                     } else if let comparison {
                         Label("Saved to Photos · \(comparison.rankScore / 10).\(comparison.rankScore % 10)/10",
                               systemImage: "checkmark.circle").font(.subheadline)

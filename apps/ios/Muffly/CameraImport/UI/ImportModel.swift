@@ -42,6 +42,10 @@ final class ImportModel {
     }
     private(set) var issues: [PhotoIssue] = []
     private(set) var lastReceipt: ImportReceipt?
+    private(set) var inbox = [InboxReceipt]()
+    private(set) var inboxError: String?
+    private(set) var inboxProgress: String?
+    private var takingInbox = false
     private(set) var workingBytes: Int64 = 0
     private(set) var allowsCellularPhotos = false
     private(set) var changingPhotoNetwork = false
@@ -104,6 +108,11 @@ final class ImportModel {
     }
 
     func accountChanged(openCamera: Bool) {
+        PhoneInbox.setOwner(account.userID)
+        inbox = []
+        inboxError = nil
+        inboxProgress = nil
+        takingInbox = false
         cancelResume()
         networkChangeID = UUID()
         changingPhotoNetwork = false
@@ -176,6 +185,18 @@ final class ImportModel {
         restorePause()
         do {
             let db = try queue(owner)
+            if !takingInbox, testService == nil {
+                PhoneInbox.setOwner(owner)
+                takingInbox = true
+                do {
+                    if try await PhoneInbox.recover(db, group: PhoneInbox.group), owns(db) {
+                        if processing { consumer?.addedWork = true }
+                        if !stopped { PhotoBackground.schedule() }
+                    }
+                } catch { if owns(db) { inboxError = error.localizedDescription } }
+                guard owns(db) else { return }
+                takingInbox = false
+            }
             // An upgrade may reconnect tasks queued by an older version that
             // allowed cellular. Cancel only those requests, not safe existing work.
             if !allowsCellularPhotos && testService == nil {
@@ -394,6 +415,7 @@ final class ImportModel {
             let items = try await history.suggestions()
             let failed = try await history.issues()
             let receipt = try await history.lastReceipt()
+            let batches = try await history.inboxReceipts()
             let bytes = storage ? await history.workingBytes() : workingBytes
             let current = try await history.workload()
             guard id == runID else { return }
@@ -403,6 +425,20 @@ final class ImportModel {
                 !($0.issue.kind == .interrupted && processing && progress.stage == .saving && progress.jobID == $0.id)
             }
             lastReceipt = receipt
+            inbox = batches
+            if testService == nil, account.userID == history.owner {
+                for batch in batches where batch.processed && !batch.notified {
+                    let settings = await UNUserNotificationCenter.current().notificationSettings()
+                    guard [.authorized, .provisional, .ephemeral].contains(settings.authorizationStatus),
+                          owns(history), try await history.takeInboxAlert(batch.id) else { continue }
+                    do {
+                        try await PushDevice.shared.inboxReady(batch, for: history.owner, account: account)
+                    } catch {
+                        try await history.retryInboxAlert(batch.id)
+                    }
+                }
+                guard id == runID else { return }
+            }
             workingBytes = bytes
             if !copying {
                 let queued = try await history.pending()
@@ -501,7 +537,8 @@ final class ImportModel {
         let keep = request.choice == .keep
         do {
             if keep && !verified {
-                try await PhotoProcessor().validateJPEG(edit)
+                if item.originalCopy { try await PhotoProcessor().validateSupplied(edit, original: item.shot.original) }
+                else { try await PhotoProcessor().validateJPEG(edit) }
                 guard owns(db) else { return }
                 if !previewOnly {
                     try await library.prepare()
@@ -509,7 +546,7 @@ final class ImportModel {
                     try await db.markWriting(item.id, writing: true)
                     do {
                         guard owns(db) else { throw CancellationError() }
-                        try await library.save(edit, capturedAt: item.shot.date)
+                        try await library.save(edit, shot: item.shot)
                     } catch {
                         try await db.markWriting(item.id, writing: false)
                         throw error
@@ -590,6 +627,7 @@ final class ImportModel {
                 let pending = try await db.pendingReviews()
                 guard owns(db) else { return }
                 reviewsPending = !pending.isEmpty
+                if !inbox.isEmpty { await refreshSuggestions(runID) }
                 if reviewsPending && testService == nil { PhotoBackground.schedule() }
             } catch {
                 if owns(db) { reviewError = error.localizedDescription }
@@ -727,7 +765,7 @@ final class ImportModel {
     func start(_ input: Input, restored: Bool = false, recovery: CameraImport.Recovery? = nil) {
         guard !isStopping, !copying else { return }
         if input == .sample || self.input == .sample {
-            guard !processing, !deciding else { return }
+            guard !processing, !deciding, !takingInbox else { return }
             cancelResume()
             stopReader()
             if let sampleService {
@@ -881,7 +919,7 @@ final class ImportModel {
     }
 
     private func updateIdleTimer() {
-        UIApplication.shared.isIdleTimerDisabled = copying ||
+        UIApplication.shared.isIdleTimerDisabled = copying || inboxProgress != nil ||
             (processing && !progress.canBackground && ![.finished, .offline].contains(progress.stage))
     }
 
@@ -990,5 +1028,66 @@ final class ImportModel {
         if input != .sample && testService == nil { PhotoBackground.cancel() }
         activity.record("Pause requested")
         task?.cancel()
+    }
+}
+
+extension ImportModel {
+    func acceptStills(owner: UUID, count: Int,
+                      copyItem: @MainActor (_ index: Int, _ directory: URL) async throws -> URL) async {
+        guard owner == (testService?.userID ?? account.userID), input != .sample, count > 0 else { return }
+        guard !takingInbox else { inboxError = "Another selection is still copying. Try again when it finishes."; return }
+        takingInbox = true
+        inboxError = nil
+        let token = UUID()
+        inboxProgress = "Copying 0 of \(count)"
+        updateIdleTimer()
+        defer {
+            if (testService?.userID ?? account.userID) == owner {
+                inboxProgress = nil
+                takingInbox = false
+                updateIdleTimer()
+            }
+        }
+        var stored = false
+        do {
+            let db = try queue(owner)
+            var batch = PhoneBatch(id: token, owner: owner, expected: count, created: Date().timeIntervalSince1970, files: [])
+            try await db.beginInbox(batch)
+            let folder = db.phoneDirectory(token)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            for index in 0..<count {
+                try Task.checkCancellation()
+                guard owns(db) else { return }
+                let url = try await copyItem(index, folder)
+                guard owns(db) else { return }
+                batch.files.append(url.lastPathComponent)
+                inboxProgress = "Copying \(index + 1) of \(count)"
+            }
+            // The manifest is a commit marker. Partial picker selections never
+            // reach Dot. A complete manifest can finish preparation on relaunch.
+            try batch.save(in: folder)
+            stored = true
+            inboxProgress = "Preparing \(count) stills"
+            try await PhoneInbox.prepare(batch, in: db)
+            guard owns(db) else { return }
+            if !stopped {
+                if testService == nil { PhotoBackground.schedule() }
+                if processing { consumer?.addedWork = true }
+                else if !changingPhotoNetwork && error == nil { drain() }
+            }
+        } catch {
+            guard (testService?.userID ?? account.userID) == owner else { return }
+            inboxError = stored ? "Selection stored. Reopen to retry preparation. " + error.localizedDescription :
+                "Nothing queued from this selection. " + error.localizedDescription
+        }
+        await refreshSuggestions(runID, storage: true)
+    }
+
+    func keepOriginals(_ id: UUID) async {
+        guard let history, owns(history), !takingInbox else { return }
+        do {
+            try await history.keepOriginals(id)
+            if owns(history) { inboxError = nil; await refreshSuggestions(runID, storage: true) }
+        } catch { if owns(history) { inboxError = error.localizedDescription } }
     }
 }

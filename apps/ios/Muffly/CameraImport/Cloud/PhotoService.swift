@@ -174,6 +174,7 @@ struct PhotoStatus: Codable, Sendable {
     let edition: Int?
     let waiting: String?
     let choice: ReviewChoice?
+    var original_copy: Bool?
 
     init(stage: Stage, pick: Int? = nil, missing: [Int] = [], raw: String? = nil,
          result: String? = nil, detail: String? = nil, choices: [PhotoChoice]? = nil,
@@ -209,8 +210,8 @@ enum PhotoServiceError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .invalidResponse: "The photo service returned an unexpected response. Try again."
-        case .invalidPreview: "Each burst needs 1–20 RAW frames with JPEG previews up to 2 MB each."
-        case .invalidRAW: "Select an ARW or DNG file up to 50 MB."
+        case .invalidPreview: "Each burst needs 1–20 frames with JPEG previews up to 2 MB each."
+        case .invalidRAW: "Select a supported original up to 50 MiB."
         case .transferSettled: "A previous transfer has finished. Checking its result."
         case .http(401), .http(403): "Sign in again with the account that started this import."
         case .http(409): "The photo may already be uploaded. Checking the job again."
@@ -263,7 +264,7 @@ final class SupabasePhotoService: PhotoService {
 
     func beginBatch(job: UUID, formats: [String], batch: UUID, part: PhotoBatchPart) async throws -> PhotoStatus {
         guard (0..<part.count).contains(part.index), (1...20).contains(formats.count),
-              formats.allSatisfy({ $0 == "arw" || $0 == "dng" }) else { throw PhotoServiceError.invalidPreview }
+              formats.allSatisfy(CameraFile.supportedExtensions.contains) else { throw PhotoServiceError.invalidPreview }
         return try await rpc("begin_directed", job: job, parameters: [
             "p_formats": formats, "p_batch": batch.uuidString.lowercased(), "p_part": part.index, "p_count": part.count])
     }
@@ -382,7 +383,7 @@ final class SupabasePhotoService: PhotoService {
         let parts = path.split(separator: "/", maxSplits: 2, omittingEmptySubsequences: false)
         guard parts.count == 3, parts[0] == owner,
               let job = UUID(uuidString: String(parts[1])), parts[1] == job.uuidString.lowercased(),
-              raw ? parts[2].wholeMatch(of: #/raw/(?:[0-9]|1[0-9])\.(?:arw|dng)/#) != nil : parts[2].wholeMatch(of: #/result(?:-[1-9][0-9]*)?\.jpg/#) != nil
+              raw ? parts[2].wholeMatch(of: #/raw/(?:[0-9]|1[0-9])\.(?:arw|dng|jpg|jpeg|heic|heif)/#) != nil : parts[2].wholeMatch(of: #/result(?:-[1-9][0-9]*)?\.jpg/#) != nil
         else { throw PhotoServiceError.invalidResponse }
     }
 

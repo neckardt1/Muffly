@@ -415,7 +415,7 @@ with tempfile.TemporaryDirectory() as folder:
     assert.equal(await claim(),undefined);
     assert.equal(await nextBatch(),undefined);
   });
-  await t.test("Dot inspects the exact batch twice, can re-edit, and receives real owner-scoped outcomes",async()=>{
+  await t.test("Dot inspects the exact batch twice, can re-edit, and receives real owner-scoped outcomes",async suite=>{
     const batchSQL = await readFile(new URL("../photos/batch.sql",import.meta.url),"utf8");
     const next = async ()=>(await db.query(batchSQL)).rows[0]?.json_build_object;
     const python = (code,data)=>execFileSync("python3",["-B","-c",code],
@@ -507,20 +507,32 @@ def db(sql):
     print(sql+';')
     return '1'
 uploads=[]
+phone=job['raw'].endswith(('.jpg','.jpeg','.heic','.heif'))
+unchanged=phone and not job['direction']
 def storage(job,path,method='GET',data=None):
-    if method=='POST': uploads.append(path)
+    if method=='POST':
+        if path==job['result'] and unchanged:
+            assert data==(b'input' if job['raw'].endswith(('.jpg','.jpeg')) else b'full comparison')
+        uploads.append(path)
     return b'input'
 def render(folder,raw,name,settings,full=False):
+    assert not unchanged and (folder/raw).read_bytes()==b'input'
     if full:
         d=job['direction']
         assert settings==((1,5) if d.get('delegate') else (d.get('ev',0),d.get('vibrance',0)))
     (folder/name).write_bytes(b'synthetic output')
 def ask(folder,pictures,prompt,*args):
     assert job['direction']['delegate'] in prompt
+    if phone: assert pictures==['inspection.jpg']
     return dict(ev=1,vibrance=5)
 worker.db,worker.storage,develop.render,develop.ask=db,storage,render,ask
-worker.sandbox=lambda folder:[folder]
+worker.sandbox=develop.sandbox=lambda folder:[folder]
 def convert(args,**kwargs):
+    if args[-1]=='result.jpg':
+        assert unchanged and '-auto-orient' in args and '-thumbnail' not in args
+        assert 'heic:'+Path(job['raw']).name+'[0]' in args
+        (args[0]/args[-1]).write_bytes(b'full comparison')
+        return
     assert '-strip' in args
     (args[0]/args[-1]).write_bytes(b'synthetic preview')
 worker.subprocess.run=convert
@@ -538,6 +550,7 @@ with tempfile.TemporaryDirectory() as tmp:
       for(const choice of result.choices){
         id=parent;
         const child=await rpc(a,"keep",choice.pick);
+        assert.equal(child.original_copy,false);
         id=choice.job;
         frames.push(id);
         await put(a,child.raw.split(id+"/")[1]);
@@ -579,7 +592,7 @@ with tempfile.TemporaryDirectory() as tmp:
     const reviews=async (user,owner=user)=>(await run(user,"select public.photo_reviews($1,$2) result",[owner,card]))[0].result;
     assert.deepEqual(await reviews(a,b),[]);
     assert.deepEqual(await reviews(b),[]);
-    assert.deepEqual(await reviews(a),[{job:frames[2],batch:card,frame:4,choice:null,score:8.4,edition:1,status:"available"}]);
+    assert.deepEqual(await reviews(a),[{job:frames[2],batch:card,frame:4,choice:null,score:8.4,edition:1,status:"available",original_copy:false}]);
     id=frames[0]; assert.equal((await rpc(a,"status")).stage,"rejected");
     id=frames[1]; assert.equal((await rpc(a,"status")).verdict.decision,"save");
     await rpc(a,"action","saved");
@@ -640,6 +653,77 @@ with tempfile.TemporaryDirectory() as tmp:
     assert.equal((await db.query("select count(*)::int n from muffly_private.work where reference=$1 and kind='photo.receipts.complete'",[recovery])).rows[0].n,1);
     assert.ok((await db.query("select completed_at from photos.batches where id=$1",[recovery])).rows[0].completed_at);
     await cleanJob(); await cleanJob();
+
+    await suite.test("phone stills keep exact supplied bytes unless Dot requests an edit",async()=>{
+      id=randomUUID();
+      const phone=randomUUID(), parent=id, stills=["heic","jpeg","heif","jpg"];
+      await assert.rejects(rpc(a,"begin",["heic"]),/Expected/);
+      await assert.rejects(rpc(a,"begin_batch",stills,phone,0,1),/Expected/);
+      for(const bad of [["mov"],["../x.jpg"],["HEIC"],["arw","jpg"],Array(21).fill("jpg"),[]])
+        await assert.rejects(rpc(a,"begin_directed",bad,phone,0,2));
+      const part=()=>rpc(a,"begin_directed",stills,phone,0,2);
+      assert.deepEqual((await part()).missing.sort(),[0,1,2,3]);
+      await put(a,"preview/0.jpg");
+      assert.deepEqual((await part()).missing.sort(),[1,2,3]);
+      await assert.rejects(rpc(a,"begin_directed",["jpg"],phone,0,2),/changed/);
+      for (const index of [1,2,3]) await put(a,"preview/"+index+".jpg");
+      await assert.rejects(put(a,"raw/0.heic"),/row-level/);
+      id=randomUUID();
+      await assert.rejects(rpc(a,"begin_directed",["arw"],phone,1,2),/source changed/);
+      await rpc(a,"begin_directed",["jpg"],phone,1,2);
+      await put(a,"preview/0.jpg");
+      const previews=await next();
+      await handoff(previews);
+      const picks=[{frame:1},{frame:2},{frame:3,ev:0.4},{frame:4,delegate:"Lift shadows"}];
+      await direct(previews,"select",picks);
+      await direct(previews,"select",picks);
+      assert.equal((await rpc(a,"status")).stage,"rejected","the fifth original stays local");
+      await cleanJob(); await cleanJob();
+      id=parent;
+      const choices=(await rpc(a,"status")).choices;
+      assert.equal(choices.length,4);
+      for (const choice of choices) {
+        id=parent;
+        const child=await rpc(a,"keep",choice.pick);
+        id=choice.job;
+        assert.equal(child.original_copy,choice.pick<2);
+        const raw="raw/0."+stills[choice.pick];
+        assert.equal(child.raw,a+"/"+id+"/"+raw);
+        await assert.rejects(put(b,raw),/row-level/);
+        await assert.rejects(put(a,"raw/0.dng"),/row-level/);
+        await put(a,raw);
+        assert.equal((await rpc(a,"status")).raw,null);
+        await render(await claim());
+      }
+      const first=await next();
+      await handoff(first);
+      await direct(first,"reedit",[{frame:2,ev:0},{frame:3}]);
+      for(let i=0;i<2;i++) await render(await claim(),1);
+      const comparison=await next();
+      await handoff(comparison);
+      await direct(comparison,"final",[
+        {frame:1,decision:"save",score_tenths:90},{frame:2,decision:"review",score_tenths:85},
+        {frame:3,decision:"review",score_tenths:83}]);
+      const review=async user=>(await run(user,"select public.photo_reviews($1,$2) r",[a,phone]))[0].r;
+      assert.deepEqual(await review(b),[]);
+      assert.deepEqual((await review(a)).map(r=>[r.frame,r.original_copy,r.edition]),[[2,false,1],[3,true,1]]);
+      for(const {job,pick} of choices) {
+        id=job;
+        const result=await rpc(a,"status");
+        await assert.rejects(rpc(b,"status"),/unavailable/);
+        if(pick===3) { assert.equal(result.stage,"rejected"); continue; }
+        assert.equal(result.original_copy,pick!==1);
+        if(pick>0) {
+          await rpc(a,"action","available");
+          await assert.rejects(rpc(a,"action","saved"),/match/);
+          await run(a,"select public.photo_choice($1,$2,'keep',$3)",[a,id,phone]);
+        }
+        assert.equal((await rpc(a,"action","saved")).stage,"saved");
+        assert.equal((await rpc(a,"action","saved")).stage,"saved");
+      }
+      assert.equal((await db.query("select count(*)::int n from photos.jobs where owner_id=$1 and batch_id=$2 and receipt='saved'",[a,phone])).rows[0].n,3);
+      for(let i=0;i<4;i++) await cleanJob();
+    });
 
     // Skipping the final live part during a handoff closes even the work record.
     const skipped=randomUUID();

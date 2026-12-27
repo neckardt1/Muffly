@@ -85,9 +85,10 @@ def process(job, folder):
             dest = job.get('result') or prefix+'result.jpg'
             objects = paths()
             if dest not in objects:
-                progress('Reading RAW')
                 raw = Path(job['raw']).name
-                download_file(job['raw'], folder/raw, 'raw_download')
+                camera_raw = Path(raw).suffix in ('.arw','.dng')
+                progress('Reading RAW' if camera_raw else 'Reading full-size still')
+                download_file(job['raw'], folder/raw, 'raw_download' if camera_raw else 'still_download')
                 jpeg = (develop(folder,raw,progress) if job.get('direction') is None else
                         develop(folder,raw,progress,job['direction']))
                 progress('Uploading JPEG')
