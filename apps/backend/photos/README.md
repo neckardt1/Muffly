@@ -4,6 +4,19 @@ Use the existing Supabase project, publishable key and the user's signed-in pass
 Each newly discovered card import has a private editorial ID. Keep the ordered local shot IDs, original
 capture dates and a lowercase UUID on the phone. Send no names, paths or EXIF in the manifest.
 
+## Optional video suggestions
+
+**Ask Dot** creates one `muffly.work.ready` item of kind `video.previews.ready`. Use the verified work owner and its batch UUID reference. Only the trusted operator can read the contact sheets and reply. Fetch privately, keeping image data out of logs. The frames run left to right, top to bottom in up to four columns. Each clip has a base64 JPEG, frame times (`samples_ms`), duration in milliseconds, dimensions, frame rate and codec. No movies, audio, paths or original filenames are sent.
+
+```sql
+select clips from muffly_private.video_reviews
+where owner_id = $1 and batch = $2 and clips is not null;
+
+select muffly_private.video_suggest($1, $2, $3::jsonb);
+```
+
+Pass an array such as `[{"clip":2,"start_ms":1200,"end_ms":3700,"note":"The camera settles here."}]`. Clip numbers start at one. Use at most one in-bounds range per clip, with an exclusive end and a note of up to 240 characters. An empty array is valid. The phone leaves the selection to the user. Replying resolves the work and clears the JPEGs. The same reply can be retried. Withdrawing or finishing clears both images and suggestions, and a late upload cannot reopen a closed batch.
+
 ## Batch curation
 
 New imports use `photo_begin_directed` with a job UUID, formats, a stable import UUID,

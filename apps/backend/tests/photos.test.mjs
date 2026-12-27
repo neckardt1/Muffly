@@ -735,6 +735,46 @@ with tempfile.TemporaryDirectory() as tmp:
     await assert.rejects(direct(cancel,"select",[{frame:1}]),/unavailable/);
     assert.equal(await next(),undefined);
   });
+  await t.test("video storyboards wake Dot once, accept trims and never reopen after close", async () => {
+    const batch=randomUUID(), other=randomUUID();
+    const submit=async(user,owner,key,clips=null,close=false)=>(await run(user,
+      "select public.video_review($1,$2,$3,$4) as state",[owner,key,clips && JSON.stringify(clips),close]))[0].state;
+    const suggest=(user,notes)=>db.query("select muffly_private.video_suggest($1,$2,$3)",[user,batch,JSON.stringify(notes)]);
+    const clips=[1,2].map(clip=>({clip,duration_ms:6100,width:1920,height:1080,codec:"H.264",fps:30,
+      samples_ms:[500,2000,4200],jpeg:"/9j/AAAA"}));
+    const notes=[{clip:2,start_ms:290,end_ms:4500,note:"Camera settles here"}];
+    const waiting=async()=>Number((await db.query(
+      "select count(*) n from muffly_private.work where owner_id=$1 and kind='video.previews.ready' and reference=$2 and resolved_at is null",
+      [a,batch])).rows[0].n);
+    await assert.rejects(submit(b,a,batch,clips));
+    await assert.rejects(submit(a,a,batch,[{...clips[0],samples_ms:[-1]}]));
+    await assert.rejects(submit(a,a,batch,[{...clips[0],path:"not allowed"}]));
+    await assert.rejects(submit(a,a,batch,[{...clips[0],jpeg:"/9j/"+"x".repeat(200000)}]));
+    assert.equal((await submit(a,a,batch,clips)).stage,"waiting");
+    assert.equal((await submit(a,a,batch,clips)).stage,"waiting");
+    assert.equal((await submit(b,b,batch)).stage,"new");
+    assert.equal((await submit(a,a,other)).stage,"new");
+    await assert.rejects(submit(a,a,batch,clips.slice(0,1)));
+    await assert.rejects(run(a,"select * from muffly_private.video_reviews",[]));
+    await assert.rejects(run(a,"select muffly_private.video_suggest($1,$2,$3)",[a,batch,JSON.stringify(notes)]));
+    await assert.rejects(suggest(b,notes));
+    for(const bad of [{clip:3},{start_ms:-1},{end_ms:6200},{end_ms:290},{clip:"2"},{note:""}])
+      await assert.rejects(suggest(a,[{...notes[0],...bad}]));
+    await assert.rejects(suggest(a,[notes[0],notes[0]]));
+    assert.equal(await waiting(),1);
+    await suggest(a,notes);
+    await suggest(a,notes);
+    assert.equal(await waiting(),0);
+    assert.deepEqual(await submit(a,a,batch,clips),{stage:"ready",suggestions:notes});
+    assert.equal((await db.query("select clips from muffly_private.video_reviews where batch=$1",[batch])).rows[0].clips,null);
+    assert.equal((await submit(a,a,batch,null,true)).stage,"closed");
+    assert.equal((await submit(a,a,batch,clips)).stage,"closed");
+    assert.equal((await submit(a,a,other,null,true)).stage,"closed");
+    assert.equal((await submit(a,a,other,clips)).stage,"closed");
+    await assert.rejects(suggest(a,notes));
+    assert.equal(await waiting(),0);
+  });
+
 });
 
 test("reject malformed Codex choices before writing a ranking", () => {
