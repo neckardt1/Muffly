@@ -49,8 +49,19 @@ current status without repeating the work. Conflicting retries fail.
 - `--apply reedit` accepts the same shape for any subset of rendered frames. It reuses
   the uploaded originals and creates a fresh catalog for inspection.
 - `--apply final` accepts e.g. `[{"frame":1,"decision":"save","score_tenths":87},{"frame":4,"decision":"review","score_tenths":84}]`.
-  Omitted frames are rejected. Only the operator decides, independent of the score.
+  Omitted frames are rejected. The operator nominates keepers. At publication each
+  burst can auto-save its highest-scored 'save' at or above the batch minimum
+  (default 9.0, earlier frame breaks a tie). Other nominated keepers join review.
+  A high review score never promotes a frame. A zero minimum means review everything.
+  The phone freezes this setting before upload. Existing batches keep their policy.
   `--highlight 4` can still emphasize an undecided alternative.
+
+Reprocessing starts a fresh directed batch in review mode unless explicitly changed.
+The local import index stores source identities and save times. It contains no Photos
+asset identifiers. Older imports may have counts only. Use the original card and same
+connection method to select previously seen RAWs, or explicitly supply the original
+iPhone stills again. The picker can deliver edited versions. Keep the source and
+check the new copies in Photos before any manual cleanup.
 
 For `original_copy: true` in `photo_status`, the importing phone saves a separate copy
 of the exact staged still. The server JPEG is for comparison. An explicit edit uses

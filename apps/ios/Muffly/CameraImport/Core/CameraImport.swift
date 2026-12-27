@@ -143,6 +143,7 @@ final class CameraImport {
     var refreshReview: (() async -> Void)?
     var requestedReview: (() -> Void)?
     var copiedWork: (() -> Void)?
+    var savePolicy: (() -> PhotoSavePolicy)?
     private let processor = PhotoProcessor()
     private let service: PhotoService
     private let destination: (any PhotoDestination)?
@@ -186,8 +187,10 @@ final class CameraImport {
 
     /// Passing no source drains work that can finish without the camera, including pending receipts.
     func run(source: CameraSource?, copyOnly: Bool = false, recovery: Recovery? = nil, recoveryJob: UUID? = nil,
+             reprocess: Set<String>? = nil,
              update: @escaping (ImportProgress) -> Void) async throws -> ImportProgress {
         guard service.userID == history.owner else { throw PhotoServiceError.invalidResponse }
+        if reprocess != nil && (!copyOnly || source == nil) { throw PhotoServiceError.invalidResponse }
         self.update = update
         self.source = source
         state = ImportProgress()
@@ -269,8 +272,16 @@ final class CameraImport {
             state.rawFiles = catalog.files.count(where: \.isRAW)
             announce(.preparing)
             let snapshot = try await history.catalogState()
-            let files = await Self.prepare(catalog.files, known: snapshot.known)
-            if copyOnly {
+            if let reprocess {
+                try await history.validateReprocess(reprocess)
+            }
+            let files = await Self.prepare(catalog.files, known: snapshot.known, reprocess: reprocess)
+            if let reprocess {
+                let found = files.jobs.flatMap { $0.shots.map(\.original.id) }
+                guard found.count == reprocess.count, Set(found) == reprocess else {
+                    throw ImportFailure.worker("Couldn’t match every selected RAW. Reconnect the original card using the same USB or Files method, or choose fewer shots. No new batch started.")
+                }
+            } else if copyOnly {
                 jobs = snapshot.interrupted.filter { !files.ids.isDisjoint(with: $0.ids) }
             }
             available = files.ids
@@ -282,12 +293,14 @@ final class CameraImport {
                 // Reconnected parts keep their own original import. Only new shots
                 // from this scan join the new editorial batch.
                 let batch = UUID()
+                let cutoff = (savePolicy?() ?? (reprocess == nil ? PhotoSavePolicy() : .reviewFirst)).cutoff
                 let firstNew = jobs.count - files.jobs.count
                 for i in jobs.indices {
                     jobs[i].copying = true
                     if i >= firstNew {
                         jobs[i].batch = batch
-                        jobs[i].part = PhotoBatchPart(index: i - firstNew, count: files.jobs.count)
+                        jobs[i].part = PhotoBatchPart(index: i - firstNew, count: files.jobs.count,
+                                                     autoSaveTenths: cutoff)
                     }
                 }
                 try await history.enqueue(jobs, source: catalog.name)
@@ -729,10 +742,11 @@ final class CameraImport {
         }
     }
 
-    private nonisolated static func prepare(_ files: [CameraFile], known: Set<String>) async
+    private nonisolated static func prepare(_ files: [CameraFile], known: Set<String>, reprocess: Set<String>?) async
         -> (jobs: [PhotoJob], known: Int, ids: Set<String>) {
-        let selection = Shot.selection(files, excluding: known)
-        return (Shot.bursts(selection.shots).map { PhotoJob(shots: $0) }, selection.known, Set(files.map(\.id)))
+        let selection = Shot.selection(files, excluding: reprocess == nil ? known : [])
+        let shots = reprocess.map { ids in selection.shots.filter { ids.contains($0.original.id) } } ?? selection.shots
+        return (Shot.bursts(shots).map { PhotoJob(shots: $0) }, selection.known, Set(files.map(\.id)))
     }
 
     private func checkSpace(_ jobs: [PhotoJob]) async throws {
@@ -998,6 +1012,10 @@ final class CameraImport {
                     if job.shortlisted {
                         guard let verdict = status.verdict, (1...10).contains(verdict.score), verdict.decision != .reject
                         else { throw PhotoServiceError.invalidResponse }
+                        if verdict.decision == .save, let cutoff = job.selection?.autoSaveTenths,
+                           cutoff == 0 || verdict.rankScore < cutoff {
+                            throw PhotoServiceError.invalidResponse
+                        }
                     } else if status.verdict != nil { throw PhotoServiceError.invalidResponse }
                     if picked.original.isPhoneStill {
                         guard job.directed == true, let unchanged = status.original_copy else {
@@ -1149,6 +1167,7 @@ final class CameraImport {
         }
         // Checkpoint immediately, even if Stop was tapped while PhotoKit was writing.
         delivered.saved = true
+        delivered.savedAt = Date()
         state.picked += 1
         if let thumbnail, state.previews.count < 12 { state.previews.append(PickPreview(data: thumbnail, selection: state.selected)) }
         announce(.recording, file)

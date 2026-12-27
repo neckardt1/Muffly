@@ -6,6 +6,7 @@ struct RankedFrame: Codable, Sendable {
     let rank: Int
     let choice: PhotoChoice
     var verdict: EditVerdict?
+    var autoSaveTenths: Int?
     var rankScore: Int { verdict?.rankScore ?? (choice.score ?? 0) * 10 }
 }
 
@@ -112,12 +113,55 @@ struct ImportReceipt: Sendable {
     let pending: Int
 }
 
+struct PreviousRAW: Identifiable, Sendable {
+    let id: String
+    let name: String
+    let date: Date?
+    var usesFiles: Bool { id.hasPrefix("folder|") }
+
+    // Older installs retained these opaque source identities without batch membership.
+    init?(_ id: String) {
+        let fields = id.components(separatedBy: "|")
+        guard (id.hasPrefix("usb|") && fields.count >= 6) || (id.hasPrefix("folder|") && fields.count >= 4)
+        else { return nil }
+        let name = (fields[fields.count - 3] as NSString).lastPathComponent
+        guard CameraFile.rawExtensions.contains((name as NSString).pathExtension.lowercased()) else { return nil }
+        self.id = id
+        self.name = name
+        let seconds = Double(fields.last ?? "") ?? 0
+        date = seconds.isFinite && seconds > 0 ? Date(timeIntervalSince1970: seconds) : nil
+    }
+}
+
+struct PastImport: Identifiable, Sendable {
+    struct Output: Identifiable, Sendable {
+        let id: String
+        let name: String
+        let captured: Date?
+        let saved: Date
+    }
+    let id: UUID
+    let source: String
+    let started: Date
+    let phone: Bool
+    let count: Int
+    let saved: Int
+    var rawIDs = Set<String>()
+    var outputs = [Output]()
+}
+
+struct ImportArchive: Sendable {
+    var batches: [PastImport] = []
+    var raws: [PreviousRAW] = []
+}
+
 /// Preserve frame order even if a reconnect returns the catalog in a different order.
 struct PhotoJob: Codable, Sendable {
     var id = UUID()
     let shots: [Shot]
     var started = false
     var saved = false
+    var savedAt: Date?
     var verified: Bool?
     var selection: RankedFrame? = nil
     // A partially copied batch survives a crash, but cannot be submitted.
@@ -179,6 +223,8 @@ actor ImportHistory {
                        json_extract(CAST(manifest AS TEXT),'$.selection.verdict') IS NOT NULL OR
                        json_extract(CAST(manifest AS TEXT),'$.candidate') IS NOT NULL) delivered FROM pending);
             CREATE TABLE IF NOT EXISTS import_batches (id TEXT PRIMARY KEY, started REAL NOT NULL, source TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS import_files (batch TEXT, id TEXT, name TEXT NOT NULL, captured REAL,
+                saved REAL, PRIMARY KEY(batch,id));
             CREATE TABLE IF NOT EXISTS phone_inbox (
                 id TEXT PRIMARY KEY, created REAL NOT NULL, expected INTEGER NOT NULL,
                 queued INTEGER DEFAULT 0, muted INTEGER DEFAULT 0, notified INTEGER DEFAULT 0, shared INTEGER DEFAULT 0
@@ -206,6 +252,49 @@ actor ImportHistory {
 
     func pending() throws -> [PhotoJob] {
         try jobs("SELECT manifest FROM pending ORDER BY rowid").sorted { $0.priority < $1.priority }
+    }
+
+    private func completedIDs() throws -> Set<String> {
+        try processed().subtracting(pending().flatMap(\.ids))
+    }
+
+    func validateReprocess(_ ids: Set<String>) throws {
+        guard !ids.isEmpty, try ids.isSubset(of: completedIDs()) else {
+            throw ImportFailure.worker("Choose previously processed RAWs from this account. Finish pending copies or edits first.")
+        }
+    }
+
+    func archive() throws -> ImportArchive {
+        let ids = try completedIDs()
+        var archive = ImportArchive()
+        archive.raws = ids.compactMap(PreviousRAW.init).sorted {
+            if $0.date == $1.date { return $0.id < $1.id }
+            return ($0.date ?? .distantPast) > ($1.date ?? .distantPast)
+        }
+        try query("""
+            SELECT b.id, b.source, b.started, p.id IS NOT NULL,
+                   sum(CASE WHEN f.kind='planned' THEN f.count ELSE 0 END),
+                   sum(CASE f.kind WHEN 'saved' THEN f.count WHEN 'verified' THEN -f.count ELSE 0 END)
+            FROM import_batches b JOIN import_facts f ON f.batch=b.id
+            LEFT JOIN phone_inbox p ON p.id=b.id GROUP BY b.id ORDER BY b.started DESC
+            """) { row in
+            guard let id = UUID(uuidString: String(cString: sqlite3_column_text(row, 0))) else { return }
+            archive.batches.append(PastImport(id: id, source: String(cString: sqlite3_column_text(row, 1)),
+                started: Date(timeIntervalSince1970: sqlite3_column_double(row, 2)), phone: sqlite3_column_int(row, 3) != 0,
+                count: Int(sqlite3_column_int64(row, 4)), saved: Int(sqlite3_column_int64(row, 5))))
+        }
+        let index = Dictionary(uniqueKeysWithValues: archive.batches.enumerated().map { ($0.element.id.uuidString, $0.offset) })
+        try query("SELECT batch,id,name,captured,saved FROM import_files ORDER BY saved DESC") { row in
+            guard let i = index[String(cString: sqlite3_column_text(row, 0))] else { return }
+            let id = String(cString: sqlite3_column_text(row, 1))
+            if ids.contains(id), PreviousRAW(id) != nil { archive.batches[i].rawIDs.insert(id) }
+            if sqlite3_column_type(row, 4) != SQLITE_NULL {
+                archive.batches[i].outputs.append(PastImport.Output(id: id, name: String(cString: sqlite3_column_text(row, 2)),
+                    captured: sqlite3_column_type(row, 3) == SQLITE_NULL ? nil : Date(timeIntervalSince1970: sqlite3_column_double(row, 3)),
+                    saved: Date(timeIntervalSince1970: sqlite3_column_double(row, 4))))
+            }
+        }
+        return archive
     }
 
     // Take one snapshot after catalog discovery. A pending job may have
@@ -362,6 +451,11 @@ actor ImportHistory {
                     try query("INSERT OR IGNORE INTO import_batches VALUES (?, ?, ?)",
                               [batch.uuidString, String(Date().timeIntervalSince1970), source])
                     try fact(job, kind: "planned", count: job.shots.count)
+                    for shot in job.shots {
+                        try query("INSERT OR IGNORE INTO import_files(batch,id,name,captured) VALUES (?,?,?,nullif(?,''))",
+                                  [batch.uuidString, shot.original.id, shot.original.name,
+                                   shot.date.map { String($0.timeIntervalSince1970) } ?? ""])
+                    }
                 }
                 if copied && job.selection == nil { try fact(job, kind: "copied", count: job.shots.count) }
             }
@@ -476,6 +570,10 @@ actor ImportHistory {
         try fact(job, kind: "saved", count: 1)
         if verified { try fact(job, kind: "verified", count: 1) }
         else if job.originalCopy == true { try fact(job, kind: "unchanged", count: 1) }
+        if !verified, let batch = job.batch, let shot = job.shots.first {
+            try query("UPDATE import_files SET saved=coalesce(saved,?) WHERE batch=? AND id=?",
+                      [String((job.savedAt ?? Date()).timeIntervalSince1970), batch.uuidString, shot.original.id])
+        }
     }
 
     func inboxReceipts() throws -> [InboxReceipt] {
@@ -562,7 +660,8 @@ actor ImportHistory {
                     let id = choice.job.uuidString.lowercased()
                     try query("SELECT id FROM pending WHERE id=? UNION ALL SELECT id FROM suggestions WHERE id=?",
                               [id, id]) { _ in throw PhotoServiceError.invalidResponse }
-                    let frame = RankedFrame(parent: job.id, rank: index + 1, choice: choice)
+                    let frame = RankedFrame(parent: job.id, rank: index + 1, choice: choice,
+                                            autoSaveTenths: directed ? job.part?.autoSaveTenths : nil)
                     var child = PhotoJob(id: choice.job, shots: [job.shots[choice.pick]], selection: frame, batch: job.batch)
                     if directed { child.directed = true }
                     else if shortlist && singleAutoPerBurst { child.singleAutoPerBurst = true }

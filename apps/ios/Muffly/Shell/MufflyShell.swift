@@ -544,6 +544,7 @@ struct MufflyShell: View {
                 row("Camera import", "camera", .orange, camera.activity.events.isEmpty ? nil : camera.title) { photos() }
                 if account.userID != nil && camera.input != .sample {
                     row("Choose iPhone photos", "photo.on.rectangle", .orange) { photos(.phone) }
+                    row("Reprocess photos", "arrow.clockwise", .orange) { photos(.reprocess) }
                     row("Video clips", "film", .orange) { photos(.videos) }
                 }
                 if account.userID != nil && !camera.copying && !camera.deciding && camera.input != .sample {

@@ -63,7 +63,8 @@ def main():
         except (ValueError,subprocess.CalledProcessError):
             parser.error('Check the current account, catalog, frame numbers and decision format.')
     record = db(f"""select json_build_object('phase',phase,'waiting',waiting,'previews',preview_set,
-        'edits',edit_set,'directed',directed) from photos.batches where {key}""")
+        'edits',edit_set,'directed',directed,'auto_save_tenths',case when directed then auto_save_tenths end)
+        from photos.batches where {key}""")
     if not record:
         raise SystemExit('Batch unavailable.')
     state = json.loads(record)
@@ -99,6 +100,7 @@ def main():
         if db(sql)!='1':
             raise SystemExit('Only review alternatives from this batch can be highlighted.')
     print(json.dumps(dict(stage=state['waiting'] or state['phase'],
+        auto_save_tenths=state['auto_save_tenths'],
         catalog=state[state['phase']] if state['waiting'] else None,
         pages={kind:len(files) for kind,files in pages.items()})))
     if state['phase']=='previews':

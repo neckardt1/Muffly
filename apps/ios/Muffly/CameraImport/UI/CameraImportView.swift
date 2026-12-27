@@ -6,7 +6,7 @@ struct CameraImportView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
-    enum Command { case activity, setup, review, folder, phone, videos }
+    enum Command { case activity, setup, review, folder, phone, videos, reprocess }
     let model: ImportModel
     @Binding var command: Command?
     var presented = true
@@ -19,6 +19,7 @@ struct CameraImportView: View {
     @State private var folderPresented = false
     @State private var phonePresented = false
     @State private var videosPresented = false
+    @State private var reprocessPresented = false
     @State private var folderError: String?
     @State private var previewIndex = 0
     @State private var cameraDetails = false
@@ -30,14 +31,14 @@ struct CameraImportView: View {
     private var watchingEdits: Bool { presented && scenePhase == .active && !sample && model.signedIn }
     private var folder: CameraFolder { model.cameraFolder }
     private var watchFolder: Bool {
-        scenePhase == .active && !folderPresented && !accountPresented && !setupPresented && folder.name != nil
+        scenePhase == .active && !folderPresented && !reprocessPresented && !accountPresented && !setupPresented && folder.name != nil
     }
     private var complete: Bool { state.stage == .finished }
     private var working: Bool { model.isRunning }
     private var sample: Bool { model.input == .sample }
     private var photosBlocked: Bool { photos == .denied || photos == .restricted }
     private var presenting: Bool {
-        accountPresented || cancelPresented || setupPresented || reviewPresented ||
+        accountPresented || cancelPresented || setupPresented || reviewPresented || reprocessPresented ||
             activityPresented || folderPresented || phonePresented || videosPresented || folderError != nil || skipIssue != nil || cameraDetails
     }
 
@@ -55,8 +56,14 @@ struct CameraImportView: View {
                 VStack(alignment: .leading, spacing: 22) {
                     if !model.needsSignIn {
                         if !sample {
-                            Button("Video clips", systemImage: "film") { videosPresented = true }
-                                .buttonStyle(.bordered)
+                            HStack {
+                                Button("Video clips", systemImage: "film") { videosPresented = true }
+                                Button("Reprocess photos", systemImage: "arrow.clockwise") { reprocessPresented = true }
+                            }.buttonStyle(.bordered)
+                            DisclosureGroup(model.savePolicy.summary) {
+                                SavePolicyControls(policy: Binding(get: { model.savePolicy }, set: model.setSavePolicy))
+                                    .padding(.top, 8)
+                            }
                             PhoneInboxPanel(model: model) { phonePresented = true }
                         }
                         TimelineView(.periodic(from: .now, by: 2)) { _ in stages }
@@ -126,6 +133,7 @@ struct CameraImportView: View {
             case .folder: folderPresented = true
             case .phone: phonePresented = true
             case .videos: videosPresented = true
+            case .reprocess: reprocessPresented = true
             }
         }
         .tint(accent)
@@ -135,12 +143,18 @@ struct CameraImportView: View {
         .sheet(isPresented: $phonePresented) {
             if let owner = model.account.userID { PhonePicker(model: model, owner: owner, presented: $phonePresented).id(owner) }
         }
+        .sheet(isPresented: $reprocessPresented, onDismiss: model.finishChoosingReprocess) {
+            if let owner = model.account.userID {
+                ReprocessPhotos(model: model, owner: owner, presented: $reprocessPresented).id(owner)
+            }
+        }
         .fullScreenCover(isPresented: $videosPresented) {
             VideoInboxView(model: model).id(model.account.userID)
         }
         .onChange(of: model.account.userID) {
             reviewPresented = false
             phonePresented = false
+            reprocessPresented = false
             videosPresented = false
         }
         #if targetEnvironment(simulator)

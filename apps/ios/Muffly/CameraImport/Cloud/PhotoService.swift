@@ -51,6 +51,7 @@ enum PhotoEditState: String, Codable, Sendable {
 struct PhotoBatchPart: Codable, Sendable, Equatable {
     let index: Int
     let count: Int
+    var autoSaveTenths: Int?
 }
 
 struct PreviewUpload: Sendable {
@@ -265,8 +266,15 @@ final class SupabasePhotoService: PhotoService {
     func beginBatch(job: UUID, formats: [String], batch: UUID, part: PhotoBatchPart) async throws -> PhotoStatus {
         guard (0..<part.count).contains(part.index), (1...20).contains(formats.count),
               formats.allSatisfy(CameraFile.supportedExtensions.contains) else { throw PhotoServiceError.invalidPreview }
-        return try await rpc("begin_directed", job: job, parameters: [
-            "p_formats": formats, "p_batch": batch.uuidString.lowercased(), "p_part": part.index, "p_count": part.count])
+        var params: [String: Any] = ["p_formats": formats, "p_batch": batch.uuidString.lowercased(),
+                                     "p_part": part.index, "p_count": part.count]
+        if let cutoff = part.autoSaveTenths {
+            params["p_auto_save_tenths"] = cutoff
+            let status = try await rpc("begin_with_policy", job: job, parameters: params)
+            guard status.directed == true else { throw PhotoServiceError.invalidResponse }
+            return status
+        }
+        return try await rpc("begin_directed", job: job, parameters: params)
     }
 
     func reviewFocus(_ batches: Set<UUID>) async throws -> [UUID: [UUID]] {

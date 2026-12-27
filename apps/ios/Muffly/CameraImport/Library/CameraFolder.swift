@@ -82,6 +82,12 @@ final class CameraFolder {
         failureDetail = nil
     }
 
+    // An explicit rerun already owns this connection. The next disconnect
+    // re-arms normal discovery without replacing the saved bookmark.
+    func useForRerun() {
+        consumed = true
+    }
+
     /// Probe the folder itself, never its contents. A missing drive is normal between shoots.
     func nextConnection() async -> URL? {
         guard let saved, checkingSince == nil, !Task.isCancelled else { return nil }

@@ -1,5 +1,12 @@
 import Foundation
 
+struct PhotoSavePolicy: Codable, Equatable, Sendable {
+    var enabled = true
+    var threshold = 90
+    var cutoff: Int { enabled ? threshold : 0 }
+    static let reviewFirst = Self(enabled: false)
+}
+
 /// One explicit selection. The count is the number of providers, never an
 /// assertion about the contents of an album or an Apple Camera Burst.
 struct PhoneBatch: Codable, Sendable {
@@ -8,6 +15,7 @@ struct PhoneBatch: Codable, Sendable {
     let expected: Int
     let created: Double
     var files: [String]
+    var autoSaveTenths: Int?
 
     var complete: Bool {
         guard (1...10_000).contains(expected), expected == files.count else { return false }
@@ -39,7 +47,8 @@ struct PhoneBatch: Codable, Sendable {
         }
         let bursts = Shot.bursts(shots)
         return bursts.enumerated().map {
-            PhotoJob(shots: $0.element, batch: id, part: .init(index: $0.offset, count: bursts.count))
+            PhotoJob(shots: $0.element, batch: id,
+                     part: .init(index: $0.offset, count: bursts.count, autoSaveTenths: autoSaveTenths))
         }
     }
 }
