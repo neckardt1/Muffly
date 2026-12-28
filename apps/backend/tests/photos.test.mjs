@@ -443,7 +443,7 @@ with tempfile.TemporaryDirectory() as tmp:
 `,job);
       assert.equal((await db.query(sql)).rows[0].catalog_ready,true);
     };
-    const direct=async (job,action,picks,user=a)=>db.query(python(`
+    const direct=async (job,action,picks,user=a,tx=db)=>tx.query(python(`
 import curate,sys,json
 from uuid import UUID
 job,action,picks,owner=json.load(sys.stdin)
@@ -490,14 +490,34 @@ curate.apply(owner,UUID(job['batch']),UUID(job['ticket']),action,picks)
     const independent=await next();
     assert.equal(independent.batch,other);
     await handoff(independent);
+    const uploadNotices=async()=> (await db.query(
+      "select id,title,body,target,alert,push_title,push_body from muffly_private.notifications where originals_batch is not null")).rows;
+    const directory=async owner=>(await run(owner,"select public.muffly_shell($1) s",[owner]))[0].s;
+    const pendingUploads=async()=> (await db.query("select installation,stamp from muffly_push.dot_pending()")).rows;
+    await assert.rejects(run(b,"insert into photos.upload_reminders values ($1)",[b]),/permission/);
+    await db.query("insert into photos.upload_reminders values ($1)",[a]);
+    for(const owner of [a,b])await run(owner,"select public.muffly_device($1,$2,true,true)",
+      [owner,(owner===a?"a":"b").repeat(64)]);
     await direct(independent,"select",[]);
+    assert.deepEqual(await uploadNotices(),[]);
     await cleanJob();
     assert.deepEqual(await open(),["photo.previews.ready"]);
 
     // Similar frames 1 and 3 span bursts. Frame 4 is a distinct expression.
     const selected=[{frame:1,ev:-0.2},{frame:3,vibrance:12},{frame:4,delegate:"Keep the evening's warmth."}];
+    await assert.rejects(db.transaction(async tx=>{
+      await direct(before,"select",selected,a,tx);
+      throw Error("abort selection");
+    }),/abort selection/);
+    assert.deepEqual(await uploadNotices(),[]);
     await direct(before,"select",selected);
     await direct(before,"select",selected);
+    const [notice]=await uploadNotices();
+    assert.deepEqual(await uploadNotices(),[{id:notice.id,title:"3 photos shortlisted",body:"Open Muffly to upload the originals.",
+      target:"photos",alert:true,push_title:"3 photos shortlisted",push_body:"Open Muffly to upload the originals."}]);
+    assert.deepEqual(await pendingUploads(),[{installation:a,stamp:notice.id}]);
+    assert.equal((await directory(a)).notifications.find(n=>n.id===notice.id).target,"photos");
+    assert.ok(!(await directory(b)).notifications.some(n=>n.id===notice.id));
     await assert.rejects(direct(before,"select",selected,b),/unavailable/);
     await assert.rejects(run(a,"select * from photos.commands"),/permission/);
     await assert.rejects(direct(before,"select",[]),/unavailable/);
@@ -564,6 +584,9 @@ with tempfile.TemporaryDirectory() as tmp:
         id=choice.job;
         frames.push(id);
         await put(a,child.raw.split(id+"/")[1]);
+        // Already in storage but still need_raw until the worker claims it.
+        assert.equal((await pendingUploads()).length,frames.length===3?0:1);
+        assert.equal((await directory(a)).notifications.some(n=>n.id===notice.id),frames.length<3);
         const claimed=await claim();
         assert.equal(claimed.owner,a);
         assert.equal(claimed.batch,card);
@@ -602,6 +625,8 @@ with tempfile.TemporaryDirectory() as tmp:
     await direct(final,"final",decisions);
     await direct(edits,"reedit",[{frame:4,ev:0.3}]);
     await direct(before,"select",selected);
+    assert.deepEqual(await uploadNotices(),[notice]);
+    await db.query("delete from photos.upload_reminders where owner_id=$1",[a]);
     await assert.rejects(direct(final,"final",[]),/unavailable/);
     assert.equal((await db.query("select count(*)::int n from photos.commands where owner_id=$1 and batch_id=$2",[a,card])).rows[0].n,3);
     assert.deepEqual(await open(),[]);
@@ -799,6 +824,7 @@ with tempfile.TemporaryDirectory() as tmp:
       await db.query("update photos.batches set preview_set=$3,waiting='previews_ready' where owner_id=$1 and id=$2",
         [owner,batch,previews]);
       await direct(previews,"select",[1,2,3,4,5,6,7].map(frame=>({frame})));
+      assert.deepEqual((await db.query("select id from muffly_private.notifications where originals_batch=$1",[batch])).rows,[]);
       await db.query("update photos.jobs set stage='developing',rendered=true where owner_id=$1 and batch_id=$2 and source_job is not null",
         [owner,batch]);
       await db.query("update photos.batches set edit_set=$3,waiting='edits_ready' where owner_id=$1 and id=$2",
