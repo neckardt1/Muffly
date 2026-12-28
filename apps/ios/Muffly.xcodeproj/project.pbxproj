@@ -59,6 +59,7 @@
 				38CA3C485B8D839D00000013 /* Sources */,
 				38CA3C485B8D839D00000008 /* Frameworks */,
 				38CA3C485B8D839D00000014 /* Resources */,
+				38CA3C485B8D839D00000027 /* Check Siri preview availability */,
 			);
 			buildRules = ();
 			dependencies = ();
@@ -119,6 +120,19 @@
 		38CA3C485B8D839D00000014 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
 		38CA3C485B8D839D00000018 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		38CA3C485B8D839D00000027 /* Check Siri preview availability */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = ();
+			name = "Check Siri preview availability";
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "# Surface the fallback in Xcode Cloud's internal archive report.\nif [ \"$ACTION\" = install ] && [ \"$CONFIGURATION\" = Release ]; then\n  case \" $SWIFT_ACTIVE_COMPILATION_CONDITIONS \" in\n    *\" MUFFLY_SIRI_AI \"*) ;;\n    *) echo \"$SRCROOT/Muffly/Tasks/AddTaskIntent.swift:4: warning: Siri AI Developer Preview unavailable in Muffly $MARKETING_VERSION (${CI_BUILD_NUMBER:-local archive}) with $SDK_NAME. Use Xcode 27.3 for tool testing. Standard Add Task shortcut only.\" ;;\n  esac\nfi\n";
+		};
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		38CA3C485B8D839D00000013 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
@@ -182,6 +196,8 @@
 				PRODUCT_BUNDLE_IDENTIFIER = com.neckardt.Muffly;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTS_MACCATALYST = NO;
+				"SWIFT_ACTIVE_COMPILATION_CONDITIONS[sdk=iphoneos27.3*]" = "$(inherited) MUFFLY_SIRI_AI";
+				"SWIFT_ACTIVE_COMPILATION_CONDITIONS[sdk=iphonesimulator27.3*]" = "$(inherited) MUFFLY_SIRI_AI";
 			};
 			name = Debug;
 		};
@@ -215,6 +231,8 @@
 				PRODUCT_BUNDLE_IDENTIFIER = com.neckardt.Muffly;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTS_MACCATALYST = NO;
+				"SWIFT_ACTIVE_COMPILATION_CONDITIONS[sdk=iphoneos27.3*]" = "$(inherited) MUFFLY_SIRI_AI";
+				"SWIFT_ACTIVE_COMPILATION_CONDITIONS[sdk=iphonesimulator27.3*]" = "$(inherited) MUFFLY_SIRI_AI";
 			};
 			name = Release;
 		};
