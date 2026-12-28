@@ -1,9 +1,6 @@
 import AppIntents
 import Foundation
 
-#if MUFFLY_SIRI_AI
-@AppIntent(.tool)
-#endif
 struct AddTaskIntent: AppIntent {
     static let title: LocalizedStringResource = "Add Task"
     static let description = IntentDescription("Add one task to your private Muffly Inbox. This saves text without scheduling a reminder.")
@@ -37,6 +34,13 @@ struct AddTaskIntent: AppIntent {
         }
     }
 }
+
+#if MUFFLY_SIRI_AI
+// Gate only the conformance the tool macro would add. The shortcut still
+// needs the same intent on systems older than the developer preview.
+@available(iOS 27.3, *)
+extension AddTaskIntent: ToolIntent {}
+#endif
 
 struct MufflyShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
