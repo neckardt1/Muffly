@@ -19,6 +19,12 @@ Built-in apps resume their working view. The current app's dock button returns t
 
 For a simulator smoke test, use a test account. Start a task draft, switch to Habits through Apps and switch back. Verify the draft survives, then open a private site, switch to Account and sign out. Verify the next account has its own views. Try Photos → Try sample import without an account. The SwiftUI preview is in [MufflyShell](Muffly/Shell/MufflyShell.swift).
 
+## Add a private task with Siri
+
+Sign in to Muffly and say **“Siri, add a task to Muffly”** or **“Siri, new task in Muffly.”** Dictate the title when asked. You can also run **Shortcuts → Muffly → Add Task**. Unlock this iPhone if asked. The action needs a connection and confirms only after Tasks returns a receipt. Check **Tasks → Inbox** if the result is uncertain. Each new invocation creates a separate task. Timing words stay in the title, with no scheduled alert.
+
+For the [Siri AI Developer Preview](https://developer.apple.com/documentation/appintents/siri-ai-developer-preview), run this same scheme with Xcode 27.3 and its iOS 27.3 SDK using development signing or internal TestFlight. The SDK condition adds [the tool annotation](https://developer.apple.com/documentation/appintents/bringing-custom-actions-and-content-to-siri) to the same intent. Try **“Siri, add pick up batteries to my Muffly inbox”** on an Apple Intelligence device with Siri AI available in your region and iOS 27.3 or later. Mention Muffly when it's in the background. During the preview, Siri uses the tool in place of fixed shortcut phrases. The shortcut remains in Shortcuts.
+
 ## Dot and Universal Links
 
 Tap **Dot** from Home or an app. On first use, paste your private ChatGPT Dot link in **Account → Edit profile** and save it. Clear the field to remove the shortcut. Each account has its own destination. On the website, a saved link appears in **Apps → Dot**.
