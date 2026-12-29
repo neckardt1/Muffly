@@ -8,7 +8,7 @@ export async function checkNounly(origin, remote) {
   const browser = await chromium.launch(process.env.CHROME_BIN
     ? { executablePath: process.env.CHROME_BIN } : { channel: "chrome" });
   try {
-    const page = await browser.newPage({ viewport:{width:390,height:844}, serviceWorkers:"block" });
+    const page = await browser.newPage({ viewport:{width:390,height:844}, colorScheme:"light", serviceWorkers:"block" });
     page.setDefaultTimeout(5000);
     const auth = "sb-"+new URL(remote).hostname.split(".")[0]+"-auth-token";
     let rows = [];
@@ -48,6 +48,15 @@ export async function checkNounly(origin, remote) {
     const quiz = page.frameLocator('iframe[title="Nounly"]');
     const click = name=>quiz.locator('[data-action="'+name+'"]:visible').first().click();
     await quiz.getByLabel(/Question 1 of 160/).waitFor();
+    const checkViewport = async () => {
+      assert.ok(await page.evaluate(() => {
+        window.scrollTo(0, 500);
+        const frame = document.querySelector('iframe[title="Nounly"]').getBoundingClientRect();
+        const dock = document.querySelector(".topbar");
+        return scrollY === 0 && frame.top === 0 && frame.bottom === (dock?.getBoundingClientRect().top ?? innerHeight);
+      }), "Only quiz content should scroll, with room for the web dock only when present");
+    };
+    await checkViewport();
     await click("toggle");
     await click("no");
     await quiz.locator(".examples").waitFor();
@@ -57,6 +66,12 @@ export async function checkNounly(origin, remote) {
     await quiz.getByLabel(/Question 3 of 160/).waitFor();
     await click("jump");
     await quiz.locator("#jumpIndex").fill("160");
+    const cardColor = () => quiz.locator("#card").evaluate(card => getComputedStyle(card).backgroundColor);
+    const light = await cardColor();
+    await page.emulateMedia({colorScheme:"dark"});
+    await page.waitForFunction(() => matchMedia("(prefers-color-scheme: dark)").matches);
+    assert.notEqual(await cardColor(),light);
+    assert.equal(await quiz.locator("#jumpIndex").inputValue(),"160");
     await quiz.locator("#jumpIndex").press("Enter");
     await quiz.getByLabel(/Question 160 of 160/).waitFor();
     await page.reload();
@@ -85,6 +100,15 @@ export async function checkNounly(origin, remote) {
     await page.goto(origin+"/#pages:/nounly/");
     await quiz.locator("#practice").getByText("Saved questions").waitFor();
     assert.equal(await page.locator(".topbar").count(),0);
+    await checkViewport();
+    await click("jump");
+    await quiz.locator("#jumpIndex").fill("1");
+    await page.setViewportSize({width:390,height:460});
+    await checkViewport();
+    assert.equal(await quiz.locator("#jumpIndex").inputValue(),"1");
+    await page.setViewportSize({width:390,height:844});
+    await checkViewport();
+    await click("close");
     await click("progress");
     await quiz.locator('dialog [data-action="export"]').click();
     await quiz.locator("#rawReport").waitFor();
