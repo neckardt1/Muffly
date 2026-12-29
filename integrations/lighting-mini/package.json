@@ -1,0 +1,22 @@
+{
+  "name": "muffly-lighting-mini",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "fixture": "./fixture",
+    "build:pairing": "bash native/build.sh",
+    "test:bonjour": "python3 test/bonjour.py",
+    "pair-fixture": "./pair-fixture",
+    "test": "node --test --test-concurrency=1 test/*.test.js"
+  },
+  "dependencies": {
+    "@js-temporal/polyfill": "0.5.1",
+    "@number0/iroh": "2.0.0",
+    "@matter/main": "0.18.2",
+    "@matter/protocol": "0.18.2",
+    "@matter/nodejs": "0.18.2"
+  }
+}

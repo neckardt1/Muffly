@@ -58,7 +58,7 @@ struct ShellCatalogTests {
         #expect(replacement.screen(slug)?.title == "Interview")
         #expect(replacement.screen(slug)?.revision != app.revision)
         #expect(ShellCatalog.fallback.screen(slug) == nil)
-        #expect(ShellCatalog.fallback.apps.map(\.id) == ["tasks", "recall", "photos", "audiobooks", "nounly", "alarm", "sites"])
+        #expect(ShellCatalog.fallback.apps.map(\.id) == ["tasks", "recall", "photos", "audiobooks", "nounly", "alarm", "sites", "lighting"])
         #expect(directory.primary == directory.apps)
         #expect(ShellCatalog.fallback.primary == ShellCatalog.tools)
         #expect(ShellCatalog.fallback.more.isEmpty)
@@ -78,7 +78,7 @@ struct ShellCatalogTests {
         """
         let shell = try ShellCatalog.decode(Data(raw.utf8))
         #expect(shell.primary.map(\.id) == ["tasks", "photos"])
-        #expect(shell.more.map(\.id) == ["sites", "recall", "audiobooks", "nounly"])
+        #expect(shell.more.map(\.id) == ["sites", "recall", "audiobooks", "nounly", "lighting"])
         #expect(!shell.showsShortcut(.alarm))
         #expect(shell.showsShortcut(.sites))
         #expect(shell.badge(at: .distantFuture) == 4)

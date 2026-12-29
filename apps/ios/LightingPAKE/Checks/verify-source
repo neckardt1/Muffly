@@ -1,0 +1,18 @@
+#!/bin/sh
+# Recreate and byte-compare the iOS Botan sources, without modifying them.
+set -eu
+cd "$(dirname "$0")/.."
+root="$PWD"
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+git clone -q --branch 3.14.1 --depth 1 https://github.com/randombit/botan.git "$dir/botan"
+cd "$dir/botan"
+test "$(git rev-parse HEAD)" = 01af88c039fcfaedc418b1af4d6d3a139674e591
+python3 configure.py --os=ios --cpu=generic --cc=clang --minimized-build \
+  --enable-modules=spake2p,system_rng,pcurves_secp256r1 --build-targets=static \
+  --amalgamation --without-documentation --disable-asm
+# The empty symbol export macro has one generated trailing space.
+sed 's/^  #define BOTAN_DLL $/  #define BOTAN_DLL/' botan_all.h | cmp - "$root/Sources/LightingPAKE/Botan/botan_all.h"
+cmp botan_all.cpp "$root/Sources/LightingPAKE/Botan/botan_all.cpp"
+cmp license.txt "$root/license.txt"
+echo "Botan 3.14.1 sources and license match"

@@ -1,0 +1,304 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    dependencies:
+      '@js-temporal/polyfill':
+        specifier: 0.5.1
+        version: 0.5.1
+      '@matter/main':
+        specifier: 0.18.2
+        version: 0.18.2
+      '@matter/nodejs':
+        specifier: 0.18.2
+        version: 0.18.2
+      '@matter/protocol':
+        specifier: 0.18.2
+        version: 0.18.2
+      '@number0/iroh':
+        specifier: 2.0.0
+        version: 2.0.0
+
+packages:
+
+  '@js-temporal/polyfill@0.5.1':
+    resolution: {integrity: sha512-hloP58zRVCRSpgDxmqCWJNlizAlUgJFqG2ypq79DCvyv9tHjRYMDOcPFjzfl/A1/YxDvRCZz8wvZvmapQnKwFQ==}
+    engines: {node: '>=12'}
+
+  '@matter/general@0.18.2':
+    resolution: {integrity: sha512-FDHylK64J17497S4Kq+dyQElKtl4IXsNQ0XnnrSTkai4LQMokrDLFinG0oYBF71uQQ+w3YNxpMPoseFTceT2ww==}
+
+  '@matter/main@0.18.2':
+    resolution: {integrity: sha512-utvj2ZMMjjRT7ACX7iptf944jwknv3YTrGfBSr9WFb8x7XfLhNgAChH9B1s8E9dvHLfLuRapD77NwH9cHZv4IA==}
+
+  '@matter/model@0.18.2':
+    resolution: {integrity: sha512-J1/7NElVjhYexuIcC5p9cvMzgSAsyT+PjQqYHB0kFwuKvuzAKxEwxIOrCAr6wU5mh0e2CWnDR8vr/yQkUwMZDw==}
+
+  '@matter/node@0.18.2':
+    resolution: {integrity: sha512-IH2yWnq0bF1W5TYsVxMHuAWgqxFx+ggIT8cT4DFIxyHAbQJyVa0DDv5c658Q/ppko2ByTs78sfGHdUNgcf8XaA==}
+
+  '@matter/nodejs@0.18.2':
+    resolution: {integrity: sha512-VsvnM+1PAXO2wbEbhN9hWc8IPhCBvPpel0g5a7O5cDjLfy0IAlLokQ3rD06vTpNiVFuOjBbvdHB6kusAopN0xQ==}
+    engines: {node: '>=20.19.0 <21.0.0 || >=22.13.0'}
+
+  '@matter/protocol@0.18.2':
+    resolution: {integrity: sha512-JobcRjHWbOcqm4PCkbUaMHRliSrOXMBu/Hy1Vdq4/PL2uFQc3aFcmtolwXaLwDJ252kCuD+m+vHoTAZOIW+yPw==}
+
+  '@matter/types@0.18.2':
+    resolution: {integrity: sha512-tyBOz9E2wJkrdXlSbmegGa3Uga59DIhdi1SLRCgJLRpXyyka7MUvHQBsMD3BqqC4vz3QdC2k8bDsaT7iAyYCNA==}
+
+  '@noble/ciphers@2.4.0':
+    resolution: {integrity: sha512-AnjFn0Jv92laAkvMrghlFZq4qQCIN/4DxFV/eooqtC2YTjB7kBeLMS2T9KJX4Dn+ZVXLOwK0lSgqDtx9gvxtiw==}
+    engines: {node: '>= 20.19.0'}
+
+  '@noble/curves@2.4.0':
+    resolution: {integrity: sha512-P4/62zrgfH33CneE3Dn4WhJVA22YUU0eR51wKIan4NVRvwsA0YnPTwWGpNbpuacSujmSFLvyzpyuR30+fbq2Ew==}
+    engines: {node: '>= 20.19.0'}
+
+  '@noble/curves@2.5.2':
+    resolution: {integrity: sha512-3bU/EFdhd0MOqZOtnbY3LleUMT4ZFoGJxSWo8vZkmDnsxcQ3iUPHJ0F9PV6nQHo3RAaAG9VGy/OJYQUCk93meQ==}
+    engines: {node: '>= 20.19.0'}
+
+  '@noble/hashes@2.4.0':
+    resolution: {integrity: sha512-X5XaVWZIBCT7HHZGm5I7ZQXDwLG+bGXuSrMQAW+7Zvl87h1kmc1ZB1VSRJcpUfoUrGQp4Fkoxm5kZ+Ms+aW+eA==}
+    engines: {node: '>= 20.19.0'}
+
+  '@noble/hashes@2.5.1':
+    resolution: {integrity: sha512-mhnBGOEFngMqupzVZ3fN0kiDrb5SMM9mXnG3FE4FlUSR+wRlaUr1P5GGvTc7aaiZfW5ZtDwPMILuy7IyNpIE4g==}
+    engines: {node: '>= 20.19.0'}
+
+  '@noble/post-quantum@0.7.1':
+    resolution: {integrity: sha512-+P9981IiAnVh+rmcubozzVwrEy3XsN/tMhTnvsjV9VDaYpOnNCqWqKo2FLWxbu92YHfjGIlE5XnW175UK+ln+Q==}
+    engines: {node: '>= 20.19.0'}
+
+  '@number0/iroh-android-arm-eabi@2.0.0':
+    resolution: {integrity: sha512-E6J1EckNj8bZd3OoDt/gDxsxvYsHJm82Kr6c3GFPlqewJqh0mQQK6Tl9zbi3PosARJsN/TI7Jc8Xi5n2mpixow==}
+    engines: {node: '>= 10'}
+    cpu: [arm]
+    os: [android]
+
+  '@number0/iroh-android-arm64@2.0.0':
+    resolution: {integrity: sha512-a0XIEX4QqxwUspJTlZcJVtujhJqkgOcRZgBzbetJ5jEh9FI5lxkKwFamZs5Jk27oucfoO4zKEbC8TF8m6IVcdQ==}
+    engines: {node: '>= 10'}
+    cpu: [arm64]
+    os: [android]
+
+  '@number0/iroh-darwin-arm64@2.0.0':
+    resolution: {integrity: sha512-eZcNuYuZutJgeRXCS+oSqpSv76xX6cABldooxsjMQX+hrS6PSwYsuE5Nr/fHA+FZaDZK+KGSMe2l8HVYbY1nkQ==}
+    engines: {node: '>= 10'}
+    cpu: [arm64]
+    os: [darwin]
+
+  '@number0/iroh-darwin-x64@2.0.0':
+    resolution: {integrity: sha512-+PJFyN3FafAR2gzBiHoQwppXO29uepSCeLSO0aBoVYJc2rDm/UciUhpQP6fB+dGs9zpzYRSLUDMcVijPUJwTdw==}
+    engines: {node: '>= 10'}
+    cpu: [x64]
+    os: [darwin]
+
+  '@number0/iroh-freebsd-arm64@2.0.0':
+    resolution: {integrity: sha512-+kJM1LwAiwLATP9RbqroQaFUjzK05ZpTfvRF/DLyK3Ws0R7wDzygVTJMxOEuFUwKT4jaW+tLyQyMrxhn0Msm1w==}
+    engines: {node: '>= 10'}
+    cpu: [arm64]
+    os: [freebsd]
+
+  '@number0/iroh-freebsd-x64@2.0.0':
+    resolution: {integrity: sha512-/jiVmYEYWDewAmBnThR0DTptxF4jQ5CX0JugOymvumxWDuHgAxbaGEM/htDyv/OnVKqbuOssN8jnbERcEuhIbQ==}
+    engines: {node: '>= 10'}
+    cpu: [x64]
+    os: [freebsd]
+
+  '@number0/iroh-linux-arm-gnueabihf@2.0.0':
+    resolution: {integrity: sha512-wdDz1pXy36ZaNDaySdsdoImSDuiAgaaLnDglXYGLg7Z2s0T80jRtWdRGzQ/GDR4k2YuDpRhgqyJa3cqgDssBDw==}
+    engines: {node: '>= 10'}
+    cpu: [arm]
+    os: [linux]
+
+  '@number0/iroh-linux-arm-musleabihf@2.0.0':
+    resolution: {integrity: sha512-u7rHIEE+bzLLITIFrP7J5HwLzKMUVwyKZldEltjut8zF0FQIC9V8WeYbLc2YahbIJ1lPxm64kHmjE6hXB35Qzw==}
+    engines: {node: '>= 10'}
+    cpu: [arm]
+    os: [linux]
+
+  '@number0/iroh-linux-arm64-gnu@2.0.0':
+    resolution: {integrity: sha512-WIQjH59pbxBXgtM6ioD8wd6LrR5Z2UF9lm08j7nrOCddhlhK5ds1AXd/BjdisxVBnycLaK3i7rPbg3kF2+SSRg==}
+    engines: {node: '>= 10'}
+    cpu: [arm64]
+    os: [linux]
+    libc: [glibc]
+
+  '@number0/iroh-linux-arm64-musl@2.0.0':
+    resolution: {integrity: sha512-wm9aJ9X00xbrP7SO822vgHfC+ERxwefUCOX0rWK7vQ0iU2FzGWSLYtkfLHwSxSs8rfwz0iEuG7NjbxKxS7dxXQ==}
+    engines: {node: '>= 10'}
+    cpu: [arm64]
+    os: [linux]
+    libc: [musl]
+
+  '@number0/iroh-linux-x64-gnu@2.0.0':
+    resolution: {integrity: sha512-N30Xdk9NDQ7enYgyK+cax3Ewe25hhRYK7FTubygIp/dTcqKUnIQVAdU4M7HBl9uERhGqaZg8qp9k6RvoKAqs1w==}
+    engines: {node: '>= 10'}
+    cpu: [x64]
+    os: [linux]
+    libc: [glibc]
+
+  '@number0/iroh-linux-x64-musl@2.0.0':
+    resolution: {integrity: sha512-+Qf9a9rFuz0zdPk0LJlrSrqIYkX8Oic5kBgjniQ1ivbgKG2CL4NPI7Ai5K2jaDClNWqr8i6LNcfXJNsUSIAAJw==}
+    engines: {node: '>= 10'}
+    cpu: [x64]
+    os: [linux]
+    libc: [musl]
+
+  '@number0/iroh-win32-arm64-msvc@2.0.0':
+    resolution: {integrity: sha512-IEeVFuCfbCTRVaCUxzl5hxqyMDL4lXGakeIikM8HSiaTbf7QoKdkuWPSihQ5U4jElV24w5iE4SDUbOFfkHYGEg==}
+    engines: {node: '>= 10'}
+    cpu: [arm64]
+    os: [win32]
+
+  '@number0/iroh-win32-x64-msvc@2.0.0':
+    resolution: {integrity: sha512-pTSqsKQaL0YbqZ1E6jpjH3nMu4oAvv2A3490u1nIzxZlJCtVEBcqci1GGUYoI1HBRDIQu5IboRogY5c++e+bbg==}
+    engines: {node: '>= 10'}
+    cpu: [x64]
+    os: [win32]
+
+  '@number0/iroh@2.0.0':
+    resolution: {integrity: sha512-j5sVU1QjjbNFsR5R6S+Fx7ekbdqTTRI26857P46m7fz1nmzwe/JwhAWoJS17xVPzyq1rzlqdBQSbdsLCmjoPCA==}
+    engines: {node: '>= 20.3.0'}
+
+  jsbi@4.3.2:
+    resolution: {integrity: sha512-9fqMSQbhJykSeii05nxKl4m6Eqn2P6rOlYiS+C5Dr/HPIU/7yZxu5qzbs40tgaFORiw2Amd0mirjxatXYMkIew==}
+
+snapshots:
+
+  '@js-temporal/polyfill@0.5.1':
+    dependencies:
+      jsbi: 4.3.2
+
+  '@matter/general@0.18.2':
+    dependencies:
+      '@noble/curves': 2.5.2
+      '@noble/hashes': 2.5.1
+      '@noble/post-quantum': 0.7.1
+
+  '@matter/main@0.18.2':
+    dependencies:
+      '@matter/general': 0.18.2
+      '@matter/model': 0.18.2
+      '@matter/node': 0.18.2
+      '@matter/protocol': 0.18.2
+      '@matter/types': 0.18.2
+    optionalDependencies:
+      '@matter/nodejs': 0.18.2
+
+  '@matter/model@0.18.2':
+    dependencies:
+      '@matter/general': 0.18.2
+
+  '@matter/node@0.18.2':
+    dependencies:
+      '@matter/general': 0.18.2
+      '@matter/model': 0.18.2
+      '@matter/protocol': 0.18.2
+      '@matter/types': 0.18.2
+
+  '@matter/nodejs@0.18.2':
+    dependencies:
+      '@matter/general': 0.18.2
+      '@matter/node': 0.18.2
+      '@matter/protocol': 0.18.2
+      '@matter/types': 0.18.2
+
+  '@matter/protocol@0.18.2':
+    dependencies:
+      '@matter/general': 0.18.2
+      '@matter/model': 0.18.2
+      '@matter/types': 0.18.2
+
+  '@matter/types@0.18.2':
+    dependencies:
+      '@matter/general': 0.18.2
+      '@matter/model': 0.18.2
+
+  '@noble/ciphers@2.4.0': {}
+
+  '@noble/curves@2.4.0':
+    dependencies:
+      '@noble/hashes': 2.4.0
+
+  '@noble/curves@2.5.2':
+    dependencies:
+      '@noble/hashes': 2.5.1
+
+  '@noble/hashes@2.4.0': {}
+
+  '@noble/hashes@2.5.1': {}
+
+  '@noble/post-quantum@0.7.1':
+    dependencies:
+      '@noble/ciphers': 2.4.0
+      '@noble/curves': 2.4.0
+      '@noble/hashes': 2.4.0
+
+  '@number0/iroh-android-arm-eabi@2.0.0':
+    optional: true
+
+  '@number0/iroh-android-arm64@2.0.0':
+    optional: true
+
+  '@number0/iroh-darwin-arm64@2.0.0':
+    optional: true
+
+  '@number0/iroh-darwin-x64@2.0.0':
+    optional: true
+
+  '@number0/iroh-freebsd-arm64@2.0.0':
+    optional: true
+
+  '@number0/iroh-freebsd-x64@2.0.0':
+    optional: true
+
+  '@number0/iroh-linux-arm-gnueabihf@2.0.0':
+    optional: true
+
+  '@number0/iroh-linux-arm-musleabihf@2.0.0':
+    optional: true
+
+  '@number0/iroh-linux-arm64-gnu@2.0.0':
+    optional: true
+
+  '@number0/iroh-linux-arm64-musl@2.0.0':
+    optional: true
+
+  '@number0/iroh-linux-x64-gnu@2.0.0':
+    optional: true
+
+  '@number0/iroh-linux-x64-musl@2.0.0':
+    optional: true
+
+  '@number0/iroh-win32-arm64-msvc@2.0.0':
+    optional: true
+
+  '@number0/iroh-win32-x64-msvc@2.0.0':
+    optional: true
+
+  '@number0/iroh@2.0.0':
+    optionalDependencies:
+      '@number0/iroh-android-arm-eabi': 2.0.0
+      '@number0/iroh-android-arm64': 2.0.0
+      '@number0/iroh-darwin-arm64': 2.0.0
+      '@number0/iroh-darwin-x64': 2.0.0
+      '@number0/iroh-freebsd-arm64': 2.0.0
+      '@number0/iroh-freebsd-x64': 2.0.0
+      '@number0/iroh-linux-arm-gnueabihf': 2.0.0
+      '@number0/iroh-linux-arm-musleabihf': 2.0.0
+      '@number0/iroh-linux-arm64-gnu': 2.0.0
+      '@number0/iroh-linux-arm64-musl': 2.0.0
+      '@number0/iroh-linux-x64-gnu': 2.0.0
+      '@number0/iroh-linux-x64-musl': 2.0.0
+      '@number0/iroh-win32-arm64-msvc': 2.0.0
+      '@number0/iroh-win32-x64-msvc': 2.0.0
+
+  jsbi@4.3.2: {}

@@ -1,7 +1,7 @@
 import Foundation
 
 enum Module: String, CaseIterable {
-    case tasks = "Tasks", habits = "Habits", photos = "Photos", books = "Audiobooks", nounly = "Nounly", alarm = "Alarm", sites = "Sites", account = "Account"
+    case tasks = "Tasks", habits = "Habits", photos = "Photos", books = "Audiobooks", nounly = "Nounly", alarm = "Alarm", sites = "Sites", lighting = "Lighting", account = "Account"
 }
 
 // Only navigation targets belong here. Never pass an arbitrary external URL
@@ -14,7 +14,7 @@ enum MufflyLink: Equatable {
 
     var needsAccount: Bool {
         switch self {
-        case .home, .apps, .module(.alarm), .module(.account), .module(.photos), .photos(.main), .browser:
+        case .home, .apps, .module(.alarm), .module(.lighting), .module(.account), .module(.photos), .photos(.main), .browser:
             false
         default: true
         }
