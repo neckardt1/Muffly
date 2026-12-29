@@ -93,6 +93,16 @@ struct LightingSetup: View {
                     Button("Try again") { store.open(owner: owner) }
                 }
             } else if !store.phoneID.isEmpty {
+                Section {
+                    NavigationLink {
+                        LightingKeySetup(store: store, owner: owner)
+                    } label: {
+                        Label("Connect with public keys", systemImage: "qrcode")
+                    }
+                    .disabled(store.busy)
+                } footer: {
+                    Text("Requires an updated Mini service and approval by its owner. For local setup with a code, use Nearby Mini below.")
+                }
                 nearby
                 manualEntry
             }

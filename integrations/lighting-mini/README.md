@@ -22,7 +22,43 @@ Both launchers unset `MINI_CONTROLLER` and use only the fake renderer. The pairi
 
 For automated tests only, spawn `./pair-fixture --fixture-pipe` with private stdin and stdout pipes. The first line and each subsequent `open` yield one JSON object containing ticket, endpointId, code, expiresAt and pid. Send newline-terminated commands. Keep the process alive for schedule RPCs. Never log the line, put it in a file, supply it as an argument or run the fixture under a recording terminal. The interface accepts pipe or socket descriptors. The caller is responsible for using private pipes. No equivalent mode exists on the hardware service.
 
-[PROTOCOL.md](PROTOCOL.md) specifies the pairing transcript, confirmation, failure handling, discovery, deadlines, test profile and schedule RPCs. The code is a prototype pending independent review. No 0-RTT or alternate enrollment method is enabled on the service.
+[PROTOCOL.md](PROTOCOL.md) specifies the pairing transcript, confirmation, failure handling, discovery, deadlines, test profile and schedule RPCs. The code is a prototype pending independent review. No 0-RTT or remote enrollment method is enabled on the service.
+
+## Approve a known iPhone by public key
+
+For a trusted person (for example, a household member), you can exchange Iroh
+public endpoint IDs directly. Open Lighting → Connect with public keys. The
+iPhone shows its public key as a QR code and as shareable text. Obtain that
+exact key over an already-trusted channel (or verify it in person).
+
+As the authorized local Mini operator, use the controller's already-selected
+private directory. The following command must be run in a private interactive
+terminal. Compare the full key displayed before typing `APPROVE`.
+
+```sh
+node serve.js approve PHONE_PUBLIC_ID
+```
+
+The command stores the same allowlist entry as successful SPAKE2+ and prints
+only the Mini's public key (it creates an identity only for a fresh controller).
+Do not paste a phone key obtained from an unknown sender. The user can then
+paste the returned Mini public key in Lighting → Connect with public keys, read
+the remote discovery disclosure, and explicitly choose Enable remote access and
+connect. The app saves the Mini and remote-access preference only after an
+authenticated getState request succeeds, using the existing phone private key.
+Raw public-key lookup requires both the Mini owner and this iPhone to opt in to
+Iroh public discovery and encrypted relay fallback. On a direct-only Mini, use
+an operator-supplied native Iroh ticket with private LAN addresses instead; this
+does not enable public discovery. The older code-based local setup stays available. No remote enrollment, reusable invitation,
+password, secret exchange, or account sync is involved. Existing paired
+devices do not have to re-pair. Each iPhone/Muffly account has its own local
+Keychain identity; revoke that exact public key if access should stop.
+
+The installed root-managed Mini service requires a newly reviewed host
+profile that exposes this exact local operator command. This source change
+does not modify installed code, the privileged manager, or the live service.
+Do not edit the protected controller directory or share its private identity
+file. Keep the previous SPAKE2+ enrollment flow available.
 
 ## Verify on macOS
 
@@ -114,5 +150,5 @@ No deployment or hardware activation is part of this build.
    - The iPhone first tries the saved direct address for two seconds without public discovery. Only if the current Keychain identity has explicitly enabled Remote access does it then resolve the pinned Mini ID using the native N0 preset. Consent is off by default for existing and new LAN pairings. The pinned FFI does not expose a resolver-only discovery configuration. Old LAN-only tickets and key-only pins work without changing their identity. A relay or a stale route never grants authorization. Do not re-pair just because the address changed.
    - Opting into remote access publishes reachability information for the Mini's cryptographic endpoint ID through N0, and an explicitly opted-in away-phone likewise uses N0 for rendezvous, which may publish its own ID and coordinates. The providers and peers may observe IP/relay metadata; never publish household labels, light state, pairing codes, or private keys. Relayed application traffic is encrypted and authenticated end to end. Unknown/revoked IDs still get no application response.
    - The installed Manual package currently hardcodes `relay: false` in its administrator-approved `controlled.mjs`; its pinned launch and health checks require no relay. This code change alone cannot enable remote real lights. The operator package/profile must be separately reviewed against the exact new baseline, preserving keys, grants, schedules and restricted service identity. Check the operational listener and authenticated read-only phone connection across different networks, without enabling remote enrollment. Keep local control available during a relay/DNS outage. Do not weaken the existing updater trust or write unreviewed files into the installed tree. Keep schedules running under the service owner.
-6. For a lost phone, incomplete acknowledgement or failed Keychain write, use `node serve.js list` in a private terminal to review the approved public IDs. Use `node serve.js revoke PHONE_PUBLIC_ID` for the affected grant. Revocation blocks further requests on existing connections and new connections. Review any saved schedules separately. If the correct grant is uncertain, stop the server, revoke all uncertain grants individually and re-enroll intentionally. There is no local trust-by-ID command and no remote administrator RPC.
+6. For a lost phone, incomplete acknowledgement or failed Keychain write, use `node serve.js list` in a private terminal to review the approved public IDs. Use `node serve.js revoke PHONE_PUBLIC_ID` for the affected grant. Revocation blocks further requests on existing connections and new connections. Review any saved schedules separately. If the correct grant is uncertain, stop the server, revoke all uncertain grants individually and re-enroll intentionally. Local public-key approval requires the reviewed operator command above; there is no remote administrator RPC.
 7. The server always constructs `hardware(root, false)`. No RPC or environment flag can unlock it. Require independent protocol and implementation review, physical iPhone and LAN checks, and separate approval for a controlled hardware test. Before an activation change, check a disabled schedule and empty room selection. Verify stop and recovery, then let the owner explicitly choose rooms, times and durations. Recheck real power, transitions, color limits and Apple Home coexistence before unattended use.
