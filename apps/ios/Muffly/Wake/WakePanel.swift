@@ -147,7 +147,7 @@ private struct WakeControls: View {
                 }
             }
             Section {
-                DatePicker("Wake up", selection: $clock.draft.time, displayedComponents: [.date, .hourAndMinute])
+                wakeTimePicker
                 if clock.owner != nil {
                     Toggle("Sunrise lights", isOn: $clock.draft.sunrise)
                         .onChange(of: clock.draft.sunrise) {
@@ -162,22 +162,65 @@ private struct WakeControls: View {
             if clock.draft.sunrise { lights }
             Section {
                 if let message = clock.message { Text(message).font(.callout) }
-                if clock.draft.sunrise, let problem = clock.draft.problem(at: .now), clock.draft.time > .now {
-                    Text(problem + " The sound alarm can still be set.").foregroundStyle(.secondary)
-                }
                 if clock.busy {
                     ProgressView("Updating…")
                 } else {
-                    Button(clock.selected == nil ? "Set alarm" : "Update alarm") {
-                        Task { await clock.apply() }
-                    }
-                    .disabled(clock.draft.time <= .now || (clock.alarms?.isEmpty == false && clock.selected == nil))
+                    alarmAction
                 }
             } footer: {
-                Text("Sound is set on this iPhone at the selected date and time. If Home is unavailable, sound works and you can retry sunrise later.")
+                if clock.draft.sunrise {
+                    Text("If Home is unavailable, you can still set the alarm on this iPhone and retry sunrise later.")
+                }
             }
         }
         .disabled(clock.busy)
+    }
+
+    private var wakeTimePicker: some View {
+        TimelineView(.everyMinute) { context in
+            VStack(alignment: .leading, spacing: 8) {
+                DatePicker("Wake up", selection: $clock.draft.time, displayedComponents: [.date, .hourAndMinute])
+                // Keep the controls below the picker in place when the date is corrected.
+                HStack {
+                    if clock.draft.hasFutureMinute(at: context.date) {
+                        Text(clock.draft.time, format: .dateTime.weekday(.wide).month(.wide).day().hour().minute())
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Choose a future time").foregroundStyle(.red)
+                        if let tomorrow = clock.draft.timeTomorrow(after: context.date) {
+                            Spacer()
+                            let onHour = Calendar.current.component(.minute, from: tomorrow) == 0
+                            let format: Date.FormatStyle = onHour ? .dateTime.hour() : .dateTime.hour().minute()
+                            Button("Tomorrow at \(tomorrow, format: format)") {
+                                clock.draft.time = tomorrow
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                }
+                .font(.subheadline)
+                .frame(minHeight: 32)
+            }
+        }
+    }
+
+    private var alarmAction: some View {
+        TimelineView(.everyMinute) { context in
+            let future = clock.draft.hasFutureMinute(at: context.date)
+            VStack(alignment: .leading, spacing: 8) {
+                if future, clock.draft.sunrise, let problem = clock.draft.problem(at: context.date) {
+                    Text(problem + " The sound alarm can still be set.").foregroundStyle(.secondary)
+                }
+                Button {
+                    Task { await clock.apply() }
+                } label: {
+                    Text(clock.selected == nil ? "Set alarm" : "Update alarm")
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .disabled(!future || (clock.alarms?.isEmpty == false && clock.selected == nil))
+            }
+        }
     }
 
     @ViewBuilder private var lights: some View {
@@ -233,3 +276,16 @@ private struct WakeControls: View {
     }
 }
 #endif
+
+extension WakePlan {
+    func hasFutureMinute(at now: Date, calendar: Calendar = .current) -> Bool {
+        // WakeClock.apply schedules the start of the selected minute.
+        calendar.compare(time, to: now, toGranularity: .minute) == .orderedDescending
+    }
+
+    func timeTomorrow(after now: Date, calendar: Calendar = .current) -> Date? {
+        guard let tomorrow = calendar.dateInterval(of: .day, for: now)?.end else { return nil }
+        return calendar.date(bySettingHour: calendar.component(.hour, from: time),
+                             minute: calendar.component(.minute, from: time), second: 0, of: tomorrow)
+    }
+}
