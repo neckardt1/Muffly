@@ -135,6 +135,7 @@
 .tasks-read-list { display: flex; align-items: center; justify-content: space-between; }
 .tasks-zone { border-top: 1px solid var(--tasks-line); padding-top: .65rem; }
 .tasks-field-pair { display: grid; grid-template-columns: 1fr 1fr; gap: .7rem; }
+.tasks-field-pair input { width: auto; justify-self: stretch; }
 .tasks-form-actions { display: flex; gap: .4rem; justify-content: flex-end; margin-top: 1rem; flex-wrap: wrap; }
 .tasks-form-actions button { min-height: 42px; padding: .35rem .7rem; border-radius: 5px; font-size: .88rem; font-weight: 600; }
 .tasks-form-actions .tasks-focus-action { margin-right: auto; color: var(--tasks-accent); }
@@ -179,6 +180,8 @@
   .tasks-add:active:not(:disabled) { filter: brightness(.88); }
   .tasks-heading time { grid-column: 1; grid-row: 2; font-size: .9rem; font-weight: 600; }
   .tasks-heading-weekday { display: inline; }
+  /* Muffly supplies its own dock outside the WebView and omits the web navigation. */
+  :root:has(.tasks-mobile-tabs):not(:has(.topbar)) { --mobile-nav-height: 0px; }
   :root:has(.tasks-mobile-tabs) {
     scroll-padding-bottom: calc(var(--mobile-nav-height) + var(--guide-height, 0px) + var(--tasks-dock-height));
   }

@@ -361,7 +361,7 @@ export function TasksPage({ adapter, isCurrent, renderHome, footer }: TaskLayout
           <nav aria-label="Task views" className="tasks-mobile-tabs">
             <ViewButtons active={currentList || view === "completed" ? "browse" : view} choose={chooseView} />
           </nav>
-          {lists.length > 0 && <button type="button" className="tasks-add" aria-label="Add task" title="Add task" disabled={busy} onClick={create}>
+          {(lists.length > 0 || (!snapshot && loading)) && <button type="button" className="tasks-add" aria-label="Add task" title="Add task" disabled={busy} onClick={create}>
             <TaskIcon name="add" /><span>Add task</span></button>}
         </div>
       </header>
