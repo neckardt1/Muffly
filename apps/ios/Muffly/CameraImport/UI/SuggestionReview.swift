@@ -126,26 +126,14 @@ private struct PickInspector: View {
 
     var body: some View {
         let items = model.suggestions
-        VStack(spacing: 8) {
+        Group {
             if let index = items.firstIndex(where: { $0.id == selection }) {
                 let item = items[index]
                 let comparison = peeking ? item.savedWinner : nil
                 let imageURL = comparison?.preview ?? item.inspectorURL
-                HStack {
-                    Button { move(-1) } label: { Image(systemName: "chevron.left").frame(width: 44, height: 44) }
-                        .disabled(index == 0).accessibilityLabel("Previous photo")
-                    Text("\(index + 1) / \(items.count)").monospacedDigit()
-                    Button { move(1) } label: { Image(systemName: "chevron.right").frame(width: 44, height: 44) }
-                        .disabled(index + 1 == items.count).accessibilityLabel("Next photo")
-                    Spacer()
-                    Button("Done") { dismiss() }
-                }
-                .padding(.horizontal).tint(.white).disabled(model.deciding)
-                ZoomPhoto(url: imageURL, swipe: { step in if comparison == nil { move(step) } })
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .id(imageURL).accessibilityLabel(comparison == nil ? item.shot.original.name : "Already saved winner")
-                    .accessibilityHint("Pinch or double tap to zoom.")
-                VStack(spacing: 8) {
+                PhotoViewer(index: index, count: items.count, source: .file(imageURL),
+                            name: comparison == nil ? item.shot.original.name : "Already saved winner",
+                            controlsDisabled: model.deciding, swipeEnabled: comparison == nil, move: move) {
                     if comparison == nil {
                         Text(item.shot.original.name + " · " + item.rating).font(.subheadline)
                     } else if let comparison {
@@ -165,13 +153,10 @@ private struct PickInspector: View {
                         }
                     }
                 }
-                .padding(.horizontal).padding(.bottom, 8)
             } else {
                 Button("Done") { dismiss() }
             }
         }
-        .background(Color.black.ignoresSafeArea())
-        .preferredColorScheme(.dark)
         .onChange(of: selection) { _, _ in peeking = false }
     }
 
@@ -181,13 +166,55 @@ private struct PickInspector: View {
     }
 }
 
+struct PhotoViewer<Footer: View>: View {
+    let index: Int
+    let count: Int
+    let source: ZoomPhoto.Source
+    let name: String
+    var controlsDisabled = false
+    var swipeEnabled = true
+    let move: (Int) -> Void
+    @ViewBuilder let footer: () -> Footer
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 8) {
+            HStack {
+                Button { move(-1) } label: { Image(systemName: "chevron.left").frame(width: 44, height: 44) }
+                    .disabled(index == 0).accessibilityLabel("Previous photo")
+                Text("\(index + 1) / \(count)").monospacedDigit()
+                Button { move(1) } label: { Image(systemName: "chevron.right").frame(width: 44, height: 44) }
+                    .disabled(index + 1 == count).accessibilityLabel("Next photo")
+                Spacer()
+                Button("Done") { dismiss() }
+            }
+            .padding(.horizontal).tint(.white).disabled(controlsDisabled)
+            ZoomPhoto(source: source) { step in if swipeEnabled { move(step) } }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .id(source).accessibilityLabel(name)
+                .accessibilityHint("Pinch or double tap to zoom.")
+            VStack(spacing: 8) { footer() }
+                .padding(.horizontal).padding(.bottom, 8)
+        }
+        .background(Color.black.ignoresSafeArea())
+        .preferredColorScheme(.dark)
+    }
+}
+
 struct ZoomPhoto: UIViewRepresentable {
-    let url: URL
+    enum Source: Hashable {
+        case file(URL), preview(Data)
+    }
+
+    let source: Source
     let swipe: (Int) -> Void
 
     func makeUIView(context: Context) -> Canvas {
         let view = Canvas()
-        view.configure(UIImage(contentsOfFile: url.path))
+        switch source {
+        case .file(let url): view.configure(UIImage(contentsOfFile: url.path))
+        case .preview(let data): view.configure(UIImage(data: data))
+        }
         return view
     }
 
