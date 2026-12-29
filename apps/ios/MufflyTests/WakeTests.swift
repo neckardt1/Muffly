@@ -46,6 +46,20 @@ struct WakeTests {
         #expect(draft.hasFutureMinute(at: afternoon, calendar: calendar))
     }
 
+    @Test func countdownUsesScheduledMinuteAndElapsedTime() throws {
+        let wake = WakePlan(time: eight + 50)
+        #expect(wake.minutesUntilWake(at: eight - 1) == 1)
+        #expect(wake.minutesUntilWake(at: eight + 1) == 0)
+        #expect(wake.minutesUntilWake(at: eight + 60) == -1)
+        #expect(wake.minutesUntilWake(at: eight - 25 * 3600) == 1500)
+
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(identifier: "America/Los_Angeles"))
+        let before = try #require(calendar.date(from: DateComponents(year: 2026, month: 3, day: 8, hour: 1, minute: 55)))
+        let after = try #require(calendar.date(from: DateComponents(year: 2026, month: 3, day: 8, hour: 3, minute: 10)))
+        #expect(WakePlan(time: after).minutesUntilWake(at: before, calendar: calendar) == 15)
+    }
+
     @Test func cleanupSurvivesRelaunchAndRename() throws {
         var receipt = WakeReceipt(plan: WakePlan(time: eight))
         let id = UUID()
