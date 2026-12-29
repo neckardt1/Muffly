@@ -182,9 +182,17 @@ private struct WakeControls: View {
                 DatePicker("Wake up", selection: $clock.draft.time, displayedComponents: [.date, .hourAndMinute])
                 // Keep the controls below the picker in place when the date is corrected.
                 HStack {
-                    if clock.draft.hasFutureMinute(at: context.date) {
-                        Text(clock.draft.time, format: .dateTime.weekday(.wide).month(.wide).day().hour().minute())
-                            .foregroundStyle(.secondary)
+                    let minutes = clock.draft.minutesUntilWake(at: context.date)
+                    if minutes > 0 {
+                        adjustment(earlier: true).disabled(minutes <= 15)
+                        VStack(spacing: 2) {
+                            Text(clock.draft.time, format: .dateTime.weekday(.wide))
+                            let interval = Duration.seconds(minutes * 60)
+                            Text("In \(interval, format: .units(allowed: [.days, .hours, .minutes], width: .abbreviated))")
+                                .monospacedDigit().foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        adjustment(earlier: false)
                     } else {
                         Text("Choose a future time").foregroundStyle(.red)
                         if let tomorrow = clock.draft.timeTomorrow(after: context.date) {
@@ -199,9 +207,20 @@ private struct WakeControls: View {
                     }
                 }
                 .font(.subheadline)
-                .frame(minHeight: 32)
+                .frame(minHeight: 44)
             }
         }
+    }
+
+    private func adjustment(earlier: Bool) -> some View {
+        Button {
+            clock.draft.time.addTimeInterval(earlier ? -15 * 60 : 15 * 60)
+        } label: {
+            Text(earlier ? "−15 min" : "+15 min")
+                .frame(minWidth: 72, minHeight: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel(earlier ? "15 minutes earlier" : "15 minutes later")
     }
 
     private var alarmAction: some View {
@@ -279,8 +298,14 @@ private struct WakeControls: View {
 
 extension WakePlan {
     func hasFutureMinute(at now: Date, calendar: Calendar = .current) -> Bool {
-        // WakeClock.apply schedules the start of the selected minute.
-        calendar.compare(time, to: now, toGranularity: .minute) == .orderedDescending
+        minutesUntilWake(at: now, calendar: calendar) > 0
+    }
+
+    func minutesUntilWake(at now: Date, calendar: Calendar = .current) -> Int {
+        // Match WakeClock.apply's minute precision and count elapsed time across DST.
+        let start = calendar.dateInterval(of: .minute, for: now)?.start ?? now
+        let end = calendar.dateInterval(of: .minute, for: time)?.start ?? time
+        return Int(end.timeIntervalSince(start) / 60)
     }
 
     func timeTomorrow(after now: Date, calendar: Calendar = .current) -> Date? {
