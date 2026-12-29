@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+src=Sources/LightingPAKE
+xcrun --sdk macosx clang++ -std=c++20 -O2 -I"$src" -I"$src/include" \
+    "$src/Botan/botan_all.cpp" "$src/LightingPAKE.cpp" Checks/interop.cpp -o "$dir/interop"
+"$dir/interop"

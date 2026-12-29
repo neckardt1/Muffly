@@ -12,6 +12,7 @@ extension Module {
         case .alarm: "alarm.fill"
         case .nounly: "text.book.closed"
         case .sites: "globe"
+        case .lighting: "lightbulb.fill"
         case .account: "person.crop.circle"
         }
     }
@@ -25,6 +26,7 @@ extension Module {
         case .alarm: .orange
         case .nounly: .indigo
         case .sites: .teal
+        case .lighting: .yellow
         case .account: .secondary
         }
     }
@@ -350,6 +352,7 @@ struct MufflyShell: View {
                             Button("Open apps") { navigate(.apps) }
                         }
                     }
+                case .commands(.lighting): LightingView(owner: account.userID).id(account.userID)
                 case .commands(let app): commands(app)
                 case .work, .practice, .bookManagement: EmptyView()
                 }
@@ -624,6 +627,8 @@ struct MufflyShell: View {
             WakePanel(owner: account.userID, session: wake).id(account.userID)
         case .nounly:
             Section { row("Practice nouns", app.icon, app.color) { nounly() } }
+        case .lighting:
+            EmptyView() // Lighting owns its navigation and connection lifecycle.
         case .sites:
             Section {
                 row("All private sites", app.icon, app.color, data.sites.map { "\($0.count)" }) { web(app, "/sites/") }
@@ -699,7 +704,7 @@ struct MufflyShell: View {
         }
         switch app {
         case .tasks: web(.tasks, "/tasks/")
-        case .habits, .alarm, .account: center(app)
+        case .habits, .alarm, .lighting, .account: center(app)
         case .photos: photos()
         case .books: listen()
         case .nounly: nounly()

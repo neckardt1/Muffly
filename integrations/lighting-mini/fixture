@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+umask 077
+cd "$(dirname "$0")"
+export TOKIO_WORKER_THREADS=2
+unset MINI_CONTROLLER
+fixture="$HOME/Developer/MufflyLightingFixture"
+mkdir -p "$fixture"
+exec node --permission --allow-addons --allow-fs-read="$PWD" \
+  --allow-fs-read="$fixture" --allow-fs-write="$fixture" fixture.js

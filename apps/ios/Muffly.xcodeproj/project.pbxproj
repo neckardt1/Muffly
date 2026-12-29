@@ -5,6 +5,11 @@
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXBuildFile section */
+		C3911A170000000000000006 /* LightingPAKE in Frameworks */ = {isa = PBXBuildFile; productRef = C3911A170000000000000005 /* LightingPAKE */; };
+		C3911A170000000000000003 /* IrohLib in Frameworks */ = {isa = PBXBuildFile; productRef = C3911A170000000000000002 /* IrohLib */; };
+/* End PBXBuildFile section */
+
 /* Begin PBXContainerItemProxy section */
 		38CA3C485B8D839D00000001 = {
 			isa = PBXContainerItemProxy;
@@ -26,7 +31,7 @@
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
-		38CA3C485B8D839D00000008 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		38CA3C485B8D839D00000008 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (C3911A170000000000000006 /* LightingPAKE in Frameworks */, C3911A170000000000000003 /* IrohLib in Frameworks */,); runOnlyForDeploymentPostprocessing = 0; };
 		38CA3C485B8D839D00000009 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXFrameworksBuildPhase section */
 
@@ -64,6 +69,7 @@
 			dependencies = ();
 			fileSystemSynchronizedGroups = (38CA3C485B8D839D00000006 /* Muffly */,);
 			name = Muffly;
+			packageProductDependencies = (C3911A170000000000000005 /* LightingPAKE */, C3911A170000000000000002 /* IrohLib */,);
 			productName = Muffly;
 			productReference = 38CA3C485B8D839D00000004 /* Muffly.app */;
 			productType = "com.apple.product-type.application";
@@ -104,6 +110,7 @@
 			knownRegions = (en, Base,);
 			mainGroup = 38CA3C485B8D839D00000010;
 			minimizedProjectReferenceProxies = 1;
+			packageReferences = (C3911A170000000000000004 /* XCLocalSwiftPackageReference "LightingPAKE" */, C3911A170000000000000001 /* XCRemoteSwiftPackageReference "iroh-ffi" */,);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 38CA3C485B8D839D00000011;
 			projectDirPath = "";
@@ -128,6 +135,33 @@
 /* Begin PBXTargetDependency section */
 		38CA3C485B8D839D00000019 = {isa = PBXTargetDependency; target = 38CA3C485B8D839D00000003; targetProxy = 38CA3C485B8D839D00000001; };
 /* End PBXTargetDependency section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		C3911A170000000000000004 /* XCLocalSwiftPackageReference "LightingPAKE" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = LightingPAKE;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		C3911A170000000000000001 /* XCRemoteSwiftPackageReference "iroh-ffi" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/n0-computer/iroh-ffi.git";
+			requirement = {kind = exactVersion; version = 2.0.0; };
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		C3911A170000000000000005 /* LightingPAKE */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = LightingPAKE;
+		};
+		C3911A170000000000000002 /* IrohLib */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = C3911A170000000000000001 /* XCRemoteSwiftPackageReference "iroh-ffi" */;
+			productName = IrohLib;
+		};
+/* End XCSwiftPackageProductDependency section */
 
 /* Begin XCBuildConfiguration section */
 		38CA3C485B8D839D00000021 /* Debug */ = {

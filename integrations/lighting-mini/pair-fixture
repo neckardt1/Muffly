@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+umask 077
+cd "$(dirname "$0")"
+unset MINI_CONTROLLER
+export TOKIO_WORKER_THREADS=2
+runtime="$HOME/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin"
+if [ -x "$runtime/node" ]; then PATH="$runtime:$PATH"; export PATH; fi
+exec node pair-fixture.js "$@"

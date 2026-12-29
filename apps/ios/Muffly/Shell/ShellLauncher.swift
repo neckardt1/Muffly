@@ -13,6 +13,7 @@ extension ShellCatalog.Entry {
         case .nounly: .launcherNounly
         case .alarm: .launcherAlarm
         case .sites: .launcherSites
+        case .lighting: .launcherLighting
         case .account, nil: nil
         }
     }

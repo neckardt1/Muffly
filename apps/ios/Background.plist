@@ -2,6 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>NSBonjourServices</key>
+    <array><string>_muffin-pair._udp</string></array>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Lighting finds your Mac mini nearby and connects directly to read and save light schedules.</string>
     <key>NSAlarmKitUsageDescription</key>
     <string>Muffly rings the wake-up alarm you set on this iPhone.</string>
     <key>NSHomeKitUsageDescription</key>
