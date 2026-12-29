@@ -400,10 +400,22 @@ export async function checkExperience(origin, remote) {
       window.pending=muffly("tasks.read").then(()=>"received data",error=>error.message);
     });
     await delayed;
-    await embedded.evaluate(()=>window.dispatchEvent(new Event("mufflycover")));
+    // Apps is a translucent sheet. Keep the draft painted but suspend the bridge.
+    const showApps = () => embedded.evaluate(() =>
+      window.dispatchEvent(new CustomEvent("mufflycover", {detail:"apps"})));
+    await showApps();
+    const publishedFrame = embedded.locator("iframe.experience");
+    await embedded.locator("iframe.experience[inert]").waitFor();
+    await checkViewport();
+    assert.equal(await nativeFrame.evaluate(()=>scrollY),640);
     gate.resolve(); hold=false;
     assert.equal(await nativeFrame.evaluate(()=>window.pending),"Screen inactive. Check current state.");
     assert.equal(await nativeFrame.evaluate(()=>muffly("open",{path:"/"}).then(()=>true,()=>false)),false);
+    // Losing foreground while Apps is open must still hide the document.
+    await embedded.evaluate(()=>window.dispatchEvent(new Event("mufflycover")));
+    await publishedFrame.waitFor({state:"hidden"});
+    await showApps();
+    await publishedFrame.waitFor();
     await local.locator("button").evaluate(button => {
       button.dataset.draft="retained";
       window.addEventListener("mufflychange",async()=>button.dataset.feedback=(await muffly("state")).feedback);
@@ -417,6 +429,7 @@ export async function checkExperience(origin, remote) {
     await resync;
     await embedded.locator("iframe.experience").waitFor();
     await local.locator('button[data-draft="retained"]').waitFor();
+    assert.equal(await publishedFrame.evaluate(frame=>frame.inert),false);
     await checkViewport();
     assert.equal(await nativeFrame.evaluate(()=>scrollY),640);
     delayRegistry = false;

@@ -311,9 +311,11 @@ struct MufflyShell: View {
         }
     }
 
-    private var interactive: Bool {
-        phase == .active && !showApps && !showAccount && browser == nil && !replayingIntro
+    private var showingExperience: Bool {
+        visibleApp != nil && phase == .active && !showAccount && browser == nil && !replayingIntro
     }
+
+    private var interactive: Bool { showingExperience && !showApps }
 
     // Retain both sides of a Home switch only after visiting them. Replacing
     // the publication, leaving Home or changing accounts drops the hidden page.
@@ -321,8 +323,8 @@ struct MufflyShell: View {
         let paired = screen.pairedHome(in: catalog, revision: pairedRevision)
         return ZStack {
             if let owner = account.userID, let app = visibleApp ?? paired {
-                WebModule(account: account, owner: owner, path: app.path, visible: interactive && visibleApp != nil,
-                          openExternal: openBrowser, experience: .init(app: app, current: {
+                WebModule(account: account, owner: owner, path: app.path, visible: interactive,
+                          openExternal: openBrowser, experience: .init(app: app, behindApps: showingExperience && showApps, current: {
                     interactive && account.userID == owner && visibleApp?.id == app.id && visibleApp?.revision == app.revision
                 }, open: accept, refresh: { Task { await store.refresh(account) } }))
                 .id(owner.uuidString + ":" + app.id + ":" + app.revision)
