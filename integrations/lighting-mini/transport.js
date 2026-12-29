@@ -23,9 +23,15 @@ function key(dir) {
 
 export async function bind({ secret, loopback = true, relay = false, port = 0, lan } = {}) {
   const b = Endpoint.builder();
-  // Tickets supply addresses directly. No public DNS publishing or lookup.
-  b.applyMinimal();
-  b.relayMode(relay && !loopback ? RelayMode.defaultMode() : RelayMode.disabled());
+  // Only the enrolled operational service opts in to the native N0 preset:
+  // signed endpoint-address publication/lookup, relay rendezvous and direct
+  // hole punching. Local fixtures and local enrollment remain offline-only.
+  if (relay && (loopback || lan)) throw Error("Remote mode requires the operational service");
+  if (relay) b.applyN0();
+  else {
+    b.applyMinimal();
+    b.relayMode(RelayMode.disabled());
+  }
   b.bindAddr((loopback ? "127.0.0.1:" : (lan?.address ?? "0.0.0.0") + ":") + port);
   b.bindAddr((loopback || lan ? "[::1]:" : "[::]:") + port);
   b.alpns([ALPN]);
@@ -58,6 +64,7 @@ export async function listen({
   lan,
 }) {
   if (pairing && (relay || (!loopback && !lan))) throw Error("Enrollment requires a local-only route");
+  if (relay && (loopback || lan)) throw Error("Remote mode requires the operational service");
   const ep = await bind({ secret: key(dir), loopback, relay, port, lan });
   if (relay && !loopback) await bounded(ep.online(), 8000).catch(() => {});
   const address = lan

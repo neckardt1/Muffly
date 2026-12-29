@@ -166,6 +166,12 @@ struct LightingView: View {
             DisclosureGroup("Paired devices", isExpanded: $showDetails) {
                 phone
                 if let id = store.miniID { mini(id) }
+                Toggle("Remote access", isOn: Binding(get: { store.remoteEnabled }, set: {
+                    store.setRemoteEnabled($0, owner: owner)
+                }))
+                .disabled(store.busy)
+                Text(LightingPeer.remoteDisclosure)
+                    .font(.footnote).foregroundStyle(.secondary)
                 Button("Forget Mini", role: .destructive) { forgetting = true }.disabled(store.saving || store.sending)
             }
         } footer: {
@@ -187,6 +193,11 @@ struct LightingView: View {
                     Button("Reload schedule") { discarding = true }
                 } else {
                     Button(failure == .unknown ? "Check latest state" : "Reconnect") { store.refresh() }
+                    if !store.remoteEnabled && (failure == .offline || failure == .timeout) {
+                        Button("Enable remote access and reconnect") { store.setRemoteEnabled(true, owner: owner) }
+                        Text(LightingPeer.remoteDisclosure)
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                 }
             } else if store.synced == nil {
                 ProgressView("Connecting to Mini…")

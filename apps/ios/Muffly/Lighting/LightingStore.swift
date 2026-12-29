@@ -4,6 +4,7 @@ import Observation
 @Observable @MainActor
 final class LightingStore {
     private var identity: LightingIdentity?
+    private var identityOwner: UUID?
     private var peer: LightingPeer?
     private var request: Task<Void, Never>?
     private(set) var phoneID = ""
@@ -27,6 +28,7 @@ final class LightingStore {
     var draft: LightingSchedule?
 
     var busy: Bool { request != nil }
+    var remoteEnabled: Bool { identity?.remoteEnabled == true }
     var needsApprovalReview: Bool { !busy && miniID == nil && identity?.approvalPending == true }
     var changed: Bool { draft != confirmed?.schedule }
     var paused: Bool { confirmed?.recovery != nil }
@@ -42,6 +44,7 @@ final class LightingStore {
             let identity = try LightingIdentity.load(for: owner)
             phoneID = try identity.phoneID
             self.identity = identity
+            identityOwner = owner
             if let ticket = identity.ticket {
                 miniID = try LightingPeer.address(ticket).id().description
                 refresh()
@@ -128,6 +131,19 @@ final class LightingStore {
         sending = false
         synced = nil
         route = nil
+    }
+
+    // Consent belongs to this Keychain identity, not to the Mini or a global
+    // app setting. Never interrupt an in-flight write to change routes.
+    func setRemoteEnabled(_ enabled: Bool, owner: UUID?) {
+        guard !busy, owner == identityOwner, var identity, identity.ticket != nil,
+              identity.remoteEnabled != enabled else { return }
+        identity.remoteEnabled = enabled
+        do { try identity.store(for: owner) }
+        catch { failure = .keychain; return }
+        close()
+        self.identity = identity
+        refresh()
     }
 
     func refresh(discard: Bool = false) {

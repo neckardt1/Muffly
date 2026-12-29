@@ -45,6 +45,10 @@ After verifying confirmP and the current deadline, the Mini consumes the window 
 
 Run the first P256-SHA256 known answer in [RFC 9383 Appendix C](https://www.rfc-editor.org/rfc/rfc9383.html#appendix-C) using the vector bundled with the pinned Botan source. The separate public profile check uses synthetic password `ABCDEFGHJK`, salt bytes 00 through 0f, window 10 through 1f, phone 20 through 3f and Mini 40 through 5f, all counting upward in hex. SHA-256 of the serialized Botan registration record is `a6d4b87da1d88d74e54c5ebb85fb8ef6a5cad1451b5da55c771b13bf91347a39`. Only salt, password, role IDs and profile enter registration. The window and public keys enter the session context. These inputs are for tests only.
 
+## Remote operational discovery
+
+Enrollment stays local and never uses N0 discovery or a relay. A successful enrollment pins the Mini's Iroh endpoint ID; its saved addresses are only reachability hints. Operational sessions try the direct hint using the minimal preset, then resolve the same pinned ID via native N0 discovery and relays. An ID-only native EndpointTicket is also a valid operational pin, never an enrollment route. No address, discovered relay or claimed JSON ID can replace the trusted key. N0 rendezvous authenticates both endpoint identities and carries encrypted QUIC, preferring a direct path when available. Remote lookup failure is a transport error, not a reason to unpair or trust a new identity. The existing Mini grant allowlist applies to every request, including over relays. The remote listener does not advertise the pairing ALPN, and fallback occurs only before sending a request (never automatically retry a write). Production remote enablement requires the reviewed host profile.
+
 ## Schedule connection
 
 ALPN is `muffin-lighting/1`. The Mini verifies the remote Iroh ID at connection time and again after receiving each request. A revoked or unknown ID gets no state. Each request and response uses a new bidirectional stream on a fresh or reused connection, framed as above with a 65536-byte limit per direction. Close the connection on timeout. Allow 15 seconds for dialing and 10 seconds per RPC.
