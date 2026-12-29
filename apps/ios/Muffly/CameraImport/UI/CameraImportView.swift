@@ -356,7 +356,7 @@ struct CameraImportView: View {
                     get: { model.allowsCellularPhotos }, set: { model.setAllowsCellularPhotos($0) }
                 ))
                 .font(.subheadline).disabled(model.changingPhotoNetwork)
-                expandable("Transfer data", detail: "Photo payload bytes measured this run, including observed partial transfers. Estimates exclude protocol overhead and can grow as the shortlist arrives. Downloads use an estimated 8 MB per pending edit until a measured average is available; rejected edits need no JPEG download.") {
+                expandable("Transfer data", detail: "Photo payload bytes measured this run, including observed partial transfers. Estimates exclude protocol overhead and can grow as the shortlist arrives. Downloads use an estimated 8 MB per pending edit until a measured average is available. Rejected edits need no download.") {
                     VStack(spacing: 5) {
                         row("Sent", "\(bytes(state.usage.uploaded))", "arrow.up", color: uploadColor)
                         row("Known upload", "\(bytes(state.plannedUploadBytes))\(state.burstsDone < state.bursts ? " +" : "")", "chart.bar")
@@ -384,7 +384,7 @@ struct CameraImportView: View {
     private var editDetail: String {
         let summary = model.queueCurrent && !work.outstanding.isEmpty
             ? "\(model.waitingEdits) waiting for upload · \(model.blockedEdits) blocked. " : ""
-        return summary + "Progress includes unfinished batches. The total grows with the shortlist. Only uploaded originals queue. Dot compares finished edits before any JPEG downloads."
+        return summary + "Progress includes unfinished batches. The total grows with the shortlist. Only uploaded originals queue. Dot compares the edits before this phone downloads the picks."
     }
 
     @ViewBuilder private var transferStages: some View {
@@ -392,7 +392,7 @@ struct CameraImportView: View {
         let ranked = sample ? state.burstsDone : work.ranked
         let edits = sample ? state.edits : work.edits
         let edited = sample ? state.serverEditsDone : work.edited
-        let received = sample ? state.jpegDownloadsDone : work.received
+        let received = sample ? state.editDownloadsDone : work.received
         let rates = state.liveRates(
             running: model.processing && !model.stopped && !model.waitingForWiFi && !model.changingPhotoNetwork,
             workload: sample ? nil : work,
@@ -421,11 +421,11 @@ struct CameraImportView: View {
                 }
             }
         }
-        expandable("JPEG downloads", detail: "\(state.jpegDownloadsInFlight) active · \(state.jpegDownloadsQueued) queued on this phone. Unchanged stills use the local file. Up to two downloads at once. \(bytes(state.usage.downloaded)) received this run.") {
-            let transferring = state.jpegDownloadsInFlight + state.jpegDownloadsQueued > 0
-            let detail = transferring ? " · " + transferStatus(state.jpegDownloadsInFlight, state.jpegDownloadsQueued,
+        expandable("Edit downloads", detail: "\(state.editDownloadsInFlight) active · \(state.editDownloadsQueued) queued on this phone. Unchanged stills use the local file. Up to two downloads at once. \(bytes(state.usage.downloaded)) received this run.") {
+            let transferring = state.editDownloadsInFlight + state.editDownloadsQueued > 0
+            let detail = transferring ? " · " + transferStatus(state.editDownloadsInFlight, state.editDownloadsQueued,
                                                                rate: rates.downloads) : ""
-            row("JPEG downloads", "\(received) received" + detail, "arrow.down.circle.fill", color: downloadColor)
+            row("Edit downloads", "\(received) received" + detail, "arrow.down.circle.fill", color: downloadColor)
         }
     }
 

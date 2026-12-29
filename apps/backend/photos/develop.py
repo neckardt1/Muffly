@@ -8,6 +8,7 @@ import struct
 import subprocess
 from threading import BoundedSemaphore, Lock
 
+from heic import render_heic
 from metrics import timed
 
 
@@ -97,10 +98,11 @@ def select(folder, count, ranked=False, shortlist=False):
     return pick
 
 
-def judge(folder):
+def judge(folder, name='result.heic'):
     # Judge the exported pixels after the last adjustment, not an intermediate proof.
+    source = 'heic:result.heic[0]' if name=='result.heic' else 'jpeg:result.jpg[0]'
     subprocess.run(sandbox(folder)+['convert','-define','jpeg:size=1600x1600',
-        '-limit','area','24MP','-limit','disk','128MiB','jpeg:result.jpg[0]','-auto-orient',
+        '-limit','memory','256MiB','-limit','disk','768MiB',source,'-auto-orient',
         '-thumbnail','1600x1600>','-strip','finished.jpg'],check=True,capture_output=True,timeout=45)
     options = ['save','review','reject']
     verdict = decide('codex_final',folder,['finished.jpg'],
@@ -153,8 +155,11 @@ def sidecar(ev, vibrance):
 
 def render(folder, raw, name, settings, full=False):
     (folder/'edit.xmp').write_text(sidecar(*settings))
-    # Downsample early only for the 1120px working proofs. Full export keeps
-    # the original full-resolution pipeline and JPEG quality.
+    if full and name=='result.heic':
+        with timed('darktable_export', render_slot):
+            render_heic(folder, raw, folder/name, sandbox(folder))
+        return
+    # Keep the original full-size JPEG 95 pipeline for pre-HEIC imports.
     size = [] if full else ['--width','1120','--height','1120','--hq','false']
     with timed('darktable_export' if full else 'darktable_proof', render_slot):
         subprocess.run(sandbox(folder)+['darktable-cli',raw,'edit.xmp',name,*size,'--core',
@@ -165,7 +170,7 @@ def render(folder, raw, name, settings, full=False):
         raise ValueError('Invalid export')
 
 
-def develop(folder, raw, progress, direction=None, export=None):
+def develop(folder, raw, progress, direction=None, export=None, *, legacy_jpeg=False):
     phone = Path(raw).suffix in ('.jpg','.jpeg','.heic','.heif')
     if phone and direction == {}:
         # Dot compares a full-size JPEG. The phone saves the unchanged local
@@ -198,7 +203,7 @@ def develop(folder, raw, progress, direction=None, export=None):
         answer = decide(f'codex_proof_{step+1}',folder,[proof],
             f'You are developing this {source} in darktable. The rendered proof uses {settings[0]} EV '
             f'and vibrance {settings[1]}. Choose ABSOLUTE exposure EV (-2 to 3) and vibrance (0 to 40) '
-            + ('for a natural polished JPEG. Preserve highlights, skin tones, mood and detail. '
+            + ('for a natural polished edit. Preserve highlights, skin tones, mood and detail. '
                'Keep both current values when satisfied.' if direction is None else
                'following this editorial direction: '+direction['delegate']),
             {'ev':{'type':'number'},'vibrance':{'type':'number'}})
@@ -209,14 +214,14 @@ def develop(folder, raw, progress, direction=None, export=None):
         if revised == settings:
             break
         settings = revised
-    progress('Exporting JPEG')
-    target = folder/'result.jpg'
+    progress('Exporting JPEG' if legacy_jpeg else 'Exporting HEIC')
+    target = folder/('result.jpg' if legacy_jpeg else 'result.heic')
     # Keep judgment and any small delegated proof on the VPS. The renderer
     # sees just one image and its numeric sidecar, never the editorial note.
-    if export:
+    if export and not legacy_jpeg:
         xmp = folder/'edit.xmp'
         xmp.write_text(sidecar(*settings))
         if export(folder/raw,xmp,target):
             return target
-    render(folder,raw,'result.jpg',settings,full=True)
+    render(folder,raw,target.name,settings,full=True)
     return target

@@ -2,10 +2,13 @@
 import fcntl
 import os
 from pathlib import Path
-import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
+
+# Python runs in isolated mode. Only the root-owned renderer directory is trusted.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from heic import render_heic
 
 
 def render(stream):
@@ -23,15 +26,10 @@ def render(stream):
         with (Path.home()/'.render.lock').open('a') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX)
             start = time.monotonic()
-            p = subprocess.run(['darktable-cli',source,'edit.xmp','out.jpg','--core','--library',':memory:',
-                '--conf','plugins/imageio/format/jpeg/quality=95','--conf','opencl=true',
-                '--conf','opencl_device_priority=*/*/*/*/*','-d','perf'],cwd=directory,
-                env=dict(os.environ,OMP_NUM_THREADS='2',OMP_THREAD_LIMIT='2',OPENBLAS_NUM_THREADS='1'),
-                capture_output=True,timeout=160,check=True)
+            target = directory/'out.heic'
+            render_heic(directory,source,target,[],gpu=True)
             elapsed = round(1000*(time.monotonic()-start))
-        if not any(b'processed' in line and b'on GPU' in line for line in (p.stdout+p.stderr).splitlines()):
-            raise RuntimeError('OpenCL inactive')
-        return elapsed,(directory/'out.jpg').read_bytes()
+        return elapsed,target.read_bytes()
 
 
 if __name__=='__main__':

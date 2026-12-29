@@ -146,16 +146,16 @@ final class PhotoTransfers: NSObject, URLSessionDataDelegate, URLSessionDownload
     private func recoveredDelivery(_ task: URLSessionTask) -> URL? {
         guard let url = task.originalRequest?.url, task.originalRequest?.httpMethod == "GET" else { return nil }
         let parts = url.pathComponents
-        guard parts.count >= 3, parts.last == "result.jpg",
+        guard parts.count >= 3, let name = parts.last, let format = PhotoResultFormat.result(name),
               let owner = UUID(uuidString: parts[parts.count - 3]),
               let job = UUID(uuidString: parts[parts.count - 2]) else { return nil }
         let ownerPart = owner.uuidString.lowercased()
         let jobPart = job.uuidString.lowercased()
-        guard url == PhotoProject.url.appending(path: "storage/v1/object/authenticated/photos/\(ownerPart)/\(jobPart)/result.jpg")
+        guard url == PhotoProject.url.appending(path: "storage/v1/object/authenticated/photos/\(ownerPart)/\(jobPart)/\(name)")
         else { return nil }
         let folder = URL.applicationSupportDirectory.appendingPathComponent("Photography").appendingPathComponent(ownerPart)
         guard FileManager.default.fileExists(atPath: folder.path) else { return nil }
-        return folder.appendingPathComponent(jobPart + "-delivery.jpg")
+        return folder.appendingPathComponent(jobPart + "-delivery." + format.rawValue)
     }
 
     private func countSent(_ taskID: Int, total: Int64) {
@@ -189,8 +189,10 @@ final class PhotoTransfers: NSObject, URLSessionDataDelegate, URLSessionDownload
                                 didFinishDownloadingTo location: URL) {
         MainActor.assumeIsolated {
             guard let response = downloadTask.response as? HTTPURLResponse,
-                  (200...299).contains(response.statusCode), response.mimeType == "image/jpeg",
-                  response.url == downloadTask.originalRequest?.url else { return }
+                  (200...299).contains(response.statusCode), let url = response.url,
+                  url == downloadTask.originalRequest?.url,
+                  let format = PhotoResultFormat.result(url.lastPathComponent),
+                  response.mimeType == format.mimeType else { return }
             let id = downloadTask.taskIdentifier
             guard let target = downloads[id]?.destination ?? recoveredDelivery(downloadTask) else { return }
             do {

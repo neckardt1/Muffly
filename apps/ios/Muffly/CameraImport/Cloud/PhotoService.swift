@@ -4,13 +4,24 @@ import Observation
 import Network
 #endif
 
+enum PhotoResultFormat: String, Codable, Sendable, CaseIterable {
+    case jpeg = "jpg", heic
+
+    var mimeType: String { self == .heic ? "image/heic" : "image/jpeg" }
+
+    static func result(_ name: String) -> Self? {
+        guard name.wholeMatch(of: #/result(?:-[1-9][0-9]*)?\.(?:jpg|heic)/#) != nil else { return nil }
+        return Self(rawValue: (name as NSString).pathExtension)
+    }
+}
+
 struct PhotoTransferUsage: Sendable, Equatable {
     var previewUploaded: Int64 = 0
     var rawUploaded: Int64 = 0
     var uploaded: Int64 { previewUploaded + rawUploaded }
     var downloaded: Int64 = 0
-    var completedJPEGs = 0
-    var completedJPEGBytes: Int64 = 0
+    var completedEdits = 0
+    var completedEditBytes: Int64 = 0
 }
 
 enum PhotoNetworkPolicy {
@@ -393,7 +404,7 @@ final class SupabasePhotoService: PhotoService {
         let parts = path.split(separator: "/", maxSplits: 2, omittingEmptySubsequences: false)
         guard parts.count == 3, parts[0] == owner,
               let job = UUID(uuidString: String(parts[1])), parts[1] == job.uuidString.lowercased(),
-              raw ? parts[2].wholeMatch(of: #/raw/(?:[0-9]|1[0-9])\.(?:arw|dng|jpg|jpeg|heic|heif)/#) != nil : parts[2].wholeMatch(of: #/result(?:-[1-9][0-9]*)?\.jpg/#) != nil
+              raw ? parts[2].wholeMatch(of: #/raw/(?:[0-9]|1[0-9])\.(?:arw|dng|jpg|jpeg|heic|heif)/#) != nil : PhotoResultFormat.result(String(parts[2])) != nil
         else { throw PhotoServiceError.invalidResponse }
     }
 
@@ -432,6 +443,11 @@ final class SupabasePhotoService: PhotoService {
         request.httpMethod = download == nil ? "POST" : "GET"
         request.setValue(PhotoProject.key, forHTTPHeaderField: "apikey")
         request.setValue(type, forHTTPHeaderField: "Content-Type")
+        // Advertise support only at creation. Old servers ignore this header,
+        // and retries retain the original job or batch delivery format.
+        if path.hasPrefix("rest/v1/rpc/photo_begin") {
+            request.setValue("heic", forHTTPHeaderField: "X-Muffly-Photo-Result")
+        }
         request.httpBody = body
         if let video {
             request.setValue(owner + "/" + video.uuidString.lowercased(), forHTTPHeaderField: PhotoTransfers.videoHeader)
@@ -477,7 +493,8 @@ final class SupabasePhotoService: PhotoService {
             }
             guard (200...299).contains(code) else { throw PhotoServiceError.http(code) }
             if let download {
-                guard response.mimeType == "image/jpeg" else { throw PhotoServiceError.invalidResponse }
+                guard let format = PhotoResultFormat(rawValue: request.url?.pathExtension ?? ""),
+                      response.mimeType == format.mimeType else { throw PhotoServiceError.invalidResponse }
                 if let temporary {
                     let files = FileManager.default
                     if files.fileExists(atPath: download.path) {
@@ -486,11 +503,12 @@ final class SupabasePhotoService: PhotoService {
                         try files.moveItem(at: temporary, to: download)
                     }
                 }
-                guard let size = try download.resourceValues(forKeys: [.fileSizeKey]).fileSize else {
+                guard let size = try download.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                      (1...52_428_800).contains(size) else {
                     throw PhotoServiceError.invalidResponse
                 }
-                usage.completedJPEGs += 1
-                usage.completedJPEGBytes += Int64(size)
+                usage.completedEdits += 1
+                usage.completedEditBytes += Int64(size)
             }
             return data
         }

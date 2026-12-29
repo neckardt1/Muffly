@@ -72,7 +72,7 @@ check the new copies in Photos before any manual cleanup.
 
 For `original_copy: true` in `photo_status`, the importing phone saves a separate copy
 of the exact staged still. The server JPEG is for comparison. An explicit edit uses
-the full-size file in darktable and saves its JPEG. An edited JPEG can lose metadata,
+the full-size file in darktable and saves a full-resolution 10-bit HEIC. An edit can lose metadata,
 HDR or depth. A shared still may lack Live Photo motion or other burst frames.
 Receipts cover the delivered files only. They cannot verify an album or authorize deletion.
 
@@ -80,7 +80,7 @@ Review screens bind to the batch. `photo_reviews(p_owner,p_batch)` lists review 
 with status, choice, edition, frame, score and `original_copy`. Only authenticated owners can fetch a
 stripped `review.jpg` (`review-N.jpg` for edition N) in that job's private directory.
 `photo_choice(p_owner,p_job,p_choice)` queues keep or dismiss by stable job ID. Replays
-of the same decision are safe. A cached JPEG gets an `available` receipt. Only
+of the same decision are safe. A cached result gets an `available` receipt. Only
 `saved` after PhotoKit success or `dismissed` after the durable dismissal confirms a
 choice. The importing phone applies web requests on sync or when delivering a new edit.
 Setting `photos.batches.wake_on_completion` on that private batch before the final
@@ -95,7 +95,7 @@ Earlier clients start with `photo_begin_shortlist`. A ranked parent with `shortl
 children locally, call `photo_keep` for each original pick index and send only the requested
 RAWs. The child has pick 0. Each ticket still grants access to that job alone.
 
-After exporting, Codex judges a stripped image made from the finished JPEG. A rejected edit
+After exporting, Codex judges a stripped image made from the final export. A rejected edit
 goes directly to cleanup. A ready child carries a `verdict` such as
 `{"decision":"review","score":9,"score_tenths":87}` (8.7/10). Display and sort by
 `score_tenths` when present. Older edits use the integer `score` out of ten. The
@@ -104,7 +104,7 @@ Codex's decision is independent of the score. New clients elect at most one wort
 keeper per burst from the finished scores. Other worthwhile edits become optional. A selected
 automatic keeper requires a successful Photos write, while optional edits require a durable local cache.
 Earlier clients retain their existing individual delivery behavior.
-For `review`, persist the full JPEG, display image and account-local suggestion before
+For `review`, persist the full edit, display image and account-local suggestion before
 acknowledging delivery with `photo_action` and `saved`. Both paths checkpoint before the
 receipt. The importing phone can alert when the batch has reviewable edits. Keep and Dismiss run locally.
 
@@ -158,7 +158,7 @@ single-pick behavior. Decode one additional stage, `ranked`, and optional field 
    | rejected | No keeper. Record the reviewed burst. |
    | need_raw | Upload only the picked original to `raw` if non-null (50 MiB maximum). Null means received. |
    | developing | Show `detail` for proof, review and export progress. |
-   | ready | Authenticated download of `result` from the same bucket. Save JPEG via PhotoKit with the local capture date. |
+   | ready | Authenticated download of `result` from the same bucket. Save the returned HEIC or legacy JPEG via PhotoKit with the local capture date. |
    | failed | Show `detail`. Retry transient errors, or cancel and start a new job for corrupt input. |
    | saved, cancelled | Terminal. The worker removes all remote files. |
 
@@ -179,12 +179,32 @@ Never mark a failed save as imported. No local development fallback.
 The VPS user timer runs `python3 -B apps/backend/photos/worker.py` from the trusted checkout
 with the existing private SQL connection, Codex CLI login, bubblewrap, ImageMagick and
 darktable 5.4. Both image tools need HEIC decoding for phone stills (`libheif-plugin-libde265` on Ubuntu 26.04).
+Install `libheif-examples`, `libheif-plugin-x265` and `libimage-exiftool-perl` for exports.
+Release the additive migration through the trusted runner. Keep the existing worker
+until the HEIC-capable iOS build is available and installed. Let active batches
+finish before swapping workers. Verify synthetic JPEG and HEIC deliveries.
+
+The client advertises `X-Muffly-Photo-Result: heic` only on import creation.
+The first successful insert fixes the capability for the entire batch or unbatched
+source job, including child edits and retries. Existing imports and clients without
+that exact header retain full-size JPEG 95 on the local worker. A failed HEIC
+export never downgrades to JPEG.
+
+Edits for capable clients use `result.heic` (`result-N.heic` for edition N), MIME `image/heic`.
+Both renderers export upright 16-bit sRGB PNG from darktable, then use
+[heif-enc](https://github.com/strukturag/libheif/wiki/heif%E2%80%90enc-Command-Line-Tool)
+with x265, quality 82, 10-bit 4:2:0. This is a high-quality SDR setting specific to
+that encoder. The worker checks dimensions, profile, orientation, bit depth and
+size before publishing. It copies capture and camera information and available
+GPS tags. An invalid or oversized render fails the job. Existing JPEG paths and
+unchanged stills remain valid. Proofs, previews, review images and catalogs stay JPEG.
+
 The worker runs up to three independent jobs, each in its own temporary folder.
 Each burst can fetch two previews at a time. Up to two Codex calls can overlap with one
 two-thread darktable render. The 1120-pixel proofs use early downsampling. The full export
-keeps the original resolution and quality settings. A stage update renews the active
+keeps the full developed dimensions. A stage update renews the active
 30-minute ticket. Cancelled, expired and replaced tickets cannot renew. Codex receives stripped previews and rendered proofs. It returns ranked choices, a legacy
-frame index or bounded edit values. Local RAW decoding and JPEG rendering run in bubblewrap.
+frame index or bounded edit values. Local RAW decoding and rendering run in bubblewrap.
 
 ### Optional GPU exports
 

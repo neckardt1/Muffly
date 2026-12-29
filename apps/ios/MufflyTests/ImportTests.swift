@@ -265,7 +265,7 @@ struct ImportTests {
         var child = try #require(try await db.rank(parent, choices: [choice], shortlist: true, directed: true).first)
         child.selection?.verdict = EditVerdict(decision: .review, score: 8)
         let jpeg = try #require(Bundle.main.url(forResource: "Peaks", withExtension: "jpg"))
-        try await db.offer(child, jpeg: jpeg, preview: Data(contentsOf: jpeg))
+        try await db.offer(child, image: jpeg, preview: Data(contentsOf: jpeg))
         try await db.remove(child)
         return try #require(try await db.suggestions().first(where: { $0.id == id }))
     }
@@ -1220,7 +1220,7 @@ struct ImportTests {
         model.read(.camera, source: card)
         try await until { !model.suggestions.isEmpty && service.previewActive > 0 }
         #expect(!releaseSlow && model.processing && model.canDecide)
-        #expect(model.progress.previewBurstsInFlight == 1 && model.progress.jpegDownloadsDone == 1)
+        #expect(model.progress.previewBurstsInFlight == 1 && model.progress.editDownloadsDone == 1)
         #expect(service.rawPaths.count == 1 && service.jobs.count == 2)
         let edit = try #require(model.suggestions.first)
         await model.decide(edit, keep: true)
@@ -1248,16 +1248,16 @@ struct ImportTests {
         service.onDownload = { _ in while !release { try await Task.sleep(for: .milliseconds(10)) } }
         defer { release = true; model.stop(); service.onDownload = nil; service.onStatus = nil }
         model.read(.camera, source: card)
-        try await until { model.progress.jpegDownloadsInFlight == 2 && model.progress.jpegDownloadsQueued == 1 }
+        try await until { model.progress.editDownloadsInFlight == 2 && model.progress.editDownloadsQueued == 1 }
         #expect(model.progress.serverEditsDone == 3 && model.progress.editsDone == 0)
-        #expect(model.progress.jpegDownloadsDone == 0 && model.suggestions.isEmpty)
+        #expect(model.progress.editDownloadsDone == 0 && model.suggestions.isEmpty)
         await model.refreshEditQueue()
         #expect(model.workload.edited == 3 && model.workload.received == 0)
         release = true
         try await until { !model.isRunning }
         #expect(model.error == nil && model.progress.serverEditsDone == 3)
-        #expect(model.progress.jpegDownloadsQueued == 0 && model.progress.jpegDownloadsInFlight == 0)
-        #expect(model.progress.jpegDownloadsDone == 3 && model.progress.usage.downloaded > 0)
+        #expect(model.progress.editDownloadsQueued == 0 && model.progress.editDownloadsInFlight == 0)
+        #expect(model.progress.editDownloadsDone == 3 && model.progress.usage.downloaded > 0)
         #expect(model.suggestions.count == 3 && library.dates.isEmpty)
         #expect(model.workload.edited == 3 && model.workload.received == 3)
     }
@@ -1419,7 +1419,7 @@ struct ImportTests {
     }
 
     @Test func liveImportRatesHideCompletedEditsWhileJPEGsStillDownload() {
-        var progress = ImportProgress(stage: .downloading, jpegDownloadsInFlight: 1, edits: 3)
+        var progress = ImportProgress(stage: .downloading, editDownloadsInFlight: 1, edits: 3)
         var rates = ImportRates()
         rates.observe(progress, at: 0)
         progress.serverEditsDone = 2
@@ -1440,8 +1440,8 @@ struct ImportTests {
         finished.stage = .finished
         #expect(finished.liveRates(running: true).downloads.perSecond(at: 20) == nil)
 
-        progress.jpegDownloadsInFlight = 0
-        progress.jpegDownloadsQueued = 1
+        progress.editDownloadsInFlight = 0
+        progress.editDownloadsQueued = 1
         #expect(progress.liveRates(running: true).downloads.perSecond(at: 20) == nil)
     }
 
@@ -1532,6 +1532,9 @@ struct ImportTests {
         try await until { !model.processing }
         #expect(service.jobs.count == 1 && model.progress.reviewed == 2)
         model.accountChanged(openCamera: false)
+        // The test service retains the same owner across the account callback.
+        // Finish its wake before simulating a fresh process opening that queue.
+        await model.finishSavedWork()
         let other = try ImportHistory(root: root, owner: UUID())
         #expect(try await other.pending().isEmpty)
         let restored = ImportModel(service: service, library: library, root: root)
@@ -2215,8 +2218,8 @@ private final class Server: PhotoService {
         try FileManager.default.copyItem(at: sample, to: to)
         let size = Int64((try? to.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
         usage.downloaded += size
-        usage.completedJPEGBytes += size
-        usage.completedJPEGs += 1
+        usage.completedEditBytes += size
+        usage.completedEdits += 1
     }
 
     func action(job: UUID, action: PhotoAction) async throws -> PhotoStatus {

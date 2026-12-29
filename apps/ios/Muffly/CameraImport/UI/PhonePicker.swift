@@ -73,13 +73,13 @@ struct PhoneInboxPanel: View {
                         Text("Or open the album, select all, share to Muffly, then open Muffly.")
                     }
                     Text("Photos supplies the current JPEG or HEIF still. Live motion, RAW, edit history, HDR, depth and other Burst frames may be missing. Compare the count and keep any originals you need.")
-                    Text("Dot sees previews first. Only shortlisted stills upload at full size, including any embedded metadata. An edit saves a new JPEG. An unchanged pick saves a copy of the supplied file.")
+                    Text("Dot sees previews first. Only shortlisted stills upload at full size, including any embedded metadata. An edit saves a new HEIC photo. An unchanged pick saves a copy of the supplied file.")
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, 5)
             }.foregroundStyle(.secondary)
             ForEach(model.inbox.filter { $0.handedOff || model.inboxProgress == nil }) { batch in
                 DisclosureGroup {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("\(batch.saved) saves confirmed · \(batch.unchanged) unchanged · \(batch.saved - batch.unchanged) edited JPEG")
+                        Text("\(batch.saved) saves confirmed · \(batch.unchanged) unchanged · \(batch.saved - batch.unchanged) edited")
                         if batch.verified > 0 { Text("\(batch.verified) marked present by you, unverified by Muffly.") }
                         if batch.skipped > 0 || batch.issues > 0 {
                             Text("\(batch.skipped) skipped · \(batch.issues) blocked")

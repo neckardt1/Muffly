@@ -32,7 +32,7 @@ struct ReviewRequest: Codable, Sendable {
     var synced = false
     var verified: Bool?
     var confirmed: Bool { state == .saved || state == .dismissed }
-    // An offline dismissal retains the JPEG in case a web Keep is in flight.
+    // An offline dismissal retains the edit in case a web Keep is in flight.
     var receipt: String { state == .saved || (state == .dismissed && synced) ? state.rawValue : "pending" }
 }
 
@@ -175,6 +175,8 @@ struct PhotoJob: Codable, Sendable {
     // finished-edit judgments are available. Old manifests remain independent.
     var directed: Bool?
     var originalCopy: Bool?
+    // Old pending and review manifests contain JPEGs.
+    var resultFormat: PhotoResultFormat?
     var singleAutoPerBurst: Bool?
     var candidate: EditVerdict?
     var shortlisted: Bool { selection != nil && selection?.choice.auto == nil }
@@ -646,8 +648,8 @@ actor ImportHistory {
 
     // Cache a validated server result before awaiting permission to save to Photos.
     // The pending job retains ownership until it is acknowledged or skipped.
-    nonisolated func deliveryURL(_ id: UUID) -> URL {
-        directory.appendingPathComponent(id.uuidString.lowercased() + "-delivery.jpg")
+    nonisolated func deliveryURL(_ id: UUID, format: PhotoResultFormat = .jpeg) -> URL {
+        directory.appendingPathComponent(id.uuidString.lowercased() + "-delivery." + format.rawValue)
     }
 
     /// Replace a burst atomically. Only legacy rankings can create unedited options.
@@ -781,7 +783,7 @@ actor ImportHistory {
     }
 
     /// Publish the validated edit, its review image and the pending delivery receipt together.
-    func offer(_ job: PhotoJob, jpeg: URL, preview: Data) throws {
+    func offer(_ job: PhotoJob, image: URL, preview: Data) throws {
         guard job.shortlisted, job.selection?.verdict?.decision == .review else { throw HistoryError() }
         let id = job.id.uuidString.lowercased()
         guard try jobs("SELECT manifest FROM pending WHERE id=?", [id]).first?.delivered == false,
@@ -790,7 +792,7 @@ actor ImportHistory {
         let edit = editURL(job)
         let thumbnail = previewURL(job.id)
         do {
-            try Data(contentsOf: jpeg, options: .mappedIfSafe).write(to: edit, options: .atomic)
+            try Data(contentsOf: image, options: .mappedIfSafe).write(to: edit, options: .atomic)
             try preview.write(to: thumbnail, options: .atomic)
             try transaction {
                 try store(job)
@@ -835,7 +837,7 @@ actor ImportHistory {
     }
 
     /// Commit before asking Photos for permission or writing an asset.
-    /// A custom screen can choose before the importing phone has the JPEG.
+    /// A custom screen can choose before the importing phone has the edit.
     @discardableResult
     func request(_ id: UUID, choice: ReviewChoice, batch: UUID? = nil) throws -> ReviewRequest {
         if let existing = try reviewRequest(id) {
@@ -870,7 +872,7 @@ actor ImportHistory {
 
     func acknowledge(_ request: ReviewRequest) throws {
         guard var current = try reviewRequest(request.id), current.state == request.state,
-              current.choice == request.choice else { return } // JPEG arrived during the RPC.
+              current.choice == request.choice else { return } // Edit arrived during the RPC.
         current.synced = true
         let item = try jobs("SELECT manifest FROM suggestions WHERE id=?", [current.id.uuidString.lowercased()]).first
         try transaction {
@@ -914,7 +916,7 @@ actor ImportHistory {
                 if verified { request.verified = true }
                 request.synced = job.directed != true
                 try storeReview(request)
-                // Retain the JPEG until the server accepts the dismissal.
+                // Retain the edit until the server accepts the dismissal.
                 // A pending Keep from another screen must still be recoverable.
                 if !keep && !request.synced { return }
             }
@@ -955,7 +957,7 @@ actor ImportHistory {
     }
 
     private func editURL(_ job: PhotoJob) -> URL {
-        let ext = job.originalCopy == true ? job.shots[0].original.fileExtension : "jpg"
+        let ext = job.originalCopy == true ? job.shots[0].original.fileExtension : (job.resultFormat ?? .jpeg).rawValue
         return directory.appendingPathComponent(job.id.uuidString.lowercased() + "-edited." + ext)
     }
 
@@ -986,7 +988,9 @@ actor ImportHistory {
             try deletePending(job)
         }
         release(job)
-        try? FileManager.default.removeItem(at: deliveryURL(job.id))
+        for format in PhotoResultFormat.allCases {
+            try? FileManager.default.removeItem(at: deliveryURL(job.id, format: format))
+        }
         try? pruneBurstReference(job)
     }
 

@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 import time
@@ -10,6 +11,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import develop
+import heic
 import runpod as gpu
 
 
@@ -51,6 +53,41 @@ def test(root):
             return {}
         return pods.get('ours')
 
+    def box(kind, data):
+        return (8+len(data)).to_bytes(4,'big') + kind + data
+
+    config = bytes([1])+bytes(16)+bytes([250,250])
+    frame = (box(b'ftyp',b'heix') + box(b'meta',box(b'hvcC',config)+box(b'colr',b'prof'))
+             + box(b'mdat',bytes(256)))
+    assert gpu.complete_export(frame)
+    for invalid in [frame[:-1],frame.replace(config,bytes(19)),frame.replace(b'prof',b'nclx'),
+                    frame.replace(b'heix',b'avif'),b'\xff\xd8'+bytes(300)+b'\xff\xd9']:
+        assert not gpu.complete_export(invalid)
+
+    # Both renderers must produce a full 16-bit intermediate and validate
+    # the finished file. No JPEG or lower depth retry if an encoder is missing.
+    target = root/'out.heic'
+    info = dict(MajorBrand='heix',BitDepthLuma=10,BitDepthChroma=10,ImageWidth=6000,ImageHeight=4000,
+                ProfileDescription='sRGB',Orientation=1,MediaDataSize=256,MediaDataOffset=len(frame)-256)
+    def encode(args,**kw):
+        assert kw['cwd']==root
+        if args[0]=='darktable-cli':
+            assert 'plugins/imageio/format/png/bpp=16' in args and '--width' not in args and '--height' not in args
+            (root/args[3]).write_bytes(b'\x89PNG\r\n\x1a\n'+bytes(8)+struct.pack('>II',6000,4000)+b'\x10\x02')
+        elif args[0]=='heif-enc':
+            assert args[args.index('-b')+1]=='10' and args[args.index('-e')+1]=='x265'
+            target.write_bytes(frame)
+        else:
+            assert args[0]=='exiftool'
+        return subprocess.CompletedProcess(args,0,stdout=json.dumps([info]).encode(),stderr=b'processed on GPU')
+    with patch.object(subprocess,'run',encode):
+        for accelerated in (True,False):
+            heic.render_heic(root,'input.dng',target,[],gpu=accelerated)
+            assert target.read_bytes()==frame and not (root/'export.png').exists()
+        for bad in [dict(BitDepthLuma=8),dict(ImageHeight=1024),dict(ProfileDescription=''),dict(Orientation=6)]:
+            with patch.dict(info,bad):
+                deny(lambda: heic.render_heic(root,'input.dng',target,[]))
+
     def run(args,**kw):
         if args[0]=='ssh-keygen':
             f=Path(args[-1])
@@ -62,7 +99,7 @@ def test(root):
             calls.append('watchdog')
         if args[0]=='ssh':
             assert kw['input'].endswith(b'<xmp/>synthetic') and owner.encode() not in kw['input']
-            return subprocess.CompletedProcess(args,0,stdout=b'28 304\n\xff\xd8'+b'z'*300+b'\xff\xd9')
+            return subprocess.CompletedProcess(args,0,stdout=f'28 {len(frame)}\n'.encode()+frame)
         return subprocess.CompletedProcess(args,0)
 
     def ready(lease,pid):
@@ -89,10 +126,10 @@ def test(root):
         assert calls==['scheduled','watchdog','create']
         assert renderer.for_job(dict(job,batch=str(uuid4()))) is None
         assert renderer.for_job(dict(job,owner=str(uuid4()))) is None
-        raw,xmp,out=[root/f for f in ('test.dng','edit.xmp','result.jpg')]
+        raw,xmp,out=[root/f for f in ('test.dng','edit.xmp','result.heic')]
         raw.write_bytes(b'synthetic')
         xmp.write_bytes(b'<xmp/>')
-        assert exports[0](raw,xmp,out) and out.stat().st_size==304
+        assert exports[0](raw,xmp,out) and out.read_bytes()==frame
         assert renderer.tick(finished=str(uuid4()))
         assert not renderer.tick(finished=job['batch'])
         assert calls[-1]=='delete' and list(pods)==['other']
@@ -148,6 +185,10 @@ def test(root):
     def local(folder,raw,name,settings,full=False):
         renders.append((settings,full))
         (folder/name).write_bytes(b'local')
+    with patch.object(develop,'render',local):
+        legacy = develop.develop(root,raw.name,lambda _:None,{},legacy_jpeg=True)
+        assert legacy.name=='result.jpg' and renders==[((0,0),True)]
+        renders.clear()
     with patch.object(develop,'render',local),patch.object(develop,'decide',return_value={'ev':1,'vibrance':3}) as decide:
         output=develop.develop(root,raw.name,lambda _:None,{'delegate':'warmth'},lambda *args:False)
         assert output.read_bytes()==b'local'

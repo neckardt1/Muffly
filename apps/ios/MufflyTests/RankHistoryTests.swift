@@ -96,7 +96,7 @@ struct RankHistoryTests {
     @Test func finalScoresAcrossBatchesKeepTheInspectorOnItsPhotoWhenBetterEditsArrive() async throws {
         defer { try? FileManager.default.removeItem(at: root) }
         let db = try ImportHistory(root: root, owner: owner)
-        func offer(_ score: Int, captured: Int, tenths: Int? = nil) async throws -> UUID {
+        func offer(_ score: Int, captured: Int, tenths: Int? = nil, format: PhotoResultFormat? = nil) async throws -> UUID {
             var job = burst(captured)
             job.batch = UUID()
             let id = UUID()
@@ -105,17 +105,20 @@ struct RankHistoryTests {
             let children = try await db.rank(job, choices: [choice], shortlist: true)
             var edit = try #require(children.first)
             edit.selection?.verdict = EditVerdict(decision: .review, score: score, scoreTenths: tenths)
-            let file = db.deliveryURL(id)
+            edit.resultFormat = format
+            let file = db.deliveryURL(id, format: format ?? .jpeg)
             try Data([UInt8(score)]).write(to: file)
-            try await db.offer(edit, jpeg: file, preview: Data([0]))
+            try await db.offer(edit, image: file, preview: Data([0]))
             try await db.remove(edit)
+            #expect(!FileManager.default.fileExists(atPath: file.path))
             return id
         }
         let low = try await offer(5, captured: 600)
         let tied = try await offer(8, captured: 300, tenths: 82)
-        let selected = try await offer(8, captured: 200, tenths: 84)
+        let selected = try await offer(8, captured: 200, tenths: 84, format: .heic)
         let before = try await db.suggestions()
         #expect(before.map(\.id) == [selected, tied, low])
+        #expect(before.map { $0.edit?.pathExtension } == ["heic", "jpg", "jpg"])
         let current = try #require(before.first)
         let highest = try await offer(9, captured: 100, tenths: 85)
         let tie = try await offer(8, captured: 300, tenths: 82)

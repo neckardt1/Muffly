@@ -10,6 +10,17 @@ with next as (
  order by stage in ('ready','saved','cancelled','rejected','ranked'),created for update skip locked limit 1
 ), claimed as (
  update photos.jobs j set ticket=gen_random_uuid(),until_at=now()+interval '30 minutes',
+   -- Preserve an already uploaded legacy result after a lost response.
+   heic=case when j.stage in ('need_raw','developing') then
+     not photos.original_copy(j) and (j.heic or (
+       case when j.batch_id is not null then exists (
+         select from photos.batches b where b.owner_id=j.owner_id and b.id=j.batch_id and b.accepts_heic)
+       when j.source_job is not null then exists (
+         select from photos.jobs p where p.owner_id=j.owner_id and p.id=j.source_job and p.accepts_heic)
+       else j.accepts_heic end
+       and not exists (select from storage.objects
+                       where bucket_id='photos' and name=photos.export_path(j,'result'))))
+     else j.heic end,
    stage=case stage when 'previews' then 'selecting' when 'need_raw' then 'developing' else stage end
  from next n where n.owner_id=j.owner_id and n.id=j.id
  returning j.ticket,j.stage,n.retry,j.owner_id owner,j.batch_id batch,

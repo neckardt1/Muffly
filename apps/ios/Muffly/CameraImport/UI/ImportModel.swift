@@ -377,7 +377,7 @@ final class ImportModel {
     }
 
     // One read-only snapshot while Photos is visible. The transfer consumer
-    // can pause, wait on a JPEG or retry independently of this status check.
+    // can pause, wait on an edit or retry independently of this status check.
     func refreshEditQueue() async {
         guard let db = history, input != .sample, db.owner == (testService?.userID ?? account.userID),
               processing || copying || !workload.outstanding.isEmpty else { return }
@@ -558,7 +558,7 @@ final class ImportModel {
         do {
             if keep && !verified {
                 if item.originalCopy { try await PhotoProcessor().validateSupplied(edit, original: item.shot.original) }
-                else { try await PhotoProcessor().validateJPEG(edit) }
+                else { try await PhotoProcessor().validateResult(edit) }
                 guard owns(db) else { return }
                 if !previewOnly {
                     try await library.prepare()

@@ -32,8 +32,9 @@ def catalog(folder, entries, storage):
     def fetch(entry):
         number, member, path = entry
         payload = storage(member,path)
-        subprocess.run(sandbox(folder)+['convert','-limit','area','24MP','-limit','disk','128MiB',
-            '-define','jpeg:size=1600x1600','jpeg:-[0]','-auto-orient','-thumbnail','1440x1440>',
+        subprocess.run(sandbox(folder)+['convert','-limit','memory','256MiB','-limit','disk','768MiB',
+            '-define','jpeg:size=1600x1600','heic:-[0]' if path.endswith('.heic') else 'jpeg:-[0]',
+            '-auto-orient','-thumbnail','1440x1440>',
             '-strip','-quality','86',f'{number}.jpg'], input=payload,capture_output=True,timeout=35,check=True)
         return len(payload)
 
