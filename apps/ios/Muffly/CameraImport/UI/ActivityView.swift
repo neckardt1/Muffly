@@ -13,6 +13,7 @@ struct RecentActivity: View {
                 Text("View all").font(.subheadline)
                 Image(systemName: "chevron.right").font(.caption)
             }
+            if events.isEmpty { EmptyActivity() }
             ForEach(events.suffix(3).reversed()) { event in
                 ActivityRow(event: event).lineLimit(2)
             }
@@ -53,6 +54,7 @@ struct ActivityView: View {
                     Text("Includes file names and errors from this session. No images are copied.")
                 }
                 Section("Latest events") {
+                    if model.activity.events.isEmpty { EmptyActivity() }
                     ForEach(model.activity.events.reversed()) { event in
                         ActivityRow(event: event).textSelection(.enabled)
                     }
@@ -62,6 +64,12 @@ struct ActivityView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done") { dismiss() } }
         }
+    }
+}
+
+private struct EmptyActivity: View {
+    var body: some View {
+        Text("No imports yet").font(.subheadline).foregroundStyle(.secondary)
     }
 }
 
