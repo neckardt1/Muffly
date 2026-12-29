@@ -1,0 +1,63 @@
+/* Loaded only inside the pinned Nounly v3 document. */
+:root {
+  color-scheme: dark;
+  --ink: #f2f0ff;
+  --sub: #bcbad2;
+  --purple: #b4a5ff;
+  --darkpurple: #c5baff;
+  --pale: #363054;
+  --border: #434156;
+  --paper: #222131;
+  --inset: #2e2c41;
+}
+body {
+  background-color: #161521;
+  background-image: radial-gradient(#302e43 .9px, transparent 1px);
+}
+header, #card, dialog, .dialog-head, .examples > div, .coin-rows > div,
+.jump-form input, .fallback textarea {
+  background: var(--paper);
+  border-color: var(--border);
+}
+#card { box-shadow: 0 4px #1a1927, 0 5px var(--border); }
+.jump-form input::placeholder { color: var(--sub); }
+.mascot { filter: drop-shadow(0 0 1px #c5baff); }
+dialog::backdrop { background: #08071a99; }
+.track > span, .mini-track { background: var(--border); }
+.track i, .mini-track i { background: var(--purple); }
+.tools button, .stat > span, .icon-button, #hint, #controls button, .plain,
+.metrics, .key-row, .guide-item p, .examples span, .coin-rows span:not(.coin), .coin-reason {
+  color: var(--sub);
+}
+.level, #savedCount, .form, .skip, .switch button[aria-pressed=true],
+.tools button:hover, .icon-button:hover, .plain:hover, .secondary:hover,
+.skip:hover, #controls button:hover:not(:disabled) {
+  background: var(--pale);
+  color: var(--darkpurple);
+}
+#hint svg, #practice button, #inside .guide-item a { color: var(--purple); }
+mark::before { background: #795918; }
+.review mark::before, .fixed mark::before { background: #245e4c; }
+.yes { --tone: #81e5bd; --shade: #163d34; --edge: #338367; --hover: #205444; }
+.no { --tone: #ffa1af; --shade: #482531; --edge: #a34d60; --hover: #61303e; }
+.choice kbd { background: transparent; border-color: var(--edge); }
+.primary, .primary:hover, .filters button[aria-pressed=true] {
+  background: var(--purple);
+  color: #211944;
+}
+.primary { box-shadow: 0 3px #7361c3; }
+.explain, .coin-demo, #inside .guide-item:last-child, .guide-item .examples > div,
+.switch, .switch button, .filters button, .cell {
+  background: var(--inset);
+  color: #dedcef;
+  border-color: var(--border);
+}
+.guide-item, .saved-row { border-color: var(--border); }
+.examples b, .coin-reason strong { color: var(--ink); }
+.coin-rows .winner { background: var(--pale); color: var(--darkpurple); }
+.cell.right { background: #163d34; color: #81e5bd; }
+.cell.wrong { background: #482531; color: #ffa1af; }
+.cell.skipped { background: #47341e; color: #ffd990; }
+.cell[aria-current] { outline-color: var(--purple); }
+.cell i { background: var(--purple); }
+#storage { color: #ffd990; }

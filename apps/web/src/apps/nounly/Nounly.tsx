@@ -3,6 +3,7 @@ import { AccountSignIn } from "../../shell/AccountSignIn";
 import { useSiteSession } from "../../shell/session";
 import { inMuffly } from "../../shell/muffly";
 import { sharingClient } from "../sites/sharing";
+import darkTheme from "./dark.css?inline";
 
 // Only this reviewed package can execute, even if another private page replaces it.
 // The ordinary Sites viewer remains scriptless.
@@ -17,7 +18,9 @@ async function loadQuiz() {
   const hash = await crypto.subtle.digest("SHA-256",new TextEncoder().encode(data.html));
   const hex = Array.from(new Uint8Array(hash),byte=>byte.toString(16).padStart(2,"0")).join("");
   if (hex !== digest) throw Error("Unexpected quiz version");
-  return data.html;
+  // The reviewed v3 page is light-only. Apply local styles inside its sandbox
+  // after verification so appearance changes don't reload the quiz.
+  return data.html.replace("</head>", () => `<style media="(prefers-color-scheme: dark)">${darkTheme}</style></head>`);
 }
 
 function Practice({owner}:{owner:string}) {
@@ -53,7 +56,7 @@ function Practice({owner}:{owner:string}) {
 
   return <iframe ref={frame} title="Nounly" sandbox="allow-scripts allow-downloads allow-forms"
     referrerPolicy="no-referrer" srcDoc={html}
-    style={{display:"block",border:0,width:"100%",height:inMuffly?"100dvh":"calc(100dvh - var(--mobile-nav-height, 4.1rem))"}}
+    className={inMuffly ? "experience native" : "experience"}
     onLoad={()=>{
       if (!isCurrent()) return;
       const child = frame.current?.contentWindow;
