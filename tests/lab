@@ -103,6 +103,7 @@ def admit(home, directory, probe=sample, spacing=4, interval=2):
             trace(directory, "joined", ticket=number)
         try:
             last = None
+            started = last_report = time.monotonic()
             while True:
                 with lock(mutex):
                     position = list(waiting(queue)).index(ticket)
@@ -111,7 +112,13 @@ def admit(home, directory, probe=sample, spacing=4, interval=2):
                 reason = "fifo" if position else "settling" if delay > 0 else ""
                 if not reason:
                     # Only the head probes. Its ticket remains held while sampling.
-                    reading = probe()
+                    try:
+                        reading = probe()
+                    except (OSError, sp.SubprocessError) as error:
+                        kind = type(error).__name__
+                        trace(directory, "admission-failed", error=kind)
+                        raise SystemExit(f"Required host measurements unavailable ({kind}). "
+                                         "No session started.") from None
                     reason = busy(reading)
                     trace(directory, "probe", reason=reason, **reading)
                     if not reason:
@@ -120,10 +127,14 @@ def admit(home, directory, probe=sample, spacing=4, interval=2):
                             ticket.unlink()
                             trace(directory, "admitted", ticket=number)
                         return
-                if last != (reason, position):
-                    trace(directory, "queued", ahead=position, reason=reason)
-                    print(f"Waiting ({reason}, {position} ahead)", file=sys.stderr, flush=True)
+                now = time.monotonic()
+                if last != (reason, position) or now - last_report >= 60:
+                    elapsed = int(now - started)
+                    trace(directory, "queued", ahead=position, reason=reason, elapsed=elapsed)
+                    print(f"Waiting ({reason}, {position} ahead, {elapsed}s elapsed)",
+                          file=sys.stderr, flush=True)
                     last = reason, position
+                    last_report = now
                 time.sleep(interval)
         finally:
             with lock(mutex):
