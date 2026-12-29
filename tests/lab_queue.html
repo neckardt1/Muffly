@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lab queue · Muffly</title>
+<style>
+:root { color-scheme:dark; --bg:#101316; --panel:#191d21; --ink:#f4f6fa; --muted:#a1acb6;
+  --line:#30373d; --green:#6edfc1; --gold:#ffc383; --chip:#232b31 }
+@media(prefers-color-scheme:light) {
+  :root { color-scheme:light; --bg:#f6f8fa; --panel:white; --ink:#14202b; --muted:#506171;
+    --line:#dce2e7; --green:#00795f; --gold:#a75200; --chip:#edf2f5 }
+}
+* { box-sizing:border-box }
+body { background:var(--bg); color:var(--ink); margin:0 auto; padding:36px 5%;
+  max-width:1120px; font:15px/1.45 system-ui,sans-serif; font-variant-numeric:tabular-nums }
+header,h2,.status,.metric,summary { display:flex; align-items:center; gap:10px }
+header { justify-content:space-between; margin-bottom:26px }
+h1 { margin:0; font-size:32px; letter-spacing:-1px; font-weight:650 }
+.brand { font-size:12px; font-weight:650; letter-spacing:1.6px; text-transform:uppercase;
+  display:flex; align-items:center; gap:8px; margin-bottom:4px }
+svg { color:var(--green); width:21px }
+small,.brand,.status,footer,summary,th,.empty,#other { color:var(--muted); font-size:13px }
+.status::before,h2::before { content:""; width:8px; height:8px; border-radius:100%; background:currentColor }
+.status::before { background:var(--green) }
+.status.warn,.gold,#waiting h2::before { color:var(--gold) }
+.warn::before { background:var(--gold) }
+.green,#active h2::before { color:var(--green) }
+section { background:var(--panel); border:1px solid var(--line); border-radius:15px; margin-bottom:18px; overflow:hidden }
+#stats { display:grid; grid-template-columns:1fr 1fr 1.3fr 1.2fr; padding:22px 0; margin-bottom:28px }
+.metric { align-items:flex-start; flex-direction:column; gap:4px; padding:0 24px; font-size:14px; font-weight:550 }
+.metric+.metric { border-left:1px solid var(--line) }
+strong { font-size:clamp(25px,3.5vw,36px); letter-spacing:-1px; font-weight:620 }
+small { font-weight:400 }
+h2 { margin:0; padding:17px 22px; font-size:17px; font-weight:600; letter-spacing:-.3px }
+h2 span { background:var(--chip); font-size:13px; font-weight:550; padding:2px 9px; border-radius:7px }
+h2 small { margin-left:auto; letter-spacing:0 }
+table { border-collapse:collapse; width:100%; text-align:right; table-layout:fixed }
+th,td,.empty { padding:13px 22px; border-top:1px solid var(--line) }
+th { font-weight:500; padding-block:9px; background:var(--bg) }
+:is(td,th):first-child { text-align:left; width:42%; overflow-wrap:anywhere }
+td:first-child { font-weight:550 }
+td small { margin-left:10px; white-space:nowrap }
+.empty { padding-block:20px }
+summary { cursor:pointer; padding:6px 0; flex-wrap:wrap; gap:6px }
+summary::before { content:"›"; font-size:18px; line-height:1; margin-right:4px }
+details[open] summary::before { transform:rotate(90deg) }
+#other { padding-left:16px; overflow-wrap:anywhere }
+footer { border-top:1px solid var(--line); margin-top:14px; padding-top:13px; line-height:1.65 }
+@media(max-width:850px) {
+  #stats { grid-template-columns:1fr 1fr; row-gap:20px; padding:16px 0 }
+  .metric:nth-child(3) { border:none }
+  .metric,th,td,h2,.empty { padding-inline:14px }
+  td small { display:block; margin:0 }
+  :is(td,th):first-child { width:37% }
+}
+@media(max-width:620px) {
+  body { padding:20px 12px; font-size:14px }
+  .brand,small,.status,th,footer { font-size:12px }
+  .status { max-width:140px; gap:6px }
+  h1 { font-size:26px }
+  header,#stats { margin-bottom:18px }
+  h2 small { font-size:11px }
+  tr { display:grid; grid-template-columns:1fr 1fr; border-top:1px solid var(--line); padding-block:10px }
+  thead { display:none }
+  td { padding-block:3px; border:none; text-align:left }
+  td:first-child { grid-column:1/-1; width:auto; font-size:15px }
+  td small { display:inline; margin-left:6px }
+  td:last-child { text-align:right }
+  td::before { content:attr(data-label); color:var(--muted); font-size:12px; margin-right:6px }
+}
+</style>
+<header>
+  <div><div class="brand"><svg viewBox="0 0 22 18" aria-hidden="true"><path d="M2 3h18M2 9h13M2 15h8" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg>Muffly · Mac mini</div>
+  <h1>Lab queue</h1></div>
+  <div id="status" class="status warn" role="status">Connecting…</div>
+</header>
+<main hidden>
+  <section id="stats" aria-label="Overview"></section>
+  <section id="waiting"></section>
+  <section id="active"></section>
+  <details><summary></summary><div id="other"></div></details>
+  <footer>
+    Elapsed starts at admission and includes idle time. Running means a lab command holds the worktree lock.<br>
+    Last 24 hours · Wall time runs from joining to finish. Queue share is total wait ÷ total wall time. Both use single-admission sessions.
+  </footer>
+</main>
+<script>
+const $ = selector => document.querySelector(selector);
+function duration(value) {
+  if (value == null) return '—';
+  const s = Math.round(value);
+  if (s < 60) return s + 's';
+  if (s < 3600) return Math.floor(s/60) + 'm ' + s%60 + 's';
+  return Math.floor(s/3600) + 'h ' + Math.floor(s/60)%60 + 'm';
+}
+function element(tag, text, style = '') {
+  const el = document.createElement(tag);
+  el.textContent = text;
+  el.className = style;
+  return el;
+}
+function metric(title, value, detail, color) {
+  const box = element('div', title, 'metric');
+  box.append(element('strong', value, color), element('small', detail));
+  return box;
+}
+function lane(id, title, note, columns, rows, empty) {
+  const heading = element('h2', title);
+  heading.append(element('span', rows.length), element('small', note));
+  const section = $(id);
+  section.replaceChildren(heading);
+  if (!rows.length) return section.append(element('div', empty, 'empty'));
+  const table = document.createElement('table');
+  const header = table.createTHead().insertRow();
+  columns.forEach(text => header.append(element('th', text)));
+  const body = table.createTBody();
+  for (const [name, hint, middle, end, running] of rows) {
+    const row = body.insertRow();
+    row.insertCell().append(name, element('small', hint, running ? 'green' : ''));
+    for (const [index, value] of [middle, end].entries()) {
+      const cell = row.insertCell();
+      cell.dataset.label = columns[index + 1];
+      cell.textContent = value;
+    }
+  }
+  section.append(table);
+}
+function render({waiting, active, quiet, parked, interrupted, unverified, count, mean, wait, share}) {
+  const first = waiting[0];
+  $('#stats').replaceChildren(
+    metric('Waiting', waiting.length, first ? 'First up · ' + duration(first.wait) : 'Queue clear', 'gold'),
+    metric('In progress', active.length, 'Lab commands · ' + active.filter(r => r.busy).length, 'green'),
+    metric('Mean wall time', duration(mean), count + ' finished · 24h'),
+    metric('Queue share', share == null ? '—' : (share * 100).toFixed(1) + '%',
+           count ? duration(wait) + ' mean wait' : 'No completions'));
+  lane('#waiting', 'Waiting', 'First in, first out', ['Position', 'Last signal', 'Waiting'],
+    waiting.map((r,i) => [String(i+1) + ' · ' + (r.label || 'Ticket ' + r.ticket),
+      r.label ? '#' + r.ticket : '', i ? i + ' ahead' : r.reason ? r.reason + ' · ' + duration(r.age) + ' ago' : 'At head',
+      duration(r.wait)]), 'No tickets waiting for admission.');
+  lane('#active', 'In progress', 'Longest admitted first', ['Worktree', 'Queued for', 'Elapsed'],
+    active.map(r => [r.label, '#' + r.ticket + (r.busy ? ' · Running' : ' · Admitted'),
+      duration(r.wait), duration(r.elapsed), r.busy]), 'No recently active admissions.');
+  $('summary').textContent = quiet.length + ' quiet · ' + parked.length + ' parked · ' + interrupted + ' interrupted' + (unverified ? ' · ' + unverified + ' unverified' : '');
+  $('#other').replaceChildren(
+    ...quiet.map(r => element('p', r.label + ' · Last event ' + duration(r.age) + ' ago')),
+    ...parked.map(r => element('p', r.label + ' · Parked')),
+    element('p', 'Quiet means no event for an hour and no lab command running. Interrupted waits lost their ticket before admission. Incomplete records or missing worktree ownership are unverified. These groups and parked sessions are excluded from live totals.'));
+  $('main').hidden = false;
+}
+async function refresh() {
+  const status = $('#status');
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 4500);
+  try {
+    const response = await fetch('/queue', {signal:controller.signal});
+    if (!response.ok) throw Error();
+    render(await response.json());
+    status.className = 'status';
+    status.textContent = 'Live · ' + new Date().toLocaleTimeString();
+  } catch {
+    status.className = 'status warn';
+    status.textContent = $('main').hidden ? 'Unavailable · Retrying' : 'Stale · Retrying';
+  } finally {
+    clearTimeout(timeout);
+    setTimeout(refresh, 5000);
+  }
+}
+refresh();
+</script>
+</html>
