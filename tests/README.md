@@ -13,10 +13,10 @@ tests/lab enter
 
 Run `enter` once at task startup. Wait for it to return the session ID and
 isolated build directory in JSON. A retry in the same worktree returns the
-same admission. Pressure gates only the initial admission. Subsequent boots,
-builds and tests run on request. For an older branch without `tests/lab`,
-invoke the helper by absolute path from a checkout containing it, with your
-working directory still in the task worktree.
+same active admission. Resuming a parked session goes through admission again.
+Within an active session boots, builds and tests run on request. For older
+branches invoke the current helper by absolute path while working in the
+task worktree.
 
 ## Native loop
 
@@ -100,18 +100,59 @@ accounts are real writes. The configured database expiry job handles marked
 users after 48 hours. Verify expiry on the target before relying on it.
 The helper neither copies secrets nor signs the native app into a hosted account.
 
-## Cleanup and diagnostics
+## Park and replay
+
+Use this helper from the same linked worktree throughout review. Keep evidence
+outside DerivedData. After testing the signed Debug app, one command saves it
+and shuts down the owned simulator. Use the matching launch recipe.
 
 ```sh
-tests/lab finish --discard-build
+tests/lab park review
+tests/lab replay
 ```
 
-Finish before removing the worktree. This deletes only its named session
-simulator and optionally its DerivedData. It leaves source changes, result
-bundles and timing traces in place. If interrupted, return to that worktree
-and retry `info` or `finish`. Inspect ownership mismatches manually. A killed
-waiter releases its file lock and its ticket is reaped on the next admission.
-No automatic timeout takes resources from a running task.
+Use `home` for the native launcher, `photos` for sample import or `review` for
+the bundled sample suggestions. `lighting-tabs` passes `-LightingTabs` only for
+variants that implement it. Keep external services and secrets out of the
+manifest. A stopped pairing fixture needs a fresh authorized setup. Replay
+restores the build and launch arguments. It cannot restore a service or UI position.
+
+For a live review, `tests/lab stage review` keeps the simulator running.
+If the verified screen is still open, show it directly. Otherwise use
+`tests/lab replay` without a new admission. A recipe overrides the launch
+for that run. Check the screen and interact with it before handoff.
+Stop external jobs and release GUI leases before parking.
+
+Parking retains the latest staged app, the private device, its worktree and
+incremental build directory. Pass the recipe again to replace the staged build
+after an edit. With no previous stage, plain `park` stages the Debug build for
+Home if present. `replay` or `enter` resumes a parked session through the
+normal queue. Replay verifies the staged and installed signatures and installs
+only if needed. The app copy uses filesystem cloning on APFS. An unchanged
+build reuses the same copy. Legacy `finish --discard-build` parks real results
+and closes empty sessions. Older versions of the helper can still delete them.
+
+## Cleanup and diagnostics
+
+Run `tests/lab sweep` periodically to list parked sessions. Review entries at
+seven days or when eight sessions accumulate. These are review thresholds.
+Age alone never authorizes deletion. No scheduled job is installed.
+
+After verifying the PR merge, fetch main and use the full merge commit ID and
+session ID from the parked worktree. For an explicitly abandoned disposable
+test, substitute `abandon` for the commit ID.
+
+```sh
+git fetch origin main
+tests/lab prune "$SESSION_ID" "$MERGE_SHA"
+```
+
+Prune requires the same idle, clean worktree and a stopped, owned simulator
+if allocated. The merge commit must be on origin/main with the same source
+tree and parent as the reviewed commit. Prune removes only this session's simulator,
+staged app and DerivedData. It keeps the worktree, evidence and trace. Remove
+the worktree separately only when appropriate. A killed waiter releases its
+file lock and its ticket is reaped on the next admission.
 
 `~/Library/Application Support/MufflyLab/<id>/` holds session.json, trace.jsonl
 (Unix seconds), results and the build directory. Keep results private.
@@ -125,4 +166,4 @@ activity thresholds. Critical pressure or a compressor occupying 45% of RAM
 stops admission. These are initial tuning choices. Tasks admitted while idle
 can still peak together later.
 
-Run `python3 -B tests/test_lab.py` for local synthetic queue and cleanup checks.
+Run `python3 -B tests/test_lab.py` for queue, staging, replay and cleanup checks.

@@ -7,10 +7,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import shutil
 import subprocess as sp
 import sys
+import tempfile
 import time
 import uuid
 
@@ -23,9 +25,15 @@ def output(*args):
 
 
 @contextlib.contextmanager
-def lock(path):
+def lock(path, *, wait=True):
     with path.open("a") as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if wait:
+                raise
+            yield None
+            return
         yield stream
 
 
@@ -144,12 +152,9 @@ def simulator(directory, state):
 
 def cleanup(directory, state, discard):
     if "udid" in state:
-        devices = json.loads(output("xcrun", "simctl", "list", "devices", "-j"))["devices"]
-        match = next((d for group in devices.values() for d in group if d["udid"] == state["udid"]), None)
-        if match:
-            if match["name"] != "MufflyLab-" + state["id"]:
-                raise SystemExit("Simulator ownership mismatch, refusing cleanup")
-            sp.run(["xcrun", "simctl", "delete", state["udid"]], check=True)
+        if device_state(state) != "Shutdown":
+            raise SystemExit("Refusing to delete a running simulator")
+        sp.run(["xcrun", "simctl", "delete", state["udid"]], check=True)
         trace(directory, "released", udid=state["udid"])
     build = directory / "DerivedData"
     if discard and build.exists():
@@ -157,14 +162,173 @@ def cleanup(directory, state, discard):
     trace(directory, "finished")
 
 
-def run(directory, state, command, args):
+# A recipe names built-in simulator state. Never serialize arbitrary arguments,
+# environment variables, app containers, keychains or fixture service credentials.
+RECIPES = {"home": [], "photos": ["-SamplePreview"], "review": ["-SamplePreview", "-SampleReview"],
+           "lighting-tabs": ["-LightingTabs"]}
+BUNDLE = "com.neckardt.Muffly"
+
+
+def device_state(state):
+    devices = json.loads(output("xcrun", "simctl", "list", "devices", "-j"))["devices"]
+    name = "MufflyLab-" + state["id"]
+    matches = [d for group in devices.values() for d in group
+               if d["udid"] == state["udid"] or d["name"] == name]
+    if len(matches) != 1 or matches[0]["udid"] != state["udid"] or matches[0]["name"] != name:
+        raise SystemExit("Missing or ambiguous simulator ownership")
+    return matches[0]["state"]
+
+
+def signature(app):
+    if app.is_symlink() or not app.is_dir():
+        raise SystemExit("Expected a signed simulator app")
+    with (app / "Info.plist").open("rb") as stream:
+        info = plistlib.load(stream)
+    if info.get("CFBundleIdentifier") != BUNDLE or info.get("DTPlatformName") != "iphonesimulator":
+        raise SystemExit("Expected the Muffly simulator build")
+    sp.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", app], check=True)
+    details = sp.check_output(["/usr/bin/codesign", "-dv", "--verbose=4", app],
+                              text=True, stderr=sp.STDOUT)
+    match = re.search(r"^CDHash=([a-f0-9]+)$", details, re.M)
+    if not match:
+        raise SystemExit("Missing app signature identifier")
+    return match[1]
+
+
+def stage(directory, state, recipe):
+    start = time.monotonic()
+    app = directory / "DerivedData/Build/Products/Debug-iphonesimulator/Muffly.app"
+    if not recipe and (not state.get("udid") or not app.exists()):
+        return
+    if not state.get("udid") or app.resolve() != app:
+        raise SystemExit("Stage from this session’s simulator build")
+    digest = signature(app)
+    saved = directory / "Replay.app"
+    previous = state.get("replay", {})
+    if saved.exists() and signature(saved) != previous.get("cdhash"):
+        raise SystemExit("Unrecognized replay bundle, inspect before replacing it")
+    replace = not saved.exists() or previous.get("cdhash") != digest
+    if replace:
+        # Clone on APFS so incremental builds may replace their own product.
+        with tempfile.TemporaryDirectory(dir=directory) as tmp:
+            copy = Path(tmp) / "Muffly.app"
+            sp.run(["/bin/cp", "-cR", app, copy], check=True)
+            if signature(copy) != digest:
+                raise SystemExit("Build changed during staging")
+            if saved.exists():
+                saved.rename(Path(tmp) / "previous.app")
+            copy.rename(saved)
+    state["replay"] = dict(cdhash=digest, recipe=recipe or previous.get("recipe", "home"))
+    save(directory / "session.json", state)
+    trace(directory, "staged", copied=replace, seconds=round(time.monotonic() - start, 3))
+
+
+def park(directory, state, recipe):
+    start = time.monotonic()
+    status = device_state(state) if "udid" in state else "Shutdown"
+    if status not in ("Booted", "Shutdown"):
+        raise SystemExit("Simulator transitioning, retry when stable")
+    if recipe or "replay" not in state:
+        stage(directory, state, recipe)
+    if status == "Booted":
+        sp.run(["xcrun", "simctl", "shutdown", state["udid"]], check=True)
+    state["parked"] = dict(at=time.time(), head=output("git", "rev-parse", "HEAD"),
+                           clean=not output("git", "status", "--porcelain", "-uall"))
+    save(directory / "session.json", state)
+    trace(directory, "parked", seconds=round(time.monotonic() - start, 3))
+    print(json.dumps(state))
+
+
+def replay(directory, state, recipe):
+    saved = directory / "Replay.app"
+    expected = state["replay"]["cdhash"]
+    recipe = recipe or state["replay"]["recipe"]
+    if recipe not in RECIPES:
+        raise SystemExit("Unknown replay recipe")
+    udid = state["udid"]
+    start = time.monotonic()
+    if signature(saved) != expected:
+        raise SystemExit("Staged app changed")
+    status = device_state(state)
+    verified = time.monotonic()
+    if status == "Shutdown":
+        sp.run(["xcrun", "simctl", "bootstatus", udid, "-b"], stdout=sp.DEVNULL, check=True)
+    elif status != "Booted":
+        raise SystemExit("Simulator transitioning, retry when stable")
+    booted = time.monotonic()
+
+    def installed():
+        path = sp.run(["xcrun", "simctl", "get_app_container", udid, BUNDLE, "app"],
+                      capture_output=True, text=True)
+        return not path.returncode and signature(Path(path.stdout.strip())) == expected
+
+    install = not installed()
+    if install:
+        sp.run(["xcrun", "simctl", "install", udid, saved], check=True)
+        if not installed():
+            raise SystemExit("Installed app differs from staged build")
+    ready = time.monotonic()
+    output("xcrun", "simctl", "launch", "--terminate-running-process", udid, BUNDLE,
+           "-hasSeenMuffinArmageddon", "YES", *RECIPES[recipe])
+    report = dict(udid=udid, recipe=recipe, cdhash=expected, installed=install,
+                  verify=round(verified-start, 3), boot=round(booted-verified, 3),
+                  install_check=round(ready-booted, 3), launch=round(time.monotonic()-ready, 3))
+    trace(directory, "launched", **report)
+    print(json.dumps(report))
+
+
+def sweep(home):
+    # Inventory only, even if a candidate appears old or has lost its owner.
+    parked = []
+    for path in home.glob("*/session.json"):
+        try:
+            if not re.fullmatch("[a-f0-9]{32}", path.parent.name) or path.resolve() != path:
+                continue
+            state = json.loads(path.read_text())
+            if state["id"] == path.parent.name and state.get("parked"):
+                age = int((time.time() - state["parked"]["at"]) / 86400)
+                parked.append(dict(id=state["id"], tree=state["tree"], days=age,
+                                   head=state["parked"]["head"]))
+        except (OSError, RuntimeError, KeyError, ValueError, TypeError, OverflowError):
+            continue
+    for item in sorted(parked, key=lambda row: -row["days"]):
+        print(json.dumps(dict(item, review=item["days"] >= 7 or len(parked) >= 8)))
+
+
+def prune(directory, state, args):
+    parked = state.get("parked")
+    if not parked or len(args) != 2 or args[0] != state["id"]:
+        raise SystemExit("Expected prune <parked session id> <merged SHA or abandon>")
+    if output("git", "rev-parse", "HEAD") != parked["head"] or output("git", "status", "--porcelain", "-uall"):
+        raise SystemExit("Worktree changed or dirty, inspect before cleanup")
+    proof = args[1]
+    if proof != "abandon":
+        if not parked["clean"] or not re.fullmatch("[a-f0-9]{40}", proof):
+            raise SystemExit("Expected a clean checkpoint and full merge SHA")
+        if (sp.call(["git", "merge-base", "--is-ancestor", proof, "refs/remotes/origin/main"]) or
+                output("git", "show", "-s", "--format=%T %P", proof) !=
+                output("git", "show", "-s", "--format=%T %P", "HEAD")):
+            raise SystemExit("Merge must be on origin/main with the exact reviewed tree and base")
+    saved = directory / "Replay.app"
+    if saved.exists() and signature(saved) != state.get("replay", {}).get("cdhash"):
+        raise SystemExit("Unrecognized replay bundle")
+    cleanup(directory, state, True)
+    if saved.exists():
+        shutil.rmtree(saved)
+    state.pop("parked")
+    state.pop("replay", None)
+    state["retired"] = proof
+    save(directory / "session.json", state)
+
+
+def run(directory, state, command, args, owner_fds=()):
     if command in ("phone", "gui"):
         if not args:
             raise SystemExit("Supply a foreground command after --")
         with lock(HOME / (command + ".lock")) as lease:
             trace(directory, "acquired", resource=command)
             try:
-                return sp.call(args, pass_fds=(lease.fileno(),))
+                return sp.call(args, pass_fds=owner_fds + (lease.fileno(),))
             finally:
                 trace(directory, "released", resource=command)
     if command == "canary":
@@ -172,7 +336,7 @@ def run(directory, state, command, args):
             raise SystemExit("No authorized fixture key. Hosted canary unverified.")
         if not shutil.which("npm"):
             raise SystemExit("Hosted canary requires Node 24.5+, npm ci and Chrome.")
-        return sp.call(["npm", "run", "test:hosted", "--", *args])
+        return sp.call(["npm", "run", "test:hosted", "--", *args], pass_fds=owner_fds)
     if command == "info":
         print(json.dumps(state))
         return
@@ -191,7 +355,7 @@ def run(directory, state, command, args):
                 raise SystemExit("Expected a MufflyTests suite name")
             cmd.append("-only-testing:MufflyTests/" + suite)
         trace(directory, "test-start", suites=args, result=str(result))
-        code = sp.call(cmd)
+        code = sp.call(cmd, pass_fds=owner_fds)
         trace(directory, "test-end", code=code)
         return code
 
@@ -199,10 +363,16 @@ def run(directory, state, command, args):
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices="enter info sim test gui phone canary finish probe".split())
+    parser.add_argument("action", choices="enter info sim test gui phone canary stage park replay prune sweep finish probe".split())
     parser.add_argument("--discard-build", action="store_true")
     parser.add_argument("args", nargs="*")
     opts = parser.parse_args()
+    if opts.discard_build:
+        if opts.action != "finish":
+            parser.error("--discard-build was only for finish")
+        print("Legacy finish now parks results. Use prune only after merge or abandonment.", file=sys.stderr)
+    if opts.action == "sweep":
+        return sweep(HOME)
     if opts.action == "probe":
         reading = sample()
         print(json.dumps(dict(reading, busy=busy(reading))))
@@ -214,7 +384,10 @@ def main():
     owner = hashlib.sha256(str(gitdir).encode()).hexdigest()
     HOME.mkdir(parents=True, exist_ok=True)
     # Commands in a given worktree serialize, including finish during tests.
-    with lock(HOME / (owner + ".lock")):
+    wait = opts.action not in ("prune", "park", "finish")
+    with lock(HOME / (owner + ".lock"), wait=wait) as lease:
+        if not lease:
+            raise SystemExit("Worktree in use, refusing to release it")
         active = gitdir / "muffly-lab"
         if not active.exists():
             if opts.action == "finish":
@@ -237,11 +410,46 @@ def main():
             state = json.loads((directory / "session.json").read_text())
             if state["tree"] != str(Path.cwd()) or state["id"] != sid:
                 raise SystemExit("Worktree ownership mismatch")
-        if opts.action == "finish":
-            cleanup(directory, state, opts.discard_build)
+        build = directory / "DerivedData"
+        if state.get("retired"):
+            raise SystemExit("Session already retired")
+        if (directory.resolve() != directory or (directory / "session.json").is_symlink()
+                or active.is_symlink() or state["build"] != str(build) or build.is_symlink()
+                or (directory / "Replay.app").is_symlink()):
+            raise SystemExit("Uncertain session paths")
+        if opts.action == "prune":
+            prune(directory, state, opts.args)
             active.unlink()
             return
-        return run(directory, state, "info" if opts.action == "enter" else opts.action, opts.args)
+        if opts.action in ("stage", "park", "replay", "finish"):
+            if opts.args and (len(opts.args) != 1 or opts.args[0] not in RECIPES):
+                raise SystemExit("Expected one of: " + ", ".join(RECIPES))
+            recipe = opts.args[0] if opts.args else None
+            if opts.action == "replay" and not state.get("replay"):
+                raise SystemExit("No staged simulator build")
+        if opts.action in ("finish", "park"):
+            if state.get("parked"):
+                print(json.dumps(state))
+            elif opts.action == "finish" and not recipe and "udid" not in state and not any(build.iterdir()):
+                cleanup(directory, state, True)
+                active.unlink()
+            else:
+                park(directory, state, recipe)
+            return
+        if state.get("parked") and opts.action != "info":
+            if opts.action not in ("enter", "replay"):
+                raise SystemExit("Resume with lab enter or replay first")
+            admit(HOME, directory)
+            del state["parked"]
+            save(directory / "session.json", state)
+        if opts.action == "replay":
+            return replay(directory, state, recipe)
+        if opts.action == "stage":
+            stage(directory, state, recipe or "home")
+            print(json.dumps(state["replay"]))
+            return
+        return run(directory, state, "info" if opts.action == "enter" else opts.action, opts.args,
+                   owner_fds=(lease.fileno(),))
 
 
 if __name__ == "__main__":
