@@ -46,7 +46,7 @@ extension CameraSource {
 
 protocol PhotoDestination: Sendable {
     func prepare() async throws
-    func save(_ jpeg: URL, capturedAt: Date?) async throws
+    func save(_ image: URL, capturedAt: Date?) async throws
     func save(_ image: URL, shot: Shot) async throws
 }
 

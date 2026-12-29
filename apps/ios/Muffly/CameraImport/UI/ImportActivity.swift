@@ -70,7 +70,7 @@ extension ImportProgress {
         case .selecting: "Preparing the shortlist"
         case .uploadingRAW: "Sending selected original"
         case .developing: "Editing and reviewing"
-        case .downloading: "Downloading JPEG"
+        case .downloading: "Downloading edit"
         case .confirming: "Confirming delivery"
         case .rejected: selected == nil ? "No pick in this burst" : "Edit declined"
         case .offline: "Waiting to reconnect"

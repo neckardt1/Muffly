@@ -8,6 +8,7 @@ private let keeper = "cccccccc-cccc-cccc-cccc-cccccccccccc"
 private let suggestion = "dddddddd-dddd-dddd-dddd-dddddddddddd"
 private let object = "\(owner)/\(burst)"
 private let child = "\(owner)/\(keeper)"
+private let heic = Data("synthetic HEIC transfer".utf8)
 private let jpeg = Data([0xff, 0xd8, 0xff, 0xd9])
 
 @MainActor
@@ -21,6 +22,21 @@ struct PhotoServiceTests {
         config.protocolClasses = [PhotoProtocol.self]
         return SupabasePhotoService(userID: UUID(uuidString: owner)!, session: URLSession(configuration: config),
                                     allowCellular: allowCellular, wifiOrWired: wifiOrWired, token: token)
+    }
+
+    @Test func matchesEditFormatAndEditionBeforeReplacingAnExistingFile() async throws {
+        let client = service()
+        let file = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString + ".heic")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try await client.download(path: "\(child)/result-2.heic", to: file)
+        #expect(try Data(contentsOf: file) == heic)
+        for name in ["result.heic", "result-0.heic", "result-01.heic", "result.heif", "../result.heic"] {
+            await #expect(throws: PhotoServiceError.self) {
+                try await client.download(path: "\(child)/\(name)", to: file)
+            }
+            #expect(try Data(contentsOf: file) == heic)
+        }
+        #expect(client.usage.completedEdits == 1)
     }
 
     @Test func sendsOnlyJobAndFormatsThenRefreshesExpiredSessionOnce() async throws {
@@ -129,7 +145,7 @@ struct PhotoServiceTests {
         #expect(client.usage.previewUploaded == Int64(jpeg.count))
         #expect(client.usage.rawUploaded == Int64("raw bytes".utf8.count))
         #expect(client.usage.downloaded == Int64(jpeg.count))
-        #expect(client.usage.completedJPEGs == 1)
+        #expect(client.usage.completedEdits == 1)
         let saved = try await client.action(job: choice.job, action: .saved)
         #expect(saved.stage == .saved)
     }
@@ -229,7 +245,7 @@ private final class PhotoProtocol: URLProtocol {
 
     override func startLoading() {
         func respond(_ code: Int, _ json: String = "{}", image: Data? = nil) {
-            let type = image == nil ? "application/json" : "image/jpeg"
+            let type = image == nil ? "application/json" : (image == heic ? "image/heic" : "image/jpeg")
             let response = HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: nil,
                                            headerFields: ["Content-Type": type])!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
@@ -237,7 +253,9 @@ private final class PhotoProtocol: URLProtocol {
             client?.urlProtocolDidFinishLoading(self)
         }
 
-        guard request.value(forHTTPHeaderField: "apikey") == PhotoProject.key,
+        let begin = request.url?.path.hasPrefix("/rest/v1/rpc/photo_begin") == true
+        guard request.value(forHTTPHeaderField: "X-Muffly-Photo-Result") == (begin ? "heic" : nil),
+              request.value(forHTTPHeaderField: "apikey") == PhotoProject.key,
               request.value(forHTTPHeaderField: "x-upsert") == nil else { return respond(403) }
         switch request.value(forHTTPHeaderField: "Authorization") {
         case "Bearer expired": return respond(401)
@@ -296,7 +314,10 @@ private final class PhotoProtocol: URLProtocol {
         case ("POST", "/storage/v1/object/photos/\(child)/raw/0.dng")
             where request.value(forHTTPHeaderField: "Content-Type") == "application/octet-stream":
             respond(200)
-        case ("GET", "/storage/v1/object/authenticated/photos/\(child)/result.jpg"):
+        case ("GET", "/storage/v1/object/authenticated/photos/\(child)/result-2.heic"):
+            respond(200, image: heic)
+        case ("GET", "/storage/v1/object/authenticated/photos/\(child)/result.heic"),
+             ("GET", "/storage/v1/object/authenticated/photos/\(child)/result.jpg"):
             respond(200, image: jpeg)
         default:
             respond(422)

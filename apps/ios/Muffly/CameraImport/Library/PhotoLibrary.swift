@@ -1,5 +1,6 @@
 import Foundation
 import Photos
+import UniformTypeIdentifiers
 import CoreLocation
 import UIKit
 
@@ -29,8 +30,8 @@ struct PhotoLibrary: PhotoDestination {
         guard status == .authorized || status == .limited else { throw AccessDenied() }
     }
 
-    func save(_ jpeg: URL, capturedAt: Date?) async throws {
-        try await add(jpeg, date: capturedAt, coordinates: nil)
+    func save(_ image: URL, capturedAt: Date?) async throws {
+        try await add(image, date: capturedAt, coordinates: nil)
     }
 
     func save(_ image: URL, shot: Shot) async throws {
@@ -40,7 +41,9 @@ struct PhotoLibrary: PhotoDestination {
     private func add(_ image: URL, date: Date?, coordinates: CameraFile.Coordinates?) async throws {
         try await PHPhotoLibrary.shared().performChanges {
             let request = PHAssetCreationRequest.forAsset()
-            request.addResource(with: .photo, fileURL: image, options: nil)
+            let options = PHAssetResourceCreationOptions()
+            options.uniformTypeIdentifier = UTType(filenameExtension: image.pathExtension)?.identifier
+            request.addResource(with: .photo, fileURL: image, options: options)
             if let date { request.creationDate = date }
             if let coordinates {
                 request.location = CLLocation(latitude: coordinates.latitude, longitude: coordinates.longitude)

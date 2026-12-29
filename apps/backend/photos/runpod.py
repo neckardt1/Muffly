@@ -15,6 +15,7 @@ from threading import Event, Lock, Thread
 import time
 from uuid import UUID, uuid4
 
+from heic import complete_export
 from metrics import emit, timed
 
 CONFIG = Path.home()/'.config/runpod'
@@ -132,7 +133,9 @@ class Lease:
                             '-f',str(f/'identity')],check=True,capture_output=True,timeout=10)
             public = ' '.join((f/'identity.pub').read_text().split()[:2])
             code = b64encode(Path(__file__).with_name('runpod-render.py').read_bytes()).decode()
-            script = Path(__file__).with_name('runpod-boot.sh').read_text().replace('RENDER_CODE',code).replace('RENDER_PUBLIC',public)
+            encoder = b64encode(Path(__file__).with_name('heic.py').read_bytes()).decode()
+            script = (Path(__file__).with_name('runpod-boot.sh').read_text().replace('RENDER_CODE',code)
+                      .replace('ENCODER_CODE',encoder).replace('RENDER_PUBLIC',public))
             # Independent of this process, armed before creating billable resources.
             subprocess.run(['systemd-run','--user','--quiet','--unit='+self.name,'--on-active='+str(LEASE)+'s',
                 '--timer-property=AccuracySec=1s','--property=RuntimeMaxSec=450',
@@ -206,7 +209,7 @@ class Lease:
         self.release()
 
     def export(self, source, xmp, target):
-        """Concurrent streams, one file per session. Only accept a complete JPEG."""
+        """Concurrent streams, one file per session. Check the framed HEVC still returned by the shared renderer."""
         if self.stop.is_set() or not self.ssh or time.monotonic()+200>=self.deadline:
             return False
         self.streaming.add(source)
@@ -218,8 +221,7 @@ class Lease:
                 p = subprocess.run(self.ssh,input=header+settings+image,timeout=190,capture_output=True,check=True)
                 info, data = p.stdout.split(b'\n',1)
                 ms,size = map(int,info.split())
-                require(0<ms<165000 and 256<=size==len(data)<=50*1024**2
-                        and data.startswith(b'\xff\xd8') and data.endswith(b'\xff\xd9'))
+                require(0<ms<165000 and size==len(data) and complete_export(data))
                 stats.update(render_ms=ms,returned=size)
                 target.write_bytes(data)
             return True

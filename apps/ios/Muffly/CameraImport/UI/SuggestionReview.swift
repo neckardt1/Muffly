@@ -80,7 +80,8 @@ private struct PickActions: View {
             Text(item.onPhone ? "Preview only · Keep uploads the RAW for editing" : "Preview only · Reconnect the card to edit")
                 .font(.caption).foregroundStyle(.secondary)
         } else {
-            Text(item.originalCopy ? "Supplied still · Unchanged copy" : "Edited JPEG")
+            Text(item.originalCopy ? "Supplied still · Unchanged copy" :
+                     item.edit?.pathExtension == "heic" ? "Edited HEIC" : "Edited JPEG")
                 .font(.caption).foregroundStyle(.secondary)
         }
         if item.pending?.state == .writing {

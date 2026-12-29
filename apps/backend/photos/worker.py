@@ -32,7 +32,8 @@ CLAIM = Path(__file__).with_name('claim.sql').read_text()
 
 def storage(job, path, method='GET', data=None):
     headers = {'apikey':CONFIG['publishableKey'],'x-photo-ticket':job['ticket'],
-               'Content-Type':'application/json' if method=='DELETE' else 'image/jpeg'}
+               'Content-Type':'application/json' if method=='DELETE' else
+                              'image/heic' if path.endswith('.heic') else 'image/jpeg'}
     req = urllib.request.Request(CONFIG['url']+'/storage/v1/object/photos'+('/'+path if path else ''),
                                  data,headers,method=method)
     with urllib.request.urlopen(req,timeout=90) as res:
@@ -85,40 +86,47 @@ def process(job, folder):
             update("stage='rejected',detail=null" if pick==-1 else
                    f"stage='need_raw',pick={pick},detail=null",True)
         elif job['stage']=='developing':
-            dest = job.get('result') or prefix+'result.jpg'
+            dest = job['result']
+            result = folder/('result'+Path(dest).suffix)
             objects = paths()
             if dest not in objects:
                 raw = Path(job['raw']).name
                 camera_raw = Path(raw).suffix in ('.arw','.dng')
                 progress('Reading RAW' if camera_raw else 'Reading full-size still')
-                export = renderer.for_job(job) if renderer else None
+                legacy = result.suffix == '.jpg'
+                export = renderer.for_job(job) if renderer and not legacy else None
                 download_file(job['raw'], folder/raw, 'raw_download' if camera_raw else 'still_download')
-                if job.get('direction') is None:
-                    jpeg = develop(folder,raw,progress)
+                if legacy:
+                    image = develop(folder,raw,progress,job.get('direction'),legacy_jpeg=True)
+                elif job.get('direction') is None:
+                    image = develop(folder,raw,progress)
                 else:
-                    jpeg = develop(folder,raw,progress,job['direction'],export)
-                progress('Uploading JPEG')
-                with timed('jpeg_upload', bytes=jpeg.stat().st_size):
-                    storage(job,dest,'POST',jpeg.read_bytes())
+                    image = develop(folder,raw,progress,job['direction'],export)
+                if image != result:
+                    raise ValueError('Unexpected photo format')
+                progress('Uploading finished photo')
+                with timed('result_upload', bytes=image.stat().st_size):
+                    storage(job,dest,'POST',image.read_bytes())
             if job.get('batch_edit'):
                 if job.get('direction') is not None and job['review'] not in objects:
                     # Stripped, bounded alternative for a web review. Never send the
                     # full-resolution original, EXIF or temporary credentials to a screen.
                     if dest in objects:
-                        download_file(dest, folder/'result.jpg', 'jpeg_recovery')
+                        download_file(dest, result, 'result_recovery')
                     progress('Preparing review JPEG')
                     subprocess.run(sandbox(folder)+['convert','-define','jpeg:size=1440x1440',
-                        'jpeg:result.jpg[0]','-auto-orient','-thumbnail','1200x1200>',
+                        '-limit','memory','256MiB','-limit','disk','768MiB',
+                        'heic:result.heic[0]' if result.suffix=='.heic' else 'jpeg:result.jpg[0]',
+                        '-auto-orient','-thumbnail','1200x1200>',
                         '-strip','-quality','86','review.jpg'],check=True,capture_output=True,timeout=45)
                     storage(job,job['review'],'POST',(folder/'review.jpg').read_bytes())
                 update("rendered=true,detail='Waiting for the batch comparison'",True)
             elif job.get('shortlist'):
                 progress('Choosing from the finished edit')
                 # If a previous upload lost its response, use that exact export.
-                jpeg = folder/'result.jpg'
-                if not jpeg.exists():
-                    download_file(dest, jpeg, 'jpeg_recovery')
-                verdict = judge(folder)
+                if not result.exists():
+                    download_file(dest, result, 'result_recovery')
+                verdict = judge(folder, result.name)
                 stage = 'rejected' if verdict['decision']=='reject' else 'ready'
                 update(f"stage='{stage}',verdict='{json.dumps(verdict)}',detail=null",True)
             else:

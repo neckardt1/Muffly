@@ -89,7 +89,7 @@ struct PhoneInboxTests {
         let bytes = try Data(contentsOf: source)
         child.selection?.verdict = EditVerdict(decision: .review, score: 8)
         child.originalCopy = true
-        try await db.offer(child, jpeg: source, preview: bytes)
+        try await db.offer(child, image: source, preview: bytes)
         try await db.remove(child)
         let reopened = try ImportHistory(root: root, owner: owner)
         let item = try #require(try await reopened.suggestions().first)

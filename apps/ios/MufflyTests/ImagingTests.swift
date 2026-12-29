@@ -22,7 +22,7 @@ struct ImagingTests {
             #expect(shot.original.isRAW)
             let companion = try #require(shot.companion)
             let jpeg = try await camera.download(companion, to: directory)
-            try await processor.validateJPEG(jpeg)
+            try await processor.validateResult(jpeg)
             let data = try await processor.preview(jpeg)
             #expect(data.count <= 2 * 1024 * 1024)
             let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
@@ -76,14 +76,46 @@ struct ImagingTests {
         await #expect(throws: (any Error).self) { try await processor.preview(raw) }
     }
 
+    @Test func acceptsTenBitHEICAndRejectsDamagedOrMislabeledEdits() async throws {
+        let processor = PhotoProcessor()
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appending(path: "result.heic")
+        let jpeg = folder.appending(path: "result.jpg")
+        let input = try #require(Bundle.main.url(forResource: "Sailboat", withExtension: "jpg"))
+        // A 96 × 64 solid color encoded with the worker's libheif/x265
+        // settings. Simulator HEVC encoding support varies by host.
+        let data = try #require(Data(base64Encoded: """
+            AAAAHGZ0eXBoZWl4AAAAAG1pZjFoZWl4bWlhZgAAAVNtZXRhAAAAAAAAACFoZGxyAAAAAAAAAABwaWN0
+            AAAAAAAAAAAAAAAAAAAAACJpbG9jAAAAAERAAAEAAQAAAAABdwABAAAAAAAAACEAAAAjaWluZgAAAAAA
+            AQAAABVpbmZlAgAAAAABAABodmMxAAAAAA5waXRtAAAAAAABAAAA02lwcnAAAAC0aXBjbwAAAHVodmND
+            AQQIAAAAnbgAAAAAHvAA/P36+gAADwNgAAEAF0ABDAH//wQIAAADAJ24AAADAAAeugJAYQABAClCAQEE
+            CAAAAwCduAAAAwAAHqAwgQTZbqSSmubgIaDAgAAADIAAAAMAhGIAAQAHRAHBcrAiQAAAABNjb2xybmNs
+            eAABAA0ABoAAAAAUaXNwZQAAAAAAAABgAAAAQAAAABBwaXhpAAAAAAMKCgoAAAAXaXBtYQAAAAAAAAAB
+            AAEEgQIDBAAAACltZGF0AAAAHSgBrwU4SgI52H/OVx972VPZf1MJOnentieDt6fA
+            """, options: .ignoreUnknownCharacters))
+        try data.write(to: file)
+        try await processor.validateResult(file)
+        let preview = try await processor.preview(file)
+        let source = try #require(CGImageSourceCreateWithData(preview as CFData, nil))
+        #expect(CGImageSourceGetType(source) as String? == UTType.jpeg.identifier)
+        try data.dropLast().write(to: file)
+        await #expect(throws: PhotoProcessor.ProcessingError.self) { try await processor.validateResult(file) }
+        try Data(contentsOf: input).write(to: file)
+        await #expect(throws: PhotoProcessor.ProcessingError.self) { try await processor.validateResult(file) }
+        try data.write(to: jpeg)
+        await #expect(throws: PhotoProcessor.ProcessingError.self) { try await processor.validateResult(jpeg) }
+    }
+
     @Test func rejectsNonJPEGAndTruncatedDownloads() async throws {
         let processor = PhotoProcessor()
         let result = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".jpg")
         defer { try? FileManager.default.removeItem(at: result) }
         try Data("Server unavailable".utf8).write(to: result)
-        await #expect(throws: (any Error).self) { try await processor.validateJPEG(result) }
+        await #expect(throws: (any Error).self) { try await processor.validateResult(result) }
         let file = try #require(Bundle.main.url(forResource: "Sailboat", withExtension: "jpg"))
         try Data(contentsOf: file).dropLast(2).write(to: result)
-        await #expect(throws: (any Error).self) { try await processor.validateJPEG(result) }
+        await #expect(throws: (any Error).self) { try await processor.validateResult(result) }
     }
 }

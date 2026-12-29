@@ -27,9 +27,9 @@ struct ImportProgress {
     var serverEditsDone = 0
     var previewBurstsInFlight = 0
     var previewBurstsQueued = 0
-    var jpegDownloadsInFlight = 0
-    var jpegDownloadsQueued = 0
-    var jpegDownloadsDone = 0
+    var editDownloadsInFlight = 0
+    var editDownloadsQueued = 0
+    var editDownloadsDone = 0
     var edits = 0
     var rawUploadsInFlight = 0
     var rawUploadsQueued = 0
@@ -57,7 +57,7 @@ struct ImportProgress {
         if !safeToUnplug && copied < total { live.copy = rates.copy }
         if previewBurstsInFlight > 0 && previewsSent < previewTotal { live.previews = rates.previews }
         if rawUploadsInFlight > 0 { live.raws = rates.raws }
-        if jpegDownloadsInFlight > 0 { live.downloads = rates.downloads }
+        if editDownloadsInFlight > 0 { live.downloads = rates.downloads }
         if burstsDone < bursts { live.shortlists = rates.shortlists }
         if let workload {
             if workload.previews >= workload.frames { live.previews = .init() }
@@ -240,11 +240,11 @@ final class CameraImport {
             self.source = nil
             if state.rawUploadsInFlight != 0 || state.rawUploadsQueued != 0 ||
                 state.previewBurstsInFlight != 0 || state.previewBurstsQueued != 0 ||
-                state.jpegDownloadsInFlight != 0 || state.jpegDownloadsQueued != 0 {
+                state.editDownloadsInFlight != 0 || state.editDownloadsQueued != 0 {
                 state.previewBurstsInFlight = 0
                 state.previewBurstsQueued = 0
-                state.jpegDownloadsInFlight = 0
-                state.jpegDownloadsQueued = 0
+                state.editDownloadsInFlight = 0
+                state.editDownloadsQueued = 0
                 state.rawUploadsInFlight = 0
                 state.rawUploadsQueued = 0
                 publish()
@@ -426,11 +426,11 @@ final class CameraImport {
     }
 
     private struct TransferWork: Sendable {
-        enum Kind: Sendable { case raw(URL, String), previews([PreviewUpload]), jpeg(URL, String) }
+        enum Kind: Sendable { case raw(URL, String), previews([PreviewUpload]), edit(URL, String) }
         let job: PhotoJob
         let kind: Kind
         var isRAW: Bool { if case .raw = kind { return true }; return false }
-        var isJPEG: Bool { if case .jpeg = kind { return true }; return false }
+        var isEdit: Bool { if case .edit = kind { return true }; return false }
     }
 
     private struct TransferResult: Sendable {
@@ -450,9 +450,9 @@ final class CameraImport {
                     try await service.uploadPreviews(files, uploaded: { [self] in
                         markPreview(work.job, count: (previewProgress[work.job.id] ?? 0) + 1)
                     }) {}
-                case .jpeg(let url, let path):
+                case .edit(let url, let path):
                     try await service.download(path: path, to: url)
-                    do { try await processor.validateJPEG(url) }
+                    do { try await processor.validateResult(url) }
                     catch PhotoProcessor.ProcessingError.invalidResult {
                         try? FileManager.default.removeItem(at: url)
                         throw PhotoProcessor.ProcessingError.invalidResult
@@ -474,7 +474,7 @@ final class CameraImport {
     }
 
     /// Worker slots pull their next file immediately, even while the queue
-    /// consumer is awaiting an unrelated ranking or JPEG download.
+    /// consumer is awaiting an unrelated ranking or edit download.
     @MainActor private final class TransferPool {
         private var waiting = [TransferWork]()
         private var workers = [CheckedContinuation<TransferWork?, Never>]()
@@ -559,9 +559,9 @@ final class CameraImport {
                         announce(.offline, detail: error.localizedDescription + " Transfer queued on this iPhone.")
                     } else { throw error }
                 } else {
-                    if result.work.isJPEG {
+                    if result.work.isEdit {
                         try await history.markReceived(result.work.job.id)
-                        state.jpegDownloadsDone += 1
+                        state.editDownloadsDone += 1
                     } else if !result.work.isRAW {
                         try await history.markPreviews(result.work.job, sent: result.work.job.shots.count)
                     }
@@ -577,12 +577,12 @@ final class CameraImport {
             let rawQueued = rawPool.queued + retries.count(where: \.raw)
             if state.rawUploadsInFlight != rawPool.inFlight || state.rawUploadsQueued != rawQueued ||
                 state.previewBurstsInFlight != previews.inFlight || state.previewBurstsQueued != previews.queued ||
-                state.jpegDownloadsInFlight != downloads.inFlight || state.jpegDownloadsQueued != downloads.queued ||
+                state.editDownloadsInFlight != downloads.inFlight || state.editDownloadsQueued != downloads.queued ||
                 state.pending != pending {
                 state.previewBurstsInFlight = previews.inFlight
                 state.previewBurstsQueued = previews.queued
-                state.jpegDownloadsInFlight = downloads.inFlight
-                state.jpegDownloadsQueued = downloads.queued
+                state.editDownloadsInFlight = downloads.inFlight
+                state.editDownloadsQueued = downloads.queued
                 state.rawUploadsInFlight = rawPool.inFlight
                 state.rawUploadsQueued = rawQueued
                 state.pending = pending
@@ -686,7 +686,7 @@ final class CameraImport {
             switch outcome {
             case .transfer(let work):
                 if work.isRAW { rawPool.enqueue(work) }
-                else if work.isJPEG { downloads.enqueue(work) }
+                else if work.isEdit { downloads.enqueue(work) }
                 else { previews.enqueue(work) }
                 choice = nil
                 continue
@@ -729,8 +729,8 @@ final class CameraImport {
         state.plannedRAWBytes = uploadPlan.filter { $0.key.hasPrefix("raw:") }.values.reduce(0, +)
         state.plannedPreviewBytes = uploadPlan.filter { !$0.key.hasPrefix("raw:") }.values.reduce(0, +)
         state.plannedUploadBytes = state.plannedRAWBytes + state.plannedPreviewBytes
-        let average = state.usage.completedJPEGs > 0 ?
-            state.usage.completedJPEGBytes / Int64(state.usage.completedJPEGs) : 8_000_000
+        let average = state.usage.completedEdits > 0 ?
+            state.usage.completedEditBytes / Int64(state.usage.completedEdits) : 8_000_000
         state.estimatedDownloadBytes = state.usage.downloaded + Int64(max(0, state.edits - state.editsDone)) * average
         let snapshot = state
         state.rates.observe(snapshot, at: ProcessInfo.processInfo.systemUptime)
@@ -1031,10 +1031,11 @@ final class CameraImport {
                 if submitting && job.shortlisted { return .submitted }
             case .ready:
                 let edition = status.edition ?? 0
-                let file = edition == 0 ? "result.jpg" : "result-\(edition).jpg"
-                guard edition >= 0, let picked, let result = status.result, result == prefix + file else {
-                    throw PhotoServiceError.invalidResponse
-                }
+                let name = edition == 0 ? "result" : "result-\(edition)"
+                guard edition >= 0, let picked, let result = status.result,
+                      let format = PhotoResultFormat.allCases.first(where: { result == prefix + name + "." + $0.rawValue })
+                else { throw PhotoServiceError.invalidResponse }
+                job.resultFormat = format
                 if !job.delivered {
                     if job.shortlisted {
                         guard let verdict = status.verdict, (1...10).contains(verdict.score), verdict.decision != .reject
@@ -1051,10 +1052,10 @@ final class CameraImport {
                         job.originalCopy = unchanged
                     }
                     if recoverJobFailures && job.originalCopy != true {
-                        let cached = history.deliveryURL(job.id)
+                        let cached = history.deliveryURL(job.id, format: format)
                         if !FileManager.default.fileExists(atPath: cached.path) {
                             announce(.downloading, picked.original)
-                            return .transfer(TransferWork(job: job, kind: .jpeg(cached, result)))
+                            return .transfer(TransferWork(job: job, kind: .edit(cached, result)))
                         }
                     }
                     var verdict = status.verdict
@@ -1063,8 +1064,8 @@ final class CameraImport {
                         // review-only edits are available immediately and never
                         // compete with the automatic winner.
                         if job.candidate != judged {
-                            let file = history.deliveryURL(job.id)
-                            do { try await processor.validateJPEG(file) }
+                            let file = history.deliveryURL(job.id, format: format)
+                            do { try await processor.validateResult(file) }
                             catch PhotoProcessor.ProcessingError.invalidResult {
                                 try? FileManager.default.removeItem(at: file)
                                 throw PhotoProcessor.ProcessingError.invalidResult
@@ -1084,7 +1085,7 @@ final class CameraImport {
                     }
                     job = try await receive(result, for: picked, job: job, verdict: verdict)
                 } else if destination != nil, (try? await history.missingWinnerPreview(for: job)) == true,
-                          let thumbnail = try? await processor.preview(history.deliveryURL(job.id)) {
+                          let thumbnail = try? await processor.preview(history.deliveryURL(job.id, format: format)) {
                     // A crash after the Photos receipt but before the thumbnail
                     // write can recover the comparison without another save.
                     try? await history.cacheSavedWinner(job, preview: thumbnail)
@@ -1137,9 +1138,10 @@ final class CameraImport {
         state.selected = delivered.selection
         let scratch = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: scratch) }
-        let downloaded = scratch.appendingPathComponent("Muffly.jpg")
+        let format = job.resultFormat ?? .jpeg
+        let downloaded = scratch.appendingPathComponent("Muffly." + format.rawValue)
         let file = shot.original
-        let durable = recoverJobFailures ? history.deliveryURL(job.id) : nil
+        let durable = recoverJobFailures ? history.deliveryURL(job.id, format: format) : nil
         let output: URL
         if job.originalCopy == true {
             guard file.isPhoneStill, let supplied = await history.staged(job, 0) else { throw InboxError.incomplete }
@@ -1149,7 +1151,7 @@ final class CameraImport {
             output = durable ?? downloaded
         }
         if job.originalCopy != true && FileManager.default.fileExists(atPath: output.path) {
-            do { try await processor.validateJPEG(output) }
+            do { try await processor.validateResult(output) }
             catch PhotoProcessor.ProcessingError.invalidResult {
                 try FileManager.default.removeItem(at: output)
                 if durable != nil { throw PhotoProcessor.ProcessingError.invalidResult }
@@ -1158,13 +1160,13 @@ final class CameraImport {
         if job.originalCopy != true && !FileManager.default.fileExists(atPath: output.path) {
             announce(.downloading, file)
             try await service.download(path: result, to: output)
-            try await processor.validateJPEG(output)
+            try await processor.validateResult(output)
         }
         if job.originalCopy != true { try await history.markReceived(job.id) }
         if verdict?.decision == .review {
             let preview = try await processor.preview(output)
             try Task.checkCancellation()
-            try await history.offer(delivered, jpeg: output, preview: preview)
+            try await history.offer(delivered, image: output, preview: preview)
             state.suggestionsAdded += 1
             await refreshReview?()
             announce(.recording, file)

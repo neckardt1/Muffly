@@ -35,8 +35,11 @@ test("private bursts require previews, restrict RAWs to the pick and isolate wor
     await db.query("insert into auth.users(id) values ($1)",[user]);
     await db.query("insert into auth.sessions(id,user_id) values ($1,$1)",[user]);
   }
+  let resultHeader = "heic";
   const run = (user,sql,args) => db.transaction(async tx => {
     await tx.exec("set local role authenticated");
+    const headers = sql.includes("public.photo_begin") ? {"x-muffly-photo-result":resultHeader} : {};
+    await tx.query("select set_config('request.headers',$1,true)",[JSON.stringify(headers)]);
     await tx.query("select set_config('request.jwt.claims',$1,true)",[JSON.stringify({
       sub:user,session_id:user,role:"authenticated",aud:"authenticated",is_anonymous:false
     })]);
@@ -56,6 +59,26 @@ test("private bursts require previews, restrict RAWs to the pick and isolate wor
     await tx.query("select set_config('request.headers',$1,true)",[JSON.stringify({"x-photo-ticket":ticket})]);
     return (await tx.query(sql,params)).rows;
   });
+  // Pre-rollout, unknown headers and partial batches stay JPEG even after
+  // an upgrade and retry. The first accepted import owns the capability.
+  for(const header of [undefined,"heif"]){
+    resultHeader=header;
+    const batch=randomUUID();
+    await rpc(a,"begin_directed",["dng"],batch,0,2);
+    resultHeader="heic";
+    await rpc(a,"begin_directed",["dng"],batch,0,2);
+    id=randomUUID();
+    await rpc(a,"begin_directed",["dng"],batch,1,2);
+    await db.query("update photos.jobs set stage='developing',pick=0 where batch_id=$1",[batch]);
+    for(let i=0;i<2;i++){
+      const legacy=await claim();
+      assert.equal(legacy.result,legacy.prefix+"result.jpg");
+      await assert.rejects(worker(legacy.ticket,insert,[legacy.prefix+"result.heic"]),/row-level/);
+    }
+    await db.query("delete from photos.jobs where batch_id=$1",[batch]);
+    await db.query("delete from photos.batches where id=$1",[batch]);
+    id=randomUUID();
+  }
   await assert.rejects(rpc(a,"begin",["../a"]),/Expected/);
   const formats=["arw","dng"];
   assert.deepEqual((await rpc(a,"begin",formats)).missing,[0,1]);
@@ -80,7 +103,7 @@ test("private bursts require previews, restrict RAWs to the pick and isolate wor
   const read="select name from storage.objects";
   assert.equal((await worker(first.ticket,read)).length,2);
   assert.deepEqual(await worker(randomUUID(),read),[]);
-  const result=first.prefix+"result.jpg";
+  const result=first.prefix+"result.heic";
   await assert.rejects(worker(first.ticket,insert,[result]),/row-level/);
   await db.exec("update photos.jobs set pick=1, stage='need_raw', ticket=null, until_at=null");
   assert.deepEqual(await worker(first.ticket,read),[]);
@@ -91,6 +114,8 @@ test("private bursts require previews, restrict RAWs to the pick and isolate wor
   assert.equal((await rpc(a,"status")).raw,null);
   const second=await claim();
   assert.equal(second.stage,"developing");
+  assert.equal(second.result,result);
+  await assert.rejects(worker(second.ticket,insert,[first.prefix+"result.jpg"]),/row-level/);
   await worker(second.ticket,insert,[result]);
   assert.deepEqual(await run(a,read),[]);
   await db.exec("update photos.jobs set stage='ready', ticket=null, until_at=null");
@@ -158,9 +183,18 @@ with tempfile.TemporaryDirectory() as folder:
     const develop=await claim();
     assert.equal(develop.stage,"developing");
     assert.equal(develop.raw,child.raw);
-    await worker(develop.ticket,insert,[develop.prefix+"result.jpg"]);
+    assert.equal(develop.result,develop.prefix+"result.heic");
+    // Simulate an old worker that uploaded before the rollout, then lost its response.
+    await db.query("update photos.jobs set heic=false where ticket=$1",[develop.ticket]);
+    const legacy=develop.prefix+"result.jpg";
+    await worker(develop.ticket,insert,[legacy]);
+    await db.query("update photos.jobs set until_at=now()-interval '1 second' where ticket=$1",[develop.ticket]);
+    const resumed=await claim();
+    assert.equal(resumed.result,legacy);
+    develop.ticket=resumed.ticket;
     await db.query("update photos.jobs set stage='ready',ticket=null,until_at=null where ticket=$1",[develop.ticket]);
     assert.deepEqual(await run(b,read),[]);
+    assert.equal((await rpc(a,"status")).result,legacy);
     assert.equal((await rpc(a,"action","saved")).stage,"saved");
     id=parent;
     assert.equal((await rpc(a,"keep",pick)).stage,"saved");
@@ -178,7 +212,7 @@ import json,sys,tempfile
 from pathlib import Path
 import worker,develop
 job,decision,delivered=json.load(sys.stdin)
-dest=job['prefix']+'result.jpg'
+dest=job['prefix']+'result.heic'
 def db(sql):
     if sql.startswith('select'): return json.dumps([dest] if delivered else [])
     print(sql+';')
@@ -191,13 +225,13 @@ def storage(job,path,method='GET',data=None):
     return b'input'
 def export(folder,raw,progress):
     assert not delivered
-    (folder/'result.jpg').write_bytes(b'final')
-    return folder/'result.jpg'
+    (folder/'result.heic').write_bytes(b'final')
+    return folder/'result.heic'
 def ask(folder,pictures,prompt,fields):
     if decision is None:
         assert len(pictures)==4 and list(fields)==['picks']
         return dict(picks=[0,1,2])
-    assert pictures==['finished.jpg'] and (folder/'result.jpg').read_bytes()==b'final'
+    assert pictures==['finished.jpg'] and (folder/'result.heic').read_bytes()==b'final'
     return dict(decision=decision,score=8.7 if decision=="review" else 8.2)
 worker.db,worker.storage,worker.develop=db,storage,export
 develop.sandbox=lambda *_: []
@@ -271,13 +305,13 @@ with tempfile.TemporaryDirectory() as folder:
       assert.deepEqual(await worker(stale,read),[]);
       assert.equal(await claim(),undefined);
     }
-    await worker(edit.ticket,insert,[edit.prefix+"result.jpg"]);
+    await worker(edit.ticket,insert,[edit.prefix+"result.heic"]);
     await processJob(edit,decision,pick===2);
     const result=await rpc(a,"status");
     assert.deepEqual(await editQueue(a,scope),{[id]:"edited"});
     assert.deepEqual(result.verdict,{decision,score:decision==="review"?9:8,score_tenths:decision==="review"?87:82});
     assert.equal(result.stage,pick===0?"rejected":"ready");
-    assert.equal(result.result,pick===0?null:edit.prefix+"result.jpg");
+    assert.equal(result.result,pick===0?null:edit.prefix+"result.heic");
     await assert.rejects(rpc(b,"status"),/unavailable/);
     if (pick!==0) await rpc(a,"action","saved");
     id=burst;
@@ -341,7 +375,7 @@ with tempfile.TemporaryDirectory() as folder:
         await put(a,raw.raw.split(id+"/")[1]);
         const job=await claim();
         assert.equal(job.batch_edit,true);
-        await worker(job.ticket,insert,[job.prefix+"result.jpg"]);
+        await worker(job.ticket,insert,[job.prefix+"result.heic"]);
         await processJob(job,"no per-image verdict");
         assert.equal((await rpc(a,"status")).stage,"developing");
         assert.equal((await rpc(a,"status")).result,null);
@@ -526,7 +560,8 @@ curate.apply(owner,UUID(job['batch']),UUID(job['ticket']),action,picks)
     const frames=[];
     const render=async (edit,edition=0)=>{
       const suffix=edition ? "-"+edition : "";
-      assert.equal(edit.result,edit.prefix+"result"+suffix+".jpg");
+      const original=/\.(jpg|jpeg|heic|heif)$/.test(edit.raw) && !Object.keys(edit.direction).length;
+      assert.equal(edit.result,edit.prefix+"result"+suffix+(original?".jpg":".heic"));
       assert.equal(edit.review,edit.prefix+"review"+suffix+".jpg");
       const sql=python(`
 import worker,develop,sys,tempfile,json
@@ -959,7 +994,7 @@ def db(sql):
         if not ticket: return ''
         active.add(ticket)
         return json.dumps(dict(ticket=ticket,prefix=ticket+'/',count=4,ranked=True,
-            stage='developing' if ticket in ('c','d') else 'selecting',raw=ticket+'/0.dng'))
+            stage='developing' if ticket in ('c','d') else 'selecting',raw=ticket+'/0.dng',result=ticket+'/result.heic'))
     if sql.startswith('select'): return '[]'
     ticket = sql.split("where ticket='")[1].split("'")[0]
     if 'ticket=null' in sql:
@@ -983,7 +1018,7 @@ def run(cmd,**kwargs):
     folder = Path(cmd[0])
     if cmd[1]=='darktable-cli':
         assert develop.render_slot.locked()
-        assert ('--hq' in cmd)==(cmd[4]!='result.jpg')
+        assert '--hq' in cmd and cmd[4].endswith('.jpg')
         if '--hq' in cmd: assert cmd[cmd.index('--hq')+1]=='false'
         assert 'plugins/imageio/format/jpeg/quality=95' in cmd
         ticket = (folder/cmd[2]).read_text()[0]
@@ -1001,6 +1036,12 @@ def ask(folder,pictures,*args):
     proofs.wait()
     return dict(ev=.5,vibrance=0)
 
+def full(folder,source,target,sandbox):
+    assert develop.render_slot.locked() and target.name=='result.heic'
+    ticket=(folder/source).read_text()[0]
+    renders.append(ticket)
+    target.write_text(ticket*256)
+develop.render_heic = full
 worker.db, worker.storage = db, storage
 develop.sandbox, develop.subprocess.run, develop.ask = lambda folder: [str(folder)], run, ask
 logs = io.StringIO()
@@ -1009,7 +1050,7 @@ with contextlib.redirect_stdout(logs):
 events = [json.loads(line[6:]) for line in logs.getvalue().splitlines()]
 assert len({e['attempt'] for e in events})==6
 assert sum(e['phase']=='darktable_export' for e in events)==2
-assert sum(e['phase']=='jpeg_upload' and e['bytes']==256 for e in events)==2
+assert sum(e['phase']=='result_upload' and e['bytes']==256 for e in events)==2
 assert all('wait_ms' in e for e in events if e['phase'].startswith(('darktable','codex')))
 assert all('ticket' not in e and 'prefix' not in e and 'path' not in e for e in events)
 summary = io.StringIO()
