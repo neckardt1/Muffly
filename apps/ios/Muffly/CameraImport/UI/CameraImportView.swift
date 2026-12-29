@@ -283,8 +283,7 @@ struct CameraImportView: View {
     private var stages: some View {
         let copy = sample ? state : model.copy
         let reading = sample ? !state.safeToUnplug && working : model.copying
-        let optional = model.suggestions.filter { $0.edit != nil }.count
-        let automatic = sample ? max(0, state.picked - model.manualKeeps) : work.automatic
+        let review = model.reviewStatus
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 row("Camera", model.cameraStatus, "camera")
@@ -311,7 +310,7 @@ struct CameraImportView: View {
                 "app.badge.checkmark")
             Divider()
             expandable("Review", detail: "Automatic keepers are saved to Photos. Optional finished edits stay available for review even while the rest of the import runs.") {
-                row("Review", "\(automatic) \(model.previewOnly ? "picked" : "auto-saved") · \(optional) ready", "photo.stack", color: optional + automatic > 0 ? doneColor : .secondary)
+                row("Review", review.text, "photo.stack", color: review.hasResults ? doneColor : .secondary)
             }
             if !sample {
                 Divider()
