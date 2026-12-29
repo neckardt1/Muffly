@@ -40,15 +40,14 @@ xcrun simctl launch --terminate-running-process "$UDID" com.neckardt.Muffly
 ```
 
 Stop on errors and diagnose setup before continuing. This launches without
-LLDB. Wait for the first-launch intro to finish. Use XCTest on that UDID or
-the GUI lease below to interact with the affected screen. For a signed-out
-Photos check, open **Photos → Try sample import → Review 2 suggestions**.
+LLDB. Use XCTest on that UDID or the GUI lease below to interact with the
+affected screen. For a signed-out Photos check, open **Photos → Try sample import → Review 2 suggestions**.
 For a direct [sample review](../apps/ios/README.md#test-without-a-camera)
 launch, use the following instead of the last launch command.
 
 ```sh
 xcrun simctl launch --terminate-running-process "$UDID" com.neckardt.Muffly \
-  -hasSeenMuffinArmageddon YES -SamplePreview -SampleReview
+  -SamplePreview -SampleReview
 ```
 
 Once the target screen is visible, save and inspect a baseline capture.
