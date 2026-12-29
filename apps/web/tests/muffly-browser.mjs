@@ -38,6 +38,7 @@ export async function checkMuffly(origin, remote) {
           ({ title, seconds: [90,90,4,200][i], paths: [String(i)] })) } },
       sites: [{ slug: "demo", title: "My site", owner_id: owner }],
     };
+    const firstTasks = Promise.withResolvers();
     await page.route("**/*", async route => {
       const request = route.request(), url = new URL(request.url());
       if (url.origin === origin) return route.continue();
@@ -88,6 +89,7 @@ export async function checkMuffly(origin, remote) {
         for (const entry of p_entries) rows.audiobook_sync.unshift({...entry,listener:owner,label:"You"});
         return route.fulfill({json:rows.audiobook_sync,headers});
       }
+      if (name === "tasks_read") await firstTasks.promise;
       if (name === "tasks_create") {
         created = request.postDataJSON();
         return route.fulfill({ json: "event", headers });
@@ -101,8 +103,18 @@ export async function checkMuffly(origin, remote) {
     const open = path => page.goto(origin + "/#pages:" + path);
     await open("/tasks/?view=inbox");
     await page.getByRole("heading", { name: "Inbox" }).waitFor();
-    await page.getByRole("button", { name: "Add task" }).waitFor();
+    await page.getByText("Loading tasks…").waitFor();
+    const tabs = page.getByRole("navigation", { name: "Task views" });
+    const addTask = page.getByRole("button", { name: "Add task", exact: true });
+    const loadingTabs = await tabs.boundingBox();
+    assert.ok(await addTask.isDisabled());
+    firstTasks.resolve();
+    await page.getByText("No unscheduled tasks in your Private list.").waitFor();
+    assert.ok(await addTask.isEnabled());
     assert.equal(await page.locator(".topbar").count(), 0);
+    const dock = await page.locator(".tasks-heading-actions").boundingBox();
+    assert.equal(dock.y + dock.height, page.viewportSize().height, "Tasks meets the native dock without a second web navigation inset");
+    assert.deepEqual(await tabs.boundingBox(), loadingTabs, "Task tabs stay put when Add becomes available");
     assert.ok(seen.some(([name, auth]) => name === "tasks_read" && auth === "Bearer first"));
     token = "second";
     const refreshed = page.waitForResponse(response => response.url().endsWith("/tasks_read") && response.request().method() === "POST");
@@ -113,6 +125,9 @@ export async function checkMuffly(origin, remote) {
     await open("/tasks/?edit=new");
     const dialog = page.getByRole("dialog", { name: "New task" });
     await dialog.getByLabel("Title").fill("A new task");
+    const date = await dialog.getByLabel("Planned date").boundingBox();
+    const time = await dialog.getByLabel("Planned time").boundingBox();
+    assert.ok(date.x + date.width < time.x && time.x + time.width <= page.viewportSize().width);
     await dialog.getByRole("button", { name: "Add task" }).click();
     await dialog.waitFor({ state: "hidden" });
     assert.equal(created.p_actor, owner);
