@@ -2,11 +2,12 @@ import SwiftUI
 
 struct WakePanel: View {
     let owner: UUID?
+    let session: WakeSession
 
     var body: some View {
         #if canImport(AlarmKit)
         if #available(iOS 26.0, *) {
-            WakeControls(owner: owner).id(owner)
+            WakeControls(clock: session.clock(for: owner))
         } else {
             Text("Muffly alarms require iOS 26. Use Clock on this iPhone.")
         }
@@ -83,11 +84,7 @@ private struct WakeStatusRow: View {
 @available(iOS 26.0, *)
 private struct WakeControls: View {
     @Environment(\.scenePhase) private var phase
-    @StateObject private var clock: WakeClock
-
-    init(owner: UUID?) {
-        _clock = StateObject(wrappedValue: WakeClock(owner: owner))
-    }
+    @ObservedObject var clock: WakeClock
 
     var body: some View {
         Group {
@@ -114,7 +111,7 @@ private struct WakeControls: View {
                                 .accessibilityLabel("Cancel alarm at " + alarm.date.formatted())
                             }
                         }
-                        if alarms.count > 1 {
+                        if alarms.count > 1 || clock.selected == nil {
                             Text("Select an alarm to change its time. Cancel stops that alarm only.")
                                 .font(.footnote).foregroundStyle(.secondary)
                         }

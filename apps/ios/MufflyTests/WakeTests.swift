@@ -108,6 +108,59 @@ struct WakeDeviceTests {
     }
 
     @available(iOS 26.0, *)
+    @Test func alarmDraftSurvivesHomeAndAccountVisitsUntilOwnerChanges() async {
+        let (defaults, name) = fixture()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let phone = Phone([])
+        let session = WakeSession()
+        @MainActor func openAlarm() -> WakeClock {
+            let active = session.clock(for: nil) { clock($0, phone, defaults) }
+            active.refresh()
+            return active
+        }
+
+        let initial = openAlarm()
+        let morning = WakePlan.nextMorning(after: initial.draft.time).time
+        initial.draft.time = morning
+        let afterHome = openAlarm()
+        #expect(afterHome.draft.time == morning)
+        let chosen = morning + 900
+        afterHome.draft.time = chosen
+        let afterAccount = openAlarm()
+        #expect(afterAccount.draft.time == chosen)
+        #expect(phone.alarms.isEmpty)
+        #expect(phone.scheduled.isEmpty)
+
+        phone.failSchedule = true
+        await afterAccount.apply()
+        #expect(openAlarm().draft.time == chosen)
+        #expect(phone.alarms.isEmpty)
+
+        // Sign in and back out without opening Alarm in between.
+        session.discardIfOwnerChanged(to: UUID())
+        session.discardIfOwnerChanged(to: nil)
+        #expect(openAlarm().draft.time != chosen)
+    }
+
+    @available(iOS 26.0, *)
+    @Test func recoveredAlarmListKeepsEditedTimeUntilExplicitSelection() {
+        let (defaults, name) = fixture()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let original = alarm(), phone = Phone([original])
+        let active = clock(nil, phone, defaults)
+        phone.failList = true
+        active.refresh()
+        let chosen = WakePlan.nextMorning(after: active.draft.time).time
+        active.draft.time = chosen
+        phone.failList = false
+        active.refresh()
+        #expect(active.draft.time == chosen)
+        #expect(active.selected == nil)
+        active.select(original)
+        #expect(active.draft.time == original.date)
+    }
+
+    @available(iOS 26.0, *)
     @Test func switchedAccountAndSignedOutCanManagePhysicalAlarm() async throws {
         let (defaults, name) = fixture()
         defer { defaults.removePersistentDomain(forName: name) }

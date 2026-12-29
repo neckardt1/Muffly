@@ -1,7 +1,30 @@
+import SwiftUI
+
+// The shell outlives the Alarm panel, including trips through Home and Account.
+@MainActor
+final class WakeSession {
+    #if canImport(AlarmKit)
+    private var current: WakeClock?
+
+    @available(iOS 26.0, *)
+    func clock(for owner: UUID?, make: @MainActor (UUID?) -> WakeClock = { WakeClock(owner: $0) }) -> WakeClock {
+        if let current, current.owner == owner { return current }
+        let clock = make(owner)
+        current = clock
+        return clock
+    }
+    #endif
+
+    func discardIfOwnerChanged(to owner: UUID?) {
+        #if canImport(AlarmKit)
+        if current?.owner != owner { current = nil }
+        #endif
+    }
+}
+
 #if canImport(AlarmKit)
 import AlarmKit
 import HomeKit
-import SwiftUI
 
 @available(iOS 26.0, *)
 private struct WakeMetadata: AlarmMetadata {}
@@ -13,7 +36,6 @@ struct WakeSound: Identifiable, Equatable {
 
 // AlarmKit owns the actual device state. The receipt below is only for
 // the signed-in account's HomeKit resources (including previous versions).
-@available(iOS 26.0, *)
 @MainActor
 struct WakeSoundAccess {
     var list: @MainActor () throws -> [WakeSound]
@@ -21,6 +43,7 @@ struct WakeSoundAccess {
     var schedule: @MainActor (UUID, Date) async throws -> Void
     var cancel: @MainActor (UUID) throws -> Void
 
+    @available(iOS 26.0, *)
     static var system: Self {
         Self(list: {
             try AlarmManager.shared.alarms.compactMap { alarm in
@@ -42,7 +65,6 @@ struct WakeSoundAccess {
     }
 }
 
-@available(iOS 26.0, *)
 @MainActor
 final class WakeClock: NSObject, ObservableObject, HMHomeManagerDelegate {
     let owner: UUID?
@@ -52,6 +74,7 @@ final class WakeClock: NSObject, ObservableObject, HMHomeManagerDelegate {
     private let makeHomeManager: () -> HMHomeManager?
     private var manager: HMHomeManager?
     private static var changing = false
+    private var uneditedTime: Date
     @Published var draft: WakePlan
     @Published private(set) var receipt: WakeReceipt {
         didSet {
@@ -68,6 +91,7 @@ final class WakeClock: NSObject, ObservableObject, HMHomeManagerDelegate {
     @Published private(set) var homes: [HMHome] = []
     @Published private(set) var homeMessage: String?
 
+    @available(iOS 26.0, *)
     init(owner: UUID?, defaults: UserDefaults = .standard,
          sound: WakeSoundAccess? = nil,
          makeHomeManager: @escaping () -> HMHomeManager? = { HMHomeManager() }) {
@@ -81,6 +105,7 @@ final class WakeClock: NSObject, ObservableObject, HMHomeManagerDelegate {
         receipt = old
         var initial = old.plan ?? .nextMorning(after: .now)
         if initial.time <= .now { initial.time = WakePlan.nextMorning(after: .now).time }
+        uneditedTime = initial.time
         draft = initial
         super.init()
     }
@@ -111,9 +136,10 @@ final class WakeClock: NSObject, ObservableObject, HMHomeManagerDelegate {
             alarms = current
             if let selected, current.contains(where: { $0.id == selected }) {
                 // Preserve the user's unfinished date/light edits during refresh.
-            } else if current.count == 1, let alarm = current.first {
+            } else if current.count == 1, let alarm = current.first, draft.time == uneditedTime {
                 select(alarm)
             } else {
+                // A newly visible alarm must not silently replace an unfinished edit.
                 selected = nil
             }
         } catch {
@@ -125,6 +151,7 @@ final class WakeClock: NSObject, ObservableObject, HMHomeManagerDelegate {
     func select(_ alarm: WakeSound) {
         selected = alarm.id
         draft.time = alarm.date > .now ? alarm.date : WakePlan.nextMorning(after: .now).time
+        uneditedTime = draft.time
         // A different alarm must not inherit an active ramp by accident.
         if !receipt.scenes.isEmpty && receipt.alarm != alarm.id { draft.sunrise = false }
     }
@@ -205,6 +232,8 @@ final class WakeClock: NSObject, ObservableObject, HMHomeManagerDelegate {
                 try await sound.schedule(next, plan.time)
             }
             selected = next
+            uneditedTime = plan.time
+            draft.time = plan.time
             if let intended, intended != next {
                 do { try sound.cancel(intended) }
                 catch {
