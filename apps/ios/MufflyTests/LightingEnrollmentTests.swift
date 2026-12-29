@@ -1,4 +1,5 @@
 import Foundation
+import IrohLib
 import Testing
 @testable import Muffly
 
@@ -46,6 +47,25 @@ struct LightingEnrollmentTests {
                         "10.0.0.1:65536", "example.invalid:1", "[ff02::1]:5353"] {
             #expect(!LightingPeer.enrollmentRoute(invalid))
         }
+    }
+
+    @Test func idOnlyTicketsAreOperationalPinsNotEnrollmentRoutes() throws {
+        let id = SecretKey.generate().public()
+        let address = EndpointAddr(id: id, relayUrl: nil, addresses: [])
+        let ticket = try EndpointTicket.fromAddr(addr: address).description
+        let pin = try LightingPeer.address(ticket)
+        #expect(pin.id() == id)
+        #expect(pin.directAddresses().isEmpty && pin.relayUrl() == nil)
+        #expect(throws: EnrollmentFailure.missing) { try LightingPeer.pairingAddress(ticket) }
+
+        let lan = EndpointAddr(id: id, relayUrl: nil, addresses: ["192.168.1.4:47581"])
+        let oldTicket = try EndpointTicket.fromAddr(addr: lan).description
+        #expect(try LightingPeer.address(oldTicket).id() == id)
+        #expect(try LightingPeer.pairingAddress(oldTicket).id() == id)
+
+        let relayed = EndpointAddr(id: id, relayUrl: "https://example.invalid/", addresses: ["192.168.1.4:47581"])
+        let remoteTicket = try EndpointTicket.fromAddr(addr: relayed).description
+        #expect(throws: EnrollmentFailure.missing) { try LightingPeer.pairingAddress(remoteTicket) }
     }
 
     @Test func contextHasBothAuthenticatedIDsInRoleOrder() throws {
@@ -154,4 +174,45 @@ struct LightingEnrollmentTests {
         #expect(reopened.phoneID != id)
         #expect(try LightingIdentity.load(for: owner).approvalPending == nil)
     }
+
+    @Test func remoteConsentIsOwnerScopedAndPreservesExistingPin() throws {
+        let owner = UUID(), other = UUID()
+        defer {
+            try? LightingIdentity.forget(for: owner)
+            try? LightingIdentity.forget(for: other)
+        }
+        var identity = try LightingIdentity.load(for: owner)
+        let originalPhone = try identity.phoneID
+        let mini = SecretKey.generate().public()
+        let ticket = try EndpointTicket.fromAddr(addr: EndpointAddr(id: mini, relayUrl: nil, addresses: ["127.0.0.1:1"])).description
+        identity.ticket = ticket
+        try identity.store(for: owner)
+        let legacy = try LightingIdentity.load(for: owner)
+        #expect(legacy.remoteEnabled == nil)
+        let store = LightingStore()
+        store.open(owner: owner)
+        store.close()
+        #expect(!store.remoteEnabled)
+        store.setRemoteEnabled(true, owner: other)
+        #expect(!store.remoteEnabled)
+        store.setRemoteEnabled(true, owner: owner)
+        store.close()
+        #expect(store.remoteEnabled)
+        let enabled = try LightingIdentity.load(for: owner)
+        #expect(enabled.remoteEnabled == true)
+        #expect(try enabled.phoneID == originalPhone)
+        #expect(enabled.ticket == ticket)
+        #expect(try LightingIdentity.load(for: other).remoteEnabled == nil)
+        let reopened = LightingStore()
+        reopened.open(owner: owner)
+        reopened.close()
+        #expect(reopened.remoteEnabled)
+        reopened.setRemoteEnabled(false, owner: owner)
+        reopened.close()
+        let disabled = try LightingIdentity.load(for: owner)
+        #expect(disabled.remoteEnabled == false)
+        #expect(try disabled.phoneID == originalPhone)
+        #expect(disabled.ticket == ticket)
+    }
+
 }

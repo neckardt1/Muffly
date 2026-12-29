@@ -8,6 +8,8 @@ struct LightingIdentity: Codable {
     var ticket: String?
     // Absent on existing identities. A pending approval is never a pin.
     var approvalPending: Bool?
+    // Legacy Keychain records have no value. Public discovery must be opt-in.
+    var remoteEnabled: Bool?
 
     var phoneID: String {
         get throws { try SecretKey.fromBytes(bytes: secret).public().description }
@@ -54,6 +56,7 @@ struct LightingIdentity: Codable {
 
 @MainActor
 final class LightingPeer {
+    static let remoteDisclosure = "Iroh uses public discovery and encrypted relays when needed. Your iPhone’s endpoint ID and network addresses may be published; your lighting data stays encrypted."
     private static let alpn = Data("muffin-lighting/1".utf8)
     private var endpoint: Endpoint?
     private var connection: Connection?
@@ -61,8 +64,7 @@ final class LightingPeer {
 
     static func address(_ ticket: String) throws -> EndpointAddr {
         guard !ticket.isEmpty, ticket.utf8.count <= 4096,
-              let addr = try? EndpointTicket.fromString(str: ticket).endpointAddr(),
-              addr.relayUrl() != nil || !addr.directAddresses().isEmpty else { throw LightingFailure.pairing }
+              let addr = try? EndpointTicket.fromString(str: ticket).endpointAddr() else { throw LightingFailure.pairing }
         return addr
     }
 
@@ -112,30 +114,80 @@ final class LightingPeer {
         }
     }
 
+    // Dial coordinates are not trust. Every connection authenticates the
+    // already-pinned Iroh endpoint ID. A remote lookup must not replace that ID
+    // or inherit an arbitrary relay URL from an old ticket.
+    private func dial(_ identity: LightingIdentity, at addr: EndpointAddr,
+                      pairing: Bool, remote: Bool, directBudget: Duration? = nil) async throws -> Connection {
+        let bound = try await Endpoint.bind(options: EndpointOptions(
+            preset: remote ? presetN0() : presetMinimal(), secretKey: identity.secret,
+            relayMode: remote ? .defaultMode() : .disabled()))
+        guard !closed && !Task.isCancelled else {
+            try? await bound.close()
+            throw LightingFailure.timeout
+        }
+        endpoint = bound
+        let directTimeout = directBudget.map { duration in
+            Task {
+                do { try await Task.sleep(for: duration) } catch { return }
+                // Close only this unsuccessful direct endpoint, not the peer.
+                // The native connect then unblocks so we can use remote lookup.
+                try? await bound.close()
+            }
+        }
+        defer { directTimeout?.cancel() }
+        do {
+            let conn = try await bound.connect(addr: addr, alpn: pairing ? LightingEnrollment.alpn : Self.alpn)
+            guard !closed, !Task.isCancelled, !bound.isClosed(), conn.remoteId() == addr.id() else {
+                try? conn.close(errorCode: 0, reason: Data())
+                throw LightingFailure.offline
+            }
+            connection = conn
+            return conn
+        } catch {
+            directTimeout?.cancel()
+            try? await bound.close()
+            endpoint = nil
+            throw error
+        }
+    }
+
     private func connect(_ identity: LightingIdentity, pairing: Bool = false) async throws -> Connection {
+        try Task.checkCancellation()
+        guard !closed else { throw LightingFailure.timeout }
         if let connection, connection.closeReason() == nil { return connection }
         let ticket = identity.ticket ?? ""
         let addr = try pairing ? Self.pairingAddress(ticket) : Self.address(ticket)
         let timeout = deadline(15)
         defer { timeout.cancel() }
-        if endpoint == nil {
-            let bound = try await Endpoint.bind(options: EndpointOptions(
-                preset: presetMinimal(), secretKey: identity.secret,
-                relayMode: addr.relayUrl() == nil ? .disabled() : .defaultMode()))
-            guard !closed else {
-                try? await bound.close()
-                throw LightingFailure.timeout
+        if let endpoint {
+            try? await endpoint.close()
+            self.endpoint = nil
+            connection = nil
+        }
+        if pairing {
+            // Enrollment ALPN and private LAN hint can never use public discovery.
+            return try await dial(identity, at: addr, pairing: true, remote: false)
+        }
+        if !addr.directAddresses().isEmpty {
+            let direct = EndpointAddr(id: addr.id(), relayUrl: nil, addresses: addr.directAddresses())
+            do {
+                return try await dial(identity, at: direct, pairing: false, remote: false,
+                                      directBudget: .seconds(2))
+            } catch {
+                try Task.checkCancellation()
+                guard !closed else { throw LightingFailure.timeout }
             }
-            endpoint = bound
         }
-        guard let endpoint else { throw LightingFailure.offline }
-        let conn = try await endpoint.connect(addr: addr, alpn: pairing ? LightingEnrollment.alpn : Self.alpn)
-        guard !closed, conn.remoteId() == addr.id() else {
-            try? conn.close(errorCode: 0, reason: Data())
-            throw LightingFailure.offline
-        }
-        connection = conn
-        return conn
+        // Local-only identities never bind an endpoint with public discovery,
+        // even when the cached route is stale or the Mini supports remote access.
+        guard identity.remoteEnabled == true else { throw LightingFailure.offline }
+        // Preserve the trusted key (including from pre-upgrade LAN tickets).
+        // Resolve current coordinates by that key using native Iroh N0 lookup.
+        // Try relay rendezvous and let Iroh promote the encrypted QUIC path to
+        // direct when hole punching succeeds. No RPC has been sent yet.
+        let lookup = EndpointAddr(id: addr.id(), relayUrl: nil, addresses: [])
+        return try await dial(identity, at: lookup, pairing: false, remote: true)
     }
 
     // Each attempt owns a fresh endpoint and connection. Enrollment never

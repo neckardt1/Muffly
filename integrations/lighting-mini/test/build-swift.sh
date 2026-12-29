@@ -18,7 +18,9 @@ nice -n 12 swiftc "${flags[@]}" -emit-module -emit-object -module-name IrohLib \
   iroh-ffi-2.0.0/IrohLib/Sources/IrohLib/IrohLib.swift -o IrohLib.o
 sources=("$root/test/SwiftProbe.swift")
 if [[ -n "${2:-}" ]]; then
-  sources=("$2/LightingSchedule.swift" "$2/LightingPeer.swift" "$root/test/MufflyProbe.swift")
+  probe="$root/test/MufflyProbe.swift"
+  if [[ "${3:-}" == remote ]]; then probe="$root/test/RemoteProbe.swift"; fi
+  sources=("$2/LightingSchedule.swift" "$2/LightingPeer.swift" "$probe")
   if [[ -f "$2/LightingEnrollment.swift" ]]; then
     client="$2/../../LightingPAKE/Sources/LightingPAKE"
     mkdir -p module
