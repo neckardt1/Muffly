@@ -106,7 +106,10 @@ export async function listen({
         } catch {
           request = null;
         }
-        const out = Buffer.from(JSON.stringify(dispatch(request)));
+        const result = await dispatch(request);
+        // A read-only refresh can span revocation. Recheck before releasing state.
+        if (!allowed(remote)) return;
+        const out = Buffer.from(JSON.stringify(result));
         if (out.length > LIMIT) return;
         const tx = stream.send;
         await bounded(tx.writeAll(out), 5000);

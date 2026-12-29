@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { EndpointTicket } from "@number0/iroh";
 import { bind, listen, ALPN } from "../transport.js";
 import { Scheduler } from "../scheduler.js";
+import { replace } from "../files.js";
 import { Fake } from "../fake.js";
 
 export async function rpc(c, request) {
@@ -74,5 +75,77 @@ test(
     assert.deepEqual((await rpc(conn2, q)).state.schedule, schedule);
     await assert.rejects(() => rpc(conn2, Buffer.alloc(65537, 32)));
     assert.equal(dispatches, 5);
+  },
+);
+
+test("revocation during an asynchronous read prevents the response", { timeout: 12000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "lighting-observe-"));
+  const phone = await bind();
+  const waiting = Promise.withResolvers();
+  const entered = Promise.withResolvers();
+  let approved = true;
+  const server = await listen({
+    dir,
+    allowed: (id) => approved && id === phone.id().toString(),
+    dispatch: async () => {
+      entered.resolve();
+      await waiting.promise;
+      return { ok: true };
+    },
+  });
+  t.after(async () => {
+    waiting.resolve();
+    await phone.close();
+    await server.close();
+    rmSync(dir, { recursive: true });
+  });
+  const addr = EndpointTicket.fromString(server.ticket).endpointAddr();
+  const c = await phone.connect(addr, ALPN);
+  const outcome = assert.rejects(() => rpc(c, { v: 1, op: "getState", id: "read" }));
+  await entered.promise;
+  approved = false;
+  waiting.resolve();
+  await outcome;
+});
+
+test(
+  "authenticated RPC exposes the paused receipt without replaying a published change",
+  { timeout: 12000 },
+  async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "lighting-receipt-"));
+    const phone = await bind();
+    const scheduler = new Scheduler({
+      dir,
+      device: new Fake(),
+      write: (file, value) =>
+        replace(file, value, () => {
+          throw Error("simulated directory failure");
+        }),
+    });
+    const server = await listen({
+      dir,
+      allowed: (id) => id === phone.id().toString(),
+      dispatch: (req) => scheduler.request(req),
+    });
+    t.after(async () => {
+      await phone.close();
+      await server.close();
+      await scheduler.stop();
+      rmSync(dir, { recursive: true });
+    });
+    const addr = EndpointTicket.fromString(server.ticket).endpointAddr();
+    assert.equal(addr.relayUrl(), null);
+    const c = await phone.connect(addr, ALPN);
+    const set = { v: 1, op: "setLights", id: "queued", revision: 0, roomIds: ["office"], brightness: 77 };
+    assert.equal((await rpc(c, set)).error.code, "unknown");
+    await scheduler.tick();
+    assert.equal((await rpc(c, set)).error.code, "unknown");
+    const { state } = await rpc(c, { v: 1, op: "getState", id: "check" });
+    assert.equal(state.recovery.id, set.id);
+    assert.equal(state.recovery.revision, state.revision);
+    assert.equal(state.controlEnabled, false);
+    assert.equal(state.lights.at(-1).action.status, "failed");
+    assert.equal(state.lights.at(-1).observation, "fresh");
+    assert.notEqual(state.lights.at(-1).brightness, set.brightness);
   },
 );

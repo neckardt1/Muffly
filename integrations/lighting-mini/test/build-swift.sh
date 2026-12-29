@@ -29,6 +29,9 @@ if [[ -n "${2:-}" ]]; then
     done
     sources+=("$root/test/Discover.swift" "$2/LightingEnrollment.swift" LightingPAKE.o botan_all.o -lc++)
     flags+=(-I module -D ENROLLMENT)
+    if grep -Fq 'let observation: Observation?' "$2/LightingSchedule.swift"; then
+      flags+=(-D MANUAL)
+    fi
   fi
 fi
 nice -n 12 swiftc "${flags[@]}" -I . IrohLib.o "${sources[@]}" "${link[@]}" -o swift-probe

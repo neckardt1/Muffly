@@ -25,7 +25,7 @@ const server = await listen({
   dir,
   pairing,
   allowed: (id) => trusted(dir).includes(id),
-  dispatch: (r) => scheduler.dispatch(r),
+  dispatch: (r) => scheduler.request(r),
 });
 const { ticket, endpointId } = server;
 const input = createInterface({ input: process.stdin, terminal: false });

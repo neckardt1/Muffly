@@ -39,6 +39,22 @@ import IrohLib
         precondition(update["revision"] as? Int == 1)
         let verify = try await call(["v":1,"id":"swift-3","op":"getState"])
         precondition(NSDictionary(dictionary: verify["schedule"] as! [String:Any]).isEqual(to: schedule))
+        // Assert the manual wire schema with a separate Swift encoder.
+        let rooms = (initial["rooms"] as! [[String: Any]]).map { $0["id"] as! String }
+        let set = try await call(["v":1,"id":"swift-4","op":"setLights","revision":1,
+                                  "roomIds":rooms,"brightness":65,"kelvin":3200])
+        precondition(set["revision"] as? Int == 2)
+        let ramp = try await call(["v":1,"id":"swift-5","op":"startRamp","revision":2,
+                                   "roomIds":["office"],"phase":"sunrise","durationMin":30])
+        func office(_ state: [String: Any]) -> [String: Any] {
+            (state["lights"] as! [[String: Any]]).first { $0["id"] as? String == "office" }!
+        }
+        let action = office(ramp)["action"] as! [String: Any]
+        precondition(action["kind"] as? String == "sunrise" && action["source"] as? String == "manual")
+        let cancelled = try await call(["v":1,"id":"swift-6","op":"cancelRamp","revision":3,"roomIds":["office"]])
+        precondition((office(cancelled)["action"] as! [String: Any])["status"] as? String == "cancelled")
+        precondition((office(cancelled)["skipped"] as! [[String:Any]]).first?["phase"] as? String == "sunrise")
+        print("Swift control frames set all lights, started one ramp and cancelled it")
         try connection.close(errorCode: 0, reason: Data())
         try await endpoint.close()
         print("Swift → Node Iroh v2 verified pinned peer and independent streams (read, save, read)")

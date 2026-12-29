@@ -3,7 +3,7 @@ export class Fake {
   mode = "fixture";
   controlEnabled = true;
   lights = new Map();
-  async read(id) {
+  snapshot(id) {
     return (
       this.lights.get(id) ?? {
         on: true,
@@ -15,8 +15,13 @@ export class Fake {
       }
     );
   }
+  async read(id) {
+    return this.snapshot(id);
+  }
   async move(id, target, signal, active) {
-    if (signal.aborted || !active()) return;
-    this.lights.set(id, { ...(await this.read(id)), ...target, on: target.level > 0 });
+    signal.throwIfAborted();
+    if (!active()) throw Error("Expired");
+    this.lights.set(id, { ...this.snapshot(id), ...target, on: target.level > 0 });
+    return this.snapshot(id);
   }
 }

@@ -69,25 +69,90 @@ struct LightingState: Decodable, Equatable {
     let rooms: [Room]
     let schedule: LightingSchedule
     let status: Status
+    // An older scheduler still supports the daily editor without manual RPCs.
+    private(set) var lights: [Light]? = nil
 
     struct Recovery: Decodable, Equatable {
         let id, message: String
         let revision: Int
     }
     private(set) var recovery: Recovery? = nil
+
+    struct Light: Decodable, Equatable, Identifiable {
+        struct Skip: Decodable, Equatable {
+            let phase: LightingDirection
+            let date, zone: String
+        }
+        struct Action: Decodable, Equatable {
+            enum Kind: String, Decodable { case set, sunrise, sunset }
+            enum Status: String, Decodable { case pending, running, retrying, completed, cancelled, failed }
+            enum Source: String, Decodable { case manual, schedule }
+            let id, message: String
+            let kind: Kind
+            let status: Status
+            let source: Source
+            let progress: Double
+            let brightness, kelvin: Int?
+            let startedAt, endAt: Int64
+
+            var active: Bool { [.pending, .running, .retrying].contains(status) }
+            var fading: Bool { kind != .set && active }
+            var problem: Bool { status == .failed || status == .retrying }
+        }
+
+        let id: String
+        let brightness, kelvin, minKelvin, maxKelvin: Int?
+        let temperatureSupported: Bool?
+        enum Observation: String, Decodable { case fresh, pending, stale, unavailable }
+        let observation: Observation?
+        let observationError: String?
+        let observedAt, attemptedAt: Int64?
+        var current: Bool { observation == .fresh && observedAt != nil && brightness != nil }
+        let skipped: [Skip]
+        let action: Action?
+
+        var valid: Bool {
+            if let action {
+                guard (0...1).contains(action.progress), action.endAt > action.startedAt,
+                      !action.id.isEmpty else { return false }
+            }
+            guard let brightness else {
+                return observedAt == nil && temperatureSupported == nil && kelvin == nil
+            }
+            guard (0...100).contains(brightness), observedAt != nil, let temperatureSupported else { return false }
+            guard temperatureSupported else { return kelvin == nil }
+            guard let minKelvin, let maxKelvin, minKelvin > 0, minKelvin <= maxKelvin else { return false }
+            return kelvin.map { (minKelvin...maxKelvin).contains($0) } ?? true
+        }
+    }
+
+    var validLights: Bool {
+        guard let lights else { return true }
+        return lights.map(\.id) == rooms.map(\.id) && lights.allSatisfy(\.valid)
+    }
+
+    func name(for id: String) -> String { rooms.first { $0.id == id }?.name ?? id }
+}
+
+enum LightingDirection: String, Codable, CaseIterable { case sunrise, sunset }
+
+enum LightingCommand {
+    case set(brightness: Int, kelvin: Int?)
+    case fade(LightingDirection, minutes: Int)
+    case cancel
 }
 
 enum LightingFailure: String, Error {
     case pairing = "Paste a valid Mini ticket with a reachable address."
     case keychain = "Couldn’t access this iPhone’s lighting key. Unlock your phone and try again."
     case offline = "Couldn’t reach the Mini. Check the network and confirm this iPhone’s ID is approved on the Mini."
-    case timeout = "The Mini didn’t respond in time. Reconnect to check the saved schedule."
-    case invalid = "The Mini rejected the schedule. Reconnect and check your changes."
-    case conflict = "The schedule changed on the Mini. Reload it before editing."
+    case timeout = "The Mini didn’t respond in time. Reconnect to check the latest settings."
+    case invalid = "The Mini rejected the change. Reconnect and check your changes."
+    case conflict = "Lighting changed on the Mini. Reload it before editing."
     case locked = "Lighting controls are locked on the Mini. Reconnect to check the schedule."
     case protocolError = "Unexpected response from the Mini. Check that both apps are up to date."
-    case unknown = "The Mini couldn’t confirm this save. It may have taken effect. Check the schedule on your Mini before making another change."
-    case server = "The Mini couldn’t complete the request. Reconnect to check its schedule."
+    case unknown = "The Mini couldn’t confirm this write. It may have taken effect. Check your Mini and refresh before making another change."
+    case server = "The Mini couldn’t complete the request. Reconnect to check its current state."
 }
 
 struct LightingRequest: Encodable {
@@ -108,6 +173,42 @@ struct LightingRequest: Encodable {
         op = "setSchedule"
         self.revision = revision
         self.schedule = schedule
+    }
+
+    private(set) var roomIds: [String]?
+    private(set) var brightness, kelvin, durationMin: Int?
+    private(set) var phase: LightingDirection?
+    var manual: Bool { roomIds != nil }
+
+    init(_ command: LightingCommand, rooms: [String], state: LightingState) throws {
+        guard state.controlEnabled, state.recovery == nil else { throw LightingFailure.locked }
+        guard let lights = state.lights, state.validLights, !rooms.isEmpty,
+              Set(rooms).count == rooms.count, Set(rooms).isSubset(of: lights.map(\.id)) else {
+            throw LightingFailure.invalid
+        }
+        revision = state.revision
+        schedule = nil
+        roomIds = rooms
+        switch command {
+        case .set(let value, let color):
+            guard (0...100).contains(value) else { throw LightingFailure.invalid }
+            op = "setLights"
+            brightness = value
+            if let color, value > 0 {
+                guard (1500...9000).contains(color),
+                      lights.contains(where: { rooms.contains($0.id) && $0.temperatureSupported == true }) else {
+                    throw LightingFailure.invalid
+                }
+                kelvin = color
+            }
+        case .fade(let direction, let minutes):
+            guard (1...180).contains(minutes) else { throw LightingFailure.invalid }
+            op = "startRamp"
+            phase = direction
+            durationMin = minutes
+        case .cancel:
+            op = "cancelRamp"
+        }
     }
 
     private struct Reply: Decodable {
@@ -132,7 +233,7 @@ struct LightingRequest: Encodable {
             default: throw LightingFailure.protocolError
             }
         }
-        guard let state = reply.state, reply.error == nil, state.revision >= 0,
+        guard let state = reply.state, reply.error == nil, state.revision >= 0, state.validLights,
               Set(state.rooms.map(\.id)).count == state.rooms.count,
               (0...1).contains(state.status.progress),
               state.schedule.problem(rooms: state.rooms, controlEnabled: true) == nil else {
@@ -140,7 +241,9 @@ struct LightingRequest: Encodable {
         }
         if let revision {
             guard state.recovery == nil else { throw LightingFailure.unknown }
-            guard state.revision > revision, state.schedule == schedule else { throw LightingFailure.conflict }
+            guard state.revision > revision else { throw LightingFailure.conflict }
+            if let schedule, schedule != state.schedule { throw LightingFailure.conflict }
+            if manual && state.lights == nil { throw LightingFailure.protocolError }
         }
         return state
     }

@@ -45,5 +45,26 @@ import IrohLib
             preconditionFailure("Expected stale revision to be rejected")
         } catch LightingFailure.conflict {}
         print("Muffly LightingPeer saved, read back and detected a stale revision via", peer.route ?? "unknown path")
+#if MANUAL
+        let set = try LightingRequest(.set(brightness: 42, kelvin: 3200), rooms: ["office"], state: check)
+        let queued = try await peer.perform(set, as: temp)
+        let before = queued.lights!.first { $0.id == "office" }!
+        precondition(before.action?.status == .pending && before.action?.brightness == 42)
+        precondition(before.brightness != 42)
+        var seen = before
+        for _ in 0..<25 where seen.action?.status == .pending {
+            try await Task.sleep(for: .milliseconds(150))
+            let result = try await peer.perform(LightingRequest(), as: temp)
+            seen = result.lights!.first { $0.id == "office" }!
+        }
+        precondition(seen.action?.status == .completed && seen.action?.id == set.id)
+        precondition(seen.observation == .fresh && seen.observedAt != nil && seen.brightness == 42)
+        let fault = Data(#"{"v":1,"id":"\#(set.id)","ok":false,"error":{"code":"unknown"}}"#.utf8)
+        do {
+            _ = try set.response(fault)
+            preconditionFailure("Expected uncertain outcome")
+        } catch LightingFailure.unknown {}
+        print("Muffly distinguished requested and observed levels and decoded an uncertain outcome")
+#endif
     }
 }

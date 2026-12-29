@@ -85,6 +85,21 @@ import Testing
         #expect(throws: LightingFailure.locked) { try save.response(rejected) }
     }
 
+    @Test func dailyOnlyMiniCannotReceiveManualRequests() throws {
+        let read = LightingRequest()
+        let old = try read.response(reply(read))
+        #expect(old.controlEnabled && old.lights == nil)
+        let store = LightingStore()
+        try store.receive(old, discard: false)
+        #expect(!store.canControl)
+        #expect(store.draft == baseline)
+        for command in [LightingCommand.set(brightness: 35, kelvin: nil), .fade(.sunrise, minutes: 10), .cancel] {
+            #expect(throws: LightingFailure.invalid) {
+                try LightingRequest(command, rooms: ["office"], state: old)
+            }
+        }
+    }
+
     @Test func refreshPreservesDraftAndDetectsConflict() throws {
         let store = LightingStore()
         let read = LightingRequest()

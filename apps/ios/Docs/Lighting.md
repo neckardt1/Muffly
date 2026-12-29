@@ -23,6 +23,16 @@ If the Mini cannot confirm storage, the iPhone checks the current state once wit
 
 Protocol v1 reports current activity and progress. The client labels the last transition it saw while Lighting was open. It cannot confirm a completed run while disconnected.
 
+## Manual control
+
+Lighting opens on **Schedule**. On a Mini that reports individual lights, choose **Manual** for an immediate change. An older Mini shows the daily editor and an update notice. A locked Mini allows disabled daily drafts and blocks manual commands.
+
+Choose **All lights** or one lamp. **Last readings** shows what the Mini actually measured. Failed readings can show a historical value. Set a brightness from 0% (off) to 100%, optionally choose a supported color temperature and tap **Set now**. Acceptance and measured output appear separately.
+
+**Sunrise now** and **Sunset now** start a fade from each selected lamp’s measured state over the chosen duration. The Mini skips the matching daily start for those lamps today. Stopping or replacing a fade keeps that exception. Tomorrow’s regular schedule remains intact. Switching tabs preserves unsaved schedule edits.
+
+If the reply is missing, reconnect to review readings. **Retry same command** reuses the original request ID and only appears when the revision is unchanged. A storage warning requires local review on the Mini. Never repeat an uncertain write as a fresh command.
+
 ## Verification
 
-Run "tests/lab test LightingTests LightingEnrollmentTests ShellCatalogTests LinkTests" in an admitted worktree. For an end-to-end check, pair the simulator to a private loopback fixture. Try an incorrect code, cancel, then use the correct code. Verify direct sync and reconnect after relaunch. Verify that a withdrawn window no longer pairs and forgetting removes the local pin. Change both fades, save, and reopen Lighting through Apps to confirm the selected rooms and times. Stop only the disposable fixture, check that saving is blocked, then restart it with the same key and addresses and choose **Reconnect**. Leave both simulated fades off. Never use real lighting hardware for this test.
+Run "tests/lab test LightingTests LightingControlTests LightingEnrollmentTests ShellCatalogTests LinkTests" in an admitted worktree. For an end-to-end check, pair the simulator to a private loopback fixture. Try an incorrect code, cancel, then use the correct code. Verify direct sync and reconnect after relaunch. Verify that a withdrawn window no longer pairs and forgetting removes the local pin. Change both fades, save, and reopen Lighting through Apps to confirm the selected rooms and times. Stop only the disposable fixture, check that saving is blocked, then restart it with the same key and addresses and choose **Reconnect**. Leave both simulated fades off. Never use real lighting hardware for this test.
