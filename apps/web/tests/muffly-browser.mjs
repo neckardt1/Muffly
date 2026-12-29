@@ -418,12 +418,33 @@ export async function checkMuffly(origin, remote) {
     await page.waitForTimeout(1300);
     assert.ok(await page.evaluate(()=>!window.legacyAudio.isConnected && window.legacyAudio.paused && window.legacyStarts===0));
     delayLegacySync=false;
+    const longTitle = "Coastal hikes and a packing list for the weekend";
+    rows.sites.push({ slug: "hikes", title: longTitle, owner_id: owner },
+      { slug: "garden", title: "Garden", owner_id: "viewer" });
     await open("/sites/");
-    await page.getByRole("link", { name: "My site" }).click();
+    const mySite = page.getByRole("link", { name: "My site" });
+    await mySite.waitFor();
+    const share = page.getByRole("button", { name: "Share My site" });
+    const button = await share.boundingBox();
+    const title = await mySite.boundingBox();
+    assert.ok(title.height >= 44 && button.height >= 44 && title.x + title.width < button.x);
+    const longShare = await page.getByRole("button", { name: "Share " + longTitle }).boundingBox();
+    assert.equal(longShare.x, button.x);
+    assert.ok(longShare.y > button.y + button.height);
+    await page.getByText("Shared with you", { exact: true }).waitFor();
+    assert.equal(await page.getByRole("button", { name: "Share Garden" }).count(), 0);
+    await share.click();
+    await page.getByLabel("Recipient’s login email").fill("friend@example.test");
+    await share.click();
+    // A tap on the row padding should open the site without hitting Share.
+    await mySite.click({ position: { x: title.width - 12, y: title.height - 8 } });
     const frame = page.frameLocator("iframe");
     await frame.getByText("Private HTML").waitFor();
     assert.equal(await page.locator("iframe").getAttribute("sandbox"), "");
     assert.equal(await frame.locator("body").getAttribute("id"), null);
+    rows.sites = [{ slug: book, title: "Synthetic book", owner_id: owner }];
+    await page.getByRole("link", { name: "All sites" }).click();
+    await page.getByText("Your sites and sites shared with you will appear here.").waitFor();
     await open("/profile");
     await page.locator('input[autocomplete="nickname"]').waitFor();
     assert.equal(await page.getByLabel("Account name").inputValue(), "Fixture");
