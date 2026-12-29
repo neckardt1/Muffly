@@ -44,6 +44,9 @@ if (
   const ids = trusted(dir);
   console.log("Trusted phones", ids.length);
   for (const id of ids) console.log(id);
+} else if (op === "approve" && arg && !rest.length) {
+  const { approveKnownPhone } = await import("./known-key.js");
+  await approveKnownPhone(dir, arg);
 } else if (op === "revoke" && !rest.length) {
   update(dir, "revoke", arg);
   console.log("Trusted phones", trusted(dir).length);
@@ -55,7 +58,7 @@ if (
   await start({ relay: arg === "--relay" });
 } else
   throw Error(
-    "Expected enroll enN, list, revoke PHONE_ID, review-storage, discard-write ID REVISION, or serve [--relay]",
+    "Expected enroll enN, list, approve PHONE_ID, revoke PHONE_ID, review-storage, discard-write ID REVISION, or serve [--relay]",
   );
 
 async function start(options) {

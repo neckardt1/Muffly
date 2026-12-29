@@ -11,7 +11,7 @@ export function trusted(dir) {
   return ids;
 }
 
-// Trust is called only after confirmed PAKE. Revoke is local to the operator.
+// Trust requires confirmed PAKE or explicit local public-key approval. Revoke is local to the operator.
 export function update(dir, op, id) {
   if (
     !["trust", "revoke"].includes(op) ||

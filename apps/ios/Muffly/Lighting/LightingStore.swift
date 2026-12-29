@@ -25,6 +25,8 @@ final class LightingStore {
         confirmed?.lights?.contains { $0.action?.active == true } == true
     }
     private(set) var pairingFailure: EnrollmentFailure?
+    private(set) var keyConnectionFailure: String?
+    private(set) var keyConnectionPending = false
     var draft: LightingSchedule?
 
     var busy: Bool { request != nil }
@@ -94,6 +96,57 @@ final class LightingStore {
         }
     }
 
+    // This route never enrolls the phone on the network. The operator has
+    // separately approved its public key. A trusted Mini ID is pinned only
+    // after the ordinary authenticated getState call proves both identities.
+    func connectApprovedMini(_ mini: LightingKnownMini, owner: UUID?, allowRemote: Bool = false) {
+        guard !busy, owner == identityOwner, !needsApprovalReview, var identity, identity.ticket == nil, miniID == nil,
+              mini.id != phoneID,
+              !mini.requiresRemoteDiscovery || allowRemote else { return }
+        keyConnectionFailure = nil
+        keyConnectionPending = true
+        let attempt = LightingPeer()
+        peer = attempt
+        identity.ticket = mini.ticket
+        identity.remoteEnabled = mini.requiresRemoteDiscovery
+        request = Task {
+            do {
+                let state = try await attempt.perform(LightingRequest(), as: identity)
+                try Task.checkCancellation()
+                guard keyConnectionPending, peer === attempt, owner == identityOwner, miniID == nil else { return }
+                // Persist the authenticated Mini only after a successful RPC.
+                try identity.store(for: owner)
+                self.identity = identity
+                miniID = mini.id
+                keyConnectionPending = false
+                try receive(state, discard: true)
+                route = attempt.route
+                synced = .now
+                failure = nil
+                request = nil
+            } catch {
+                guard !Task.isCancelled else { return }
+                attempt.close()
+                peer = nil
+                request = nil
+                keyConnectionPending = false
+                keyConnectionFailure = "Could not connect to this Mini. Ask its owner to update the Mini service, approve this iPhone’s exact public key, and confirm the Mini key. Nearby setup with a code remains available."
+            }
+        }
+    }
+
+    // Leaving the key screen cancels only this in-flight approval check.
+    // The original device identity and any completed pin are not changed.
+    func cancelKeyConnection(owner: UUID?) {
+        guard keyConnectionPending, miniID == nil, owner == identityOwner else { return }
+        close()
+        keyConnectionFailure = nil
+    }
+
+    func clearKeyConnectionError() {
+        keyConnectionFailure = nil
+    }
+
     func cancelPairing() {
         guard miniID == nil else { return }
         close()
@@ -112,6 +165,7 @@ final class LightingStore {
             miniID = nil
             phoneID = ""
             pairingFailure = nil
+            keyConnectionFailure = nil
             draft = nil
             confirmed = nil
             lastActivity = nil
@@ -125,6 +179,7 @@ final class LightingStore {
     func close() {
         request?.cancel()
         request = nil
+        keyConnectionPending = false
         peer?.close()
         peer = nil
         saving = false
