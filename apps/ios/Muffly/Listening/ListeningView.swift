@@ -37,6 +37,11 @@ struct ListeningView: View {
                     }
                 }
             }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if presented, !player.browsing, let book = player.book {
+                    playbackBar(book)
+                }
+            }
             .navigationTitle(player.browsing ? "Audiobooks" : (player.book?.title ?? "Audiobooks"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -123,21 +128,6 @@ struct ListeningView: View {
                     }.buttonStyle(.borderless)
                 }
             }
-            HStack {
-                Button { player.seek(player.position - 15) } label: { Image(systemName: "gobackward.15") }
-                    .disabled(book.count == 0)
-                Spacer()
-                Button {
-                    if player.wantsPlayback { player.pause() } else { player.play() }
-                } label: {
-                    Image(systemName: player.wantsPlayback ? "pause.circle.fill" : "play.circle.fill")
-                        .font(.system(size: 54))
-                        .accessibilityLabel(player.wantsPlayback ? "Pause" : "Play")
-                }
-                Spacer()
-                Button { player.seek(player.position + 30) } label: { Image(systemName: "goforward.30") }
-                    .disabled(book.count == 0)
-            }.font(.title).buttonStyle(.borderless)
             if player.waitingForNarration {
                 Label("Waiting for more narration · Will continue when ready", systemImage: "clock")
                     .font(.caption).foregroundStyle(.secondary)
@@ -157,8 +147,6 @@ struct ListeningView: View {
             if player.undoPosition != nil { Button("Undo catch-up") { player.undoCatchUp() } }
             Stepper(String(format: "%.2f×", Double(player.speed) / 100),
                     value: Binding(get: { player.speed }, set: { player.changeSpeed($0 - player.speed) }), in: 50...300, step: 5)
-            if player.preparing { ProgressView("Preparing audio…") }
-            if let message = player.error { Text(message).foregroundStyle(.secondary) }
         }
         if let trial = book.edition?.trial {
             BlindTrial(shelf: shelf, book: book, trial: trial, index: player.index).id(book.slug)
@@ -192,11 +180,11 @@ struct ListeningView: View {
                     }
                 }.disabled(saving || saved > 0)
             }
-            if (shelf.savedCounts[book.slug] ?? saved) > 0 && !saving && !player.wantsPlayback {
+            if (shelf.savedCounts[book.slug] ?? saved) > 0 && !saving {
                 Button(book.edition == nil ? "Remove download" : "Remove downloads for this book", role: .destructive) {
                     player.close()
                     shelf.removeDownloads(book)
-                }
+                }.disabled(player.wantsPlayback)
             }
         }
         Section("Listening log") {
@@ -215,6 +203,51 @@ struct ListeningView: View {
                 }
             }
         }
+    }
+
+    private func playbackBar(_ book: Book) -> some View {
+        VStack(spacing: 0) {
+            Divider()
+            if player.preparing {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text("Preparing audio…")
+                }
+                .font(.subheadline)
+                .padding(.top, 8)
+            } else if let message = player.error {
+                Text(message).font(.subheadline).foregroundStyle(.secondary)
+                    .padding(.horizontal).padding(.top, 8)
+            }
+            HStack {
+                Button { player.seek(player.position - 15) } label: {
+                    Image(systemName: "gobackward.15")
+                        .frame(width: 60, height: 60).contentShape(Rectangle())
+                }
+                .accessibilityLabel("Back 15 seconds")
+                .disabled(book.count == 0)
+                Spacer()
+                Button {
+                    if player.wantsPlayback { player.pause() } else { player.play() }
+                } label: {
+                    Image(systemName: player.wantsPlayback ? "pause.circle.fill" : "play.circle.fill")
+                        .font(.system(size: 54))
+                }
+                .accessibilityLabel(player.wantsPlayback ? "Pause" : "Play")
+                Spacer()
+                Button { player.seek(player.position + 30) } label: {
+                    Image(systemName: "goforward.30")
+                        .frame(width: 60, height: 60).contentShape(Rectangle())
+                }
+                .accessibilityLabel("Forward 30 seconds")
+                .disabled(book.count == 0)
+            }
+            .font(.title)
+            .buttonStyle(.borderless)
+            .padding(.horizontal, 32)
+            .padding(.vertical, 6)
+        }
+        .background(.bar)
     }
 
     private func save(_ book: Book, _ files: Range<Int>) {
