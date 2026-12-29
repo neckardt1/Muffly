@@ -3,6 +3,7 @@ import SwiftUI
 struct PracticeView: View {
     let store: PracticeStore
     let home: () -> Void
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var intervals: [String: Double]?
     @State private var comment = ""
     @State private var editing = false
@@ -23,7 +24,8 @@ struct PracticeView: View {
                 if let round = store.state.round, !store.empty {
                     ProgressView(value: Double(round.completed), total: Double(max(1, round.total)))
                         .tint(.green)
-                    Text("\(round.completed) of \(round.total) studied · \(round.attempts) recall attempts")
+                    let attempts = round.attempts
+                    Text("\(round.completed) of \(round.total) studied · \(attempts) \(attempts == 1 ? "recall attempt" : "recall attempts")")
                         .font(.caption).foregroundStyle(.secondary)
                     if let item {
                         card(item)
@@ -40,10 +42,10 @@ struct PracticeView: View {
                         }
                         Button("Finish") { choose("finish") }.buttonStyle(.borderedProminent)
                             .disabled(!store.ready)
-                    }
-                    if let undo = round.undo, !round.finished && item?.action != true {
-                        Button("Undo last grade", systemImage: "arrow.uturn.backward") { choose("undo", undo) }
-                            .disabled(!store.ready || editing)
+                        if let undo = round.undo {
+                            Button("Undo last grade", systemImage: "arrow.uturn.backward") { choose("undo", undo) }
+                                .disabled(!store.ready)
+                        }
                     }
                 } else if store.empty {
                     result("No prompts in this set")
@@ -153,29 +155,52 @@ struct PracticeView: View {
                     Image(systemName: feedbackSaved ? "checkmark.bubble" : "bubble.left")
                         .frame(width: 44, height: 44).accessibilityLabel("Card feedback")
                 }
+                // Undo can arrive after the next prompt. Keep it off the grading row.
+                if let undo = store.state.round?.undo {
+                    Button { choose("undo", undo) } label: {
+                        Label("Undo", systemImage: "arrow.uturn.backward").frame(minHeight: 44)
+                    }
+                    .accessibilityLabel("Undo last grade")
+                    .disabled(!store.ready)
+                }
                 Spacer()
-                Button("Set aside until tomorrow") { choose("aside", item.id) }.disabled(!store.ready)
+                Button { choose("aside", item.id) } label: {
+                    Text("Set aside until tomorrow").frame(minHeight: 44).contentShape(Rectangle())
+                }.disabled(!store.ready)
             }.font(.subheadline)
-            if visible { choices(item, PracticeItem.grades, ["Again", "Hard", "Good", "Easy"]) }
-            Button { flip(item) } label: {
-                Text(visible ? "Hide answer" : "Reveal answer").frame(maxWidth: .infinity, minHeight: 36)
-            }.buttonStyle(.borderedProminent)
+            if visible {
+                choices(item, PracticeItem.grades, ["Again", "Hard", "Good", "Easy"])
+                // A second tap on Reveal should hide the answer, never grade it.
+                Button { flip(item) } label: {
+                    Label("Hide answer", systemImage: "eye.slash")
+                        .font(.subheadline)
+                        .frame(maxWidth: .infinity, minHeight: 48)
+                        .contentShape(Rectangle())
+                }
+            } else {
+                Button { flip(item) } label: {
+                    Text("Reveal answer").frame(maxWidth: .infinity, minHeight: 36)
+                }.buttonStyle(.borderedProminent)
+            }
         }
     }
 
     private func choices(_ item: PracticeItem, _ values: [String], _ names: [String]) -> some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: item.action ? 125 : 68), spacing: 6)]) {
+        let columns = item.action || typeSize >= .xxLarge ? 2 : 4
+        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: columns)) {
             ForEach(values.indices, id: \.self) { i in
                 Button {
                     store.grade(item.id, values[i])
                 } label: {
-                    VStack {
+                    VStack(spacing: 3) {
                         Text(names[i]).font(.subheadline.bold())
                         if let minutes = intervals?[values[i]], !item.action {
                             Text(interval(minutes)).font(.caption)
                         }
                     }.frame(maxWidth: .infinity, minHeight: 48)
-                }.buttonStyle(.bordered)
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.roundedRectangle(radius: 16))
             }
         }
     }
