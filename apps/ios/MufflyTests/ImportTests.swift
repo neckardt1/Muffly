@@ -525,6 +525,32 @@ struct ImportTests {
         #expect(library.dates.count == 1 && card.disconnects == 2)
     }
 
+    @Test func sampleReviewCountsAndShowsBothKeepsAfterTheAutomaticPick() async throws {
+        let model = ImportModel(service: service, library: library, root: root)
+        defer {
+            model.start(.camera)
+            model.stop()
+            clean()
+        }
+        model.start(.sample)
+        for _ in 0..<200 where model.isRunning { try await Task.sleep(for: .milliseconds(50)) }
+        try #require(!model.isRunning && model.progress.stage == .finished)
+        #expect(model.reviewStatus.text == "1 picked · 2 ready")
+        let suggestions = model.suggestions
+        try #require(suggestions.count == 2)
+        let previews = try suggestions.map { try Data(contentsOf: $0.preview) }
+
+        await model.decide(suggestions[0], keep: true)
+        #expect(model.reviewStatus.text == "2 picked · 1 ready")
+        await model.decide(suggestions[1], keep: true)
+        #expect(model.reviewStatus.text == "3 picked · 0 ready")
+        #expect(model.title == "3 photos picked")
+        #expect(model.progress.previews.compactMap { $0.selection?.rank } == [1, 2, 3])
+        #expect(model.progress.previews.dropFirst().map(\.data) == previews)
+        #expect(model.progress.previews.dropFirst().map(\.filename) == suggestions.map(\.shot.original.name))
+        #expect(library.saved.isEmpty)
+    }
+
     @Test func rankedBurstKeepsAutosInOrderAndLeavesOptionalPreviewOffTheQueue() async throws {
         defer { clean() }
         let card = Card()

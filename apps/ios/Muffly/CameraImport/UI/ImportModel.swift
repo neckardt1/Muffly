@@ -100,6 +100,13 @@ final class ImportModel {
         return input == .sample
     }
 
+    var reviewStatus: (text: String, hasResults: Bool) {
+        let ready = suggestions.count { $0.edit != nil }
+        let count = input == .sample ? progress.picked : workload.automatic
+        let label = input == .sample ? (previewOnly ? "picked" : "saved") : "auto-saved"
+        return ("\(count) \(label) · \(ready) ready", count + ready > 0)
+    }
+
     init(account: PhotoAccount? = nil, cameraFolder: CameraFolder? = nil, service: PhotoService? = nil,
          library: any PhotoDestination = PhotoLibrary(),
          root: URL = URL.applicationSupportDirectory.appendingPathComponent("Photography")) {
@@ -566,13 +573,24 @@ final class ImportModel {
                     }
                 }
             }
+            // A confirmed choice removes both sample files from disk.
+            var samplePreview: Data?
+            if keep && input == .sample {
+                samplePreview = (try? Data(contentsOf: item.preview)) ?? (try? Data(contentsOf: edit))
+            }
             // Checkpoint even if the originating view or account disappeared during the write.
             try await db.decide(item.id, keep: keep, verified: verified)
             guard owns(db) else { return }
             suggestions.removeAll { $0.id == item.id }
             if suggestions.isEmpty && input != .sample && testService == nil { PushDevice.shared.clearReview() }
             reviewError = nil
-            if keep { manualKeeps += 1; progress.picked += 1 }
+            if keep {
+                manualKeeps += 1
+                progress.picked += 1
+                if let samplePreview {
+                    progress.previews.append(PickPreview(data: samplePreview, filename: item.shot.original.name, selection: item.frame))
+                }
+            }
             let label = verified ? "Confirmed in Photos · " : (previewOnly ? "Picked " : "Saved to Photos · ")
             activity.record((keep ? label : "Dismissed ") + item.shot.original.name)
             await refreshSuggestions(runID, storage: true)
@@ -1084,6 +1102,10 @@ final class ImportModel {
                         guard id == runID else { return }
                         var next = state
                         next.picked += manualKeeps
+                        if sample && manualKeeps > 0 {
+                            // A suggestion can be kept before the pipeline finishes.
+                            next.previews += progress.previews.filter { $0.selection?.verdict?.decision == .review }
+                        }
                         activity.update(from: progress, to: next, preview: previewOnly, reading: copying)
                         progress = next
                         updateIdleTimer()
