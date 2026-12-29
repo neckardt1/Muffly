@@ -40,6 +40,7 @@ struct WebModule: View {
     let openExternal: (URL) -> Void
     struct Experience {
         let app: ShellCatalog.Entry
+        let behindApps: Bool
         let current: () -> Bool
         let open: (MufflyLink) -> Void
         let refresh: () -> Void
@@ -103,6 +104,7 @@ private struct ModulePage: UIViewRepresentable {
 
     func updateUIView(_ view: WKWebView, context: Context) {
         let changed = visible != context.coordinator.visible
+            || experience?.behindApps != context.coordinator.page.experience?.behindApps
         context.coordinator.page = self
         if changed { context.coordinator.updateVisibility(view) }
     }
@@ -124,10 +126,11 @@ private struct ModulePage: UIViewRepresentable {
         init(_ page: ModulePage) { self.page = page }
 
         func updateVisibility(_ view: WKWebView) {
-            guard active, page.experience != nil, page.owner == page.account.userID else { return }
+            guard active, let experience = page.experience, page.owner == page.account.userID else { return }
             if !visible {
                 view.pauseAllMediaPlayback(completionHandler: nil)
-                view.evaluateJavaScript("window.mufflyCovered=true; window.dispatchEvent(new Event('mufflycover'))",
+                let detail = experience.behindApps ? "apps" : "hidden"
+                view.evaluateJavaScript("window.mufflyCovered=true; window.dispatchEvent(new CustomEvent('mufflycover',{detail:'\(detail)'}))",
                                         completionHandler: nil)
             } else if current {
                 view.evaluateJavaScript("window.mufflyCovered=false; window.dispatchEvent(new Event('mufflyresume'))",

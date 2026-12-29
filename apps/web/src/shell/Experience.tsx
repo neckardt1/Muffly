@@ -6,10 +6,10 @@ import { inMuffly } from "./muffly";
 import { nativeCovered, useRegistry, type Tile } from "./registry";
 import { useSiteSession } from "./session";
 
-function InteractiveFrame({ owner, screen, title, hidden, ready }: {owner: string; screen: Screen; title: string; hidden: boolean; ready?: string}) {
+function InteractiveFrame({ owner, screen, title, inactive, ready }: {owner: string; screen: Screen; title: string; inactive: boolean; ready?: string}) {
   const frame = useRef<HTMLIFrameElement>(null);
   const {isCurrent} = useSiteSession();
-  const {refresh, change, read} = useRegistry();
+  const {refresh, change, read, cover} = useRegistry();
   const [loaded, setLoaded] = useState(false);
   const previous = useRef(change);
   const navigate = useNavigate();
@@ -19,20 +19,20 @@ function InteractiveFrame({ owner, screen, title, hidden, ready }: {owner: strin
   // Reading the registry, preloading the frame or keeping a hidden draft
   // alive must never acknowledge today's Home. Retry on foreground/reconnect.
   useEffect(() => {
-    if (!ready || !loaded || hidden) return;
+    if (!ready || !loaded || inactive) return;
     const paint = requestAnimationFrame(() => {
       if (isCurrent() && !document.hidden && !nativeCovered() && frame.current?.getClientRects().length) read(ready);
     });
     return () => cancelAnimationFrame(paint);
-  }, [ready, loaded, hidden, change, isCurrent, read]);
+  }, [ready, loaded, inactive, change, isCurrent, read]);
 
   useEffect(() => {
-    if (hidden || nativeCovered()) return;
+    if (inactive || nativeCovered()) return;
     if (change !== previous.current && isCurrent()) {
       frame.current?.contentWindow?.postMessage({mufflyChange: nonce}, "*");
     }
     previous.current = change;
-  }, [change, isCurrent, nonce, hidden]);
+  }, [change, isCurrent, nonce, inactive]);
 
   useLayoutEffect(() => {
     let active = true;
@@ -43,32 +43,34 @@ function InteractiveFrame({ owner, screen, title, hidden, ready }: {owner: strin
     return () => { active = false; window.removeEventListener("message", receive); };
   }, [owner, screen, isCurrent, refresh, navigate, nonce]);
 
-  return <iframe ref={frame} onLoad={() => setLoaded(true)} hidden={hidden} className={"experience" + (inMuffly ? " native" : "")} title={title}
+  // Apps covers the page without removing its layout. WebKit resets scroll on display:none.
+  return <iframe ref={frame} onLoad={() => setLoaded(true)} inert={inactive} hidden={inactive && cover !== "apps"}
+    className={"experience" + (inMuffly ? " native" : "")} title={title}
     sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={source} />;
 }
 
 function Published({owner, tile, fallback}: {owner: string; tile?: Tile | null; fallback?: ReactNode}) {
   const [loaded, set] = useState<{publication: string; change: number; screen: Screen | null}>();
   const {isCurrent} = useSiteSession();
-  const {refresh, onStandard, covered, change} = useRegistry();
-  const hidden = covered || (!!fallback && onStandard);
+  const {refresh, onStandard, cover, change} = useRegistry();
+  const inactive = cover !== null || (!!fallback && onStandard);
   const publication = tile ? tile.id + ":" + tile.revision : "";
   const screen = loaded?.publication === publication
     && !(inMuffly && loaded.screen === null && loaded.change !== change) ? loaded.screen : undefined;
   useEffect(() => {
-    if (!tile || hidden || nativeCovered() || screen !== undefined) return;
+    if (!tile || inactive || nativeCovered() || screen !== undefined) return;
     let active = true;
     function finish(screen: Screen | null) {
       if (active && isCurrent() && !nativeCovered()) set({publication, change, screen});
     }
     void readScreen(owner, tile).then(finish, () => finish(null));
     return () => { active = false; };
-  }, [owner, publication, isCurrent, hidden, screen, change]);
+  }, [owner, publication, isCurrent, inactive, screen, change]);
   // Only the authored document belongs to a revision. Standard Home keeps its own Undo.
   return <>
-    {tile && screen && <InteractiveFrame key={publication} owner={owner} screen={screen} title={tile.name} hidden={hidden} ready={tile.ready}/>}
-    {tile && !hidden && screen === undefined && <p className="launcher" role="status">Opening {tile.name}…</p>}
-    {tile && !hidden && screen === null && <section className="launcher" role="alert">
+    {tile && screen && <InteractiveFrame key={publication} owner={owner} screen={screen} title={tile.name} inactive={inactive} ready={tile.ready}/>}
+    {tile && !inactive && screen === undefined && <p className="launcher" role="status">Opening {tile.name}…</p>}
+    {tile && !inactive && screen === null && <section className="launcher" role="alert">
       <p>Couldn’t open {tile.name}.</p>
       <button type="button" onClick={() => {set(undefined); refresh();}}>Retry</button>
       {!inMuffly && <> · <Link to="/apps/">All apps</Link></>}

@@ -14,7 +14,8 @@ type Notice = { id: string; title: string; body: string; target: string | null; 
 type Registry = { tiles: Tile[]; home: Tile | null; notices: Notice[] };
 const defaults: Tile[] = apps.map(app => ({ ...app, badge: 0, tier: "primary" }));
 const fallback: Registry = { tiles: defaults, home: null, notices: [] };
-const context = createContext({ ...fallback, standardEntry: null as {standardHome: string} | null, onStandard: false, covered: false,
+type Cover = "apps" | "hidden" | null;
+const context = createContext({ ...fallback, standardEntry: null as {standardHome: string} | null, onStandard: false, cover: null as Cover,
   count: 0, change: 0, loading: false, refresh: () => {}, read: (_id: string) => {} });
 export const useRegistry = () => useContext(context);
 const host = inMuffly ? window as Window & {mufflyCovered?: boolean} : null;
@@ -58,7 +59,7 @@ export function RegistryProvider({children}: {children: ReactNode}) {
   const entry = ["/", "/index.html", "/apps", "/apps/", "/experience", "/experience/"].includes(location.pathname)
     ? location.key : "";
   const [snapshot, set] = useState<{ identity: typeof isCurrent; registry: Registry; change: number }>();
-  const [covered, setCovered] = useState(nativeCovered);
+  const [cover, setCover] = useState<Cover>(() => nativeCovered() ? "hidden" : null);
   const change = useRef(0);
   const sequence = useRef(0);
   const refresh = useCallback(() => {
@@ -85,15 +86,15 @@ export function RegistryProvider({children}: {children: ReactNode}) {
 
   useEffect(() => {
     if (!enabled || !owner) return;
-    const cover = () => {
+    const onCover = (event: Event) => {
       if (host) host.mufflyCovered = true;
       sequence.current++;
-      setCovered(true);
+      setCover(event instanceof CustomEvent && event.detail === "apps" ? "apps" : "hidden");
     };
     const resume = (event?: Event) => {
       if (host && event?.type === "mufflyresume") host.mufflyCovered = false;
       if (!isCurrent() || nativeCovered()) return;
-      if (host) setCovered(false); // The draft stays usable while the registry refreshes.
+      if (host) setCover(null); // The draft stays usable while the registry refreshes.
       if (document.hidden && event?.type !== "mufflyresume") return;
       if (event) reconcile();
       else refresh();
@@ -102,14 +103,14 @@ export function RegistryProvider({children}: {children: ReactNode}) {
     resume();
     window.addEventListener("online", resume);
     window.addEventListener("focus", resume);
-    host?.addEventListener("mufflycover", cover);
+    host?.addEventListener("mufflycover", onCover);
     host?.addEventListener("mufflyresume", resume);
     document.addEventListener("visibilitychange", resume);
     return () => {
       sequence.current++;
       window.removeEventListener("online", resume);
       window.removeEventListener("focus", resume);
-      host?.removeEventListener("mufflycover", cover);
+      host?.removeEventListener("mufflycover", onCover);
       host?.removeEventListener("mufflyresume", resume);
       document.removeEventListener("visibilitychange", resume);
     };
@@ -171,7 +172,7 @@ export function RegistryProvider({children}: {children: ReactNode}) {
     });
   }, [owner, isCurrent, refresh]);
   return <context.Provider value={{ ...(registry ?? fallback), notices: due, count, change: current?.change ?? 0,
-    loading: enabled && !registry, standardEntry, onStandard, covered, refresh, read }}>
+    loading: enabled && !registry, standardEntry, onStandard, cover, refresh, read }}>
     {children}
   </context.Provider>;
 }
