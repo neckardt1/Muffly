@@ -33,6 +33,19 @@ struct WakeTests {
         #expect(midnight.steps.first?.date == Date(timeIntervalSince1970: -900))
     }
 
+    @Test func wakePickerCorrectsPastTimeAcrossSpringForward() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(identifier: "America/Los_Angeles"))
+        let morning = try #require(calendar.date(from: DateComponents(year: 2026, month: 3, day: 7, hour: 8, minute: 15)))
+        let afternoon = morning + 8 * 3600
+        var draft = WakePlan(time: morning + 30)
+        #expect(!draft.hasFutureMinute(at: morning, calendar: calendar))
+        #expect(!draft.hasFutureMinute(at: afternoon, calendar: calendar))
+        draft.time = try #require(draft.timeTomorrow(after: afternoon, calendar: calendar))
+        #expect(draft.time == morning + 23 * 3600)
+        #expect(draft.hasFutureMinute(at: afternoon, calendar: calendar))
+    }
+
     @Test func cleanupSurvivesRelaunchAndRename() throws {
         var receipt = WakeReceipt(plan: WakePlan(time: eight))
         let id = UUID()
