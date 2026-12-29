@@ -1,0 +1,248 @@
+#!/usr/bin/python3
+"""Worktree-scoped Muffly development sessions on a shared Mac."""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess as sp
+import sys
+import time
+import uuid
+
+HOME = Path.home() / "Library/Application Support/MufflyLab"
+MIB = 1024 ** 2
+
+
+def output(*args):
+    return sp.check_output(args, text=True).strip()
+
+
+@contextlib.contextmanager
+def lock(path):
+    with path.open("a") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        yield stream
+
+
+def save(path, data):
+    tmp = path.with_suffix(".new")
+    tmp.write_text(json.dumps(data) + "\n")
+    tmp.replace(path)
+
+
+def trace(directory, event, **data):
+    record = dict(at=round(time.time(), 3), event=event, **data)
+    with (directory / "trace.jsonl").open("a") as stream:
+        print(json.dumps(record), file=stream)
+
+
+def vm():
+    stats = output("/usr/bin/vm_stat")
+    size = int(re.search(r"page size of (\d+)", stats)[1]) / MIB
+    return {key: int(n) * size for key, n in re.findall(r"^([^:\n]+):\s+(\d+)", stats, re.M)}
+
+
+def sample():
+    start = time.monotonic()
+    before = vm()
+    cpu = output("/usr/bin/top", "-l", "2", "-s", "1", "-n", "0")
+    idle = float(re.findall(r"([\d.]+)% idle", cpu)[-1])
+    after = vm()
+    seconds = time.monotonic() - start
+    def rate(*keys):
+        return round(sum(after[k] - before[k] for k in keys) / seconds, 2)
+    return dict(idle=idle, pressure=int(output("/usr/sbin/sysctl", "-n",
+                                              "kern.memorystatus_vm_pressure_level")),
+                compressor_mb=round(after["Pages occupied by compressor"]),
+                ram_mb=int(output("/usr/sbin/sysctl", "-n", "hw.memsize")) // MIB,
+                compression_mbps=rate("Compressions"), swap_mbps=rate("Swapins", "Swapouts"))
+
+
+def busy(s):
+    # Stable cold pages can stay compressed long after contention subsides.
+    warning = s["pressure"] >= 2 or s["compressor_mb"] > s["ram_mb"] * .30
+    if s["pressure"] >= 4 or s["compressor_mb"] >= s["ram_mb"] * .45:
+        return "memory"
+    if s["swap_mbps"] >= (1 if warning else 8):
+        return "swap"
+    if s["compression_mbps"] >= (8 if warning else 48):
+        return "compression"
+    if s["idle"] < (30 if warning else 15):
+        return "cpu"
+    return ""
+
+
+def waiting(queue):
+    # A killed waiter drops its fd. Reap its ticket even if its PID was reused.
+    for path in sorted(queue.glob("*.ticket")):
+        with path.open("r") as ticket:
+            try:
+                fcntl.flock(ticket, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                yield path
+            else:
+                path.unlink()
+
+
+def admit(home, directory, probe=sample, spacing=4, interval=2):
+    queue = home / "queue"
+    queue.mkdir(exist_ok=True)
+    mutex = home / "admission.lock"
+    with contextlib.ExitStack() as stack:
+        with lock(mutex):
+            seq = home / "serial"
+            number = (json.loads(seq.read_text()) if seq.exists() else 0) + 1
+            save(seq, number)
+            ticket = queue / f"{number:020d}.ticket"
+            stack.enter_context(lock(ticket))
+            trace(directory, "joined", ticket=number)
+        try:
+            last = None
+            while True:
+                with lock(mutex):
+                    position = list(waiting(queue)).index(ticket)
+                    gate = home / "last-start"
+                    delay = spacing - (time.time() - gate.stat().st_mtime) if gate.exists() else 0
+                reason = "fifo" if position else "settling" if delay > 0 else ""
+                if not reason:
+                    # Only the head probes. Its ticket remains held while sampling.
+                    reading = probe()
+                    reason = busy(reading)
+                    trace(directory, "probe", reason=reason, **reading)
+                    if not reason:
+                        with lock(mutex):
+                            gate.touch()
+                            ticket.unlink()
+                            trace(directory, "admitted", ticket=number)
+                        return
+                if last != (reason, position):
+                    trace(directory, "queued", ahead=position, reason=reason)
+                    print(f"Waiting ({reason}, {position} ahead)", file=sys.stderr, flush=True)
+                    last = reason, position
+                time.sleep(interval)
+        finally:
+            with lock(mutex):
+                ticket.unlink(missing_ok=True)
+
+
+def simulator(directory, state):
+    name = "MufflyLab-" + state["id"]
+    if "udid" not in state:
+        udid = output("xcrun", "simctl", "create", name,
+                      "com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro-Max",
+                      "com.apple.CoreSimulator.SimRuntime.iOS-27-3")
+        state["udid"] = str(uuid.UUID(udid)).upper()
+        save(directory / "session.json", state)
+        trace(directory, "created", udid=udid)
+    return state["udid"]
+
+
+def cleanup(directory, state, discard):
+    if "udid" in state:
+        devices = json.loads(output("xcrun", "simctl", "list", "devices", "-j"))["devices"]
+        match = next((d for group in devices.values() for d in group if d["udid"] == state["udid"]), None)
+        if match:
+            if match["name"] != "MufflyLab-" + state["id"]:
+                raise SystemExit("Simulator ownership mismatch, refusing cleanup")
+            sp.run(["xcrun", "simctl", "delete", state["udid"]], check=True)
+        trace(directory, "released", udid=state["udid"])
+    build = directory / "DerivedData"
+    if discard and build.exists():
+        shutil.rmtree(build)
+    trace(directory, "finished")
+
+
+def run(directory, state, command, args):
+    if command in ("phone", "gui"):
+        if not args:
+            raise SystemExit("Supply a foreground command after --")
+        with lock(HOME / (command + ".lock")) as lease:
+            trace(directory, "acquired", resource=command)
+            try:
+                return sp.call(args, pass_fds=(lease.fileno(),))
+            finally:
+                trace(directory, "released", resource=command)
+    if command == "canary":
+        if not (os.getenv("NECKARDT_APPS_FIXTURE_KEY") or os.getenv("HABIT_FIXTURE_KEY")):
+            raise SystemExit("No authorized fixture key. Hosted canary unverified.")
+        if not shutil.which("npm"):
+            raise SystemExit("Hosted canary requires Node 24.5+, npm ci and Chrome.")
+        return sp.call(["npm", "run", "test:hosted", "--", *args])
+    if command == "info":
+        print(json.dumps(state))
+        return
+    udid = simulator(directory, state)
+    if command == "sim":
+        print(udid)
+        return
+    if command == "test":
+        result = directory / (uuid.uuid4().hex + ".xcresult")
+        cmd = ["xcodebuild", "-project", "apps/ios/Muffly.xcodeproj", "-scheme", "Muffly",
+               "-configuration", "Debug", "-destination", "platform=iOS Simulator,id=" + udid,
+               "-derivedDataPath", state["build"], "-parallel-testing-enabled", "NO",
+               "-resultBundlePath", str(result), "test"]
+        for suite in args:
+            if not re.fullmatch(r"\w+", suite):
+                raise SystemExit("Expected a MufflyTests suite name")
+            cmd.append("-only-testing:MufflyTests/" + suite)
+        trace(directory, "test-start", suites=args, result=str(result))
+        code = sp.call(cmd)
+        trace(directory, "test-end", code=code)
+        return code
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices="enter info sim test gui phone canary finish probe".split())
+    parser.add_argument("--discard-build", action="store_true")
+    parser.add_argument("args", nargs="*")
+    opts = parser.parse_args()
+    if opts.action == "probe":
+        reading = sample()
+        print(json.dumps(dict(reading, busy=busy(reading))))
+        return
+    os.chdir(output("git", "rev-parse", "--show-toplevel"))
+    if not Path(".git").is_file() or not Path("apps/ios/Muffly.xcodeproj").is_dir():
+        raise SystemExit("Run in your own linked Muffly worktree")
+    gitdir = Path(output("git", "rev-parse", "--absolute-git-dir"))
+    owner = hashlib.sha256(str(gitdir).encode()).hexdigest()
+    HOME.mkdir(parents=True, exist_ok=True)
+    # Commands in a given worktree serialize, including finish during tests.
+    with lock(HOME / (owner + ".lock")):
+        active = gitdir / "muffly-lab"
+        if not active.exists():
+            if opts.action == "finish":
+                return
+            if opts.action != "enter":
+                raise SystemExit("Run lab enter first")
+            sid = uuid.uuid4().hex
+            directory = HOME / sid
+            directory.mkdir()
+            admit(HOME, directory)
+            build = directory / "DerivedData"
+            build.mkdir()
+            state = dict(id=sid, tree=str(Path.cwd()), build=str(build),
+                         head=output("git", "rev-parse", "HEAD"))
+            save(directory / "session.json", state)
+            save(active, sid)
+        else:
+            sid = uuid.UUID(json.loads(active.read_text())).hex
+            directory = HOME / sid
+            state = json.loads((directory / "session.json").read_text())
+            if state["tree"] != str(Path.cwd()) or state["id"] != sid:
+                raise SystemExit("Worktree ownership mismatch")
+        if opts.action == "finish":
+            cleanup(directory, state, opts.discard_build)
+            active.unlink()
+            return
+        return run(directory, state, "info" if opts.action == "enter" else opts.action, opts.args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
