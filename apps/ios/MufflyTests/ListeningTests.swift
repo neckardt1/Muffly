@@ -3,6 +3,20 @@ import Testing
 @testable import Muffly
 
 struct ListeningTests {
+    @Test @MainActor func carPlaySceneIsInBuiltApp() throws {
+        let manifest = try #require(Bundle.main.infoDictionary?["UIApplicationSceneManifest"] as? [String: Any])
+        #expect(manifest["UIApplicationSupportsMultipleScenes"] as? Bool == true)
+        let configurations = try #require(manifest["UISceneConfigurations"] as? [String: [[String: Any]]])
+        let roles = try #require(configurations["CPTemplateApplicationSceneSessionRoleApplication"])
+        #expect(roles.count == 1)
+        let scene = try #require(roles.first)
+        #expect(scene["UISceneClassName"] as? String == "CPTemplateApplicationScene")
+        #expect(scene["UISceneConfigurationName"] as? String == "Audiobooks")
+        let delegate = try #require(scene["UISceneDelegateClassName"] as? String)
+        #expect(delegate == NSStringFromClass(CarPlayScene.self))
+        #expect(NSClassFromString(delegate) == CarPlayScene.self)
+    }
+
     @Test @MainActor func carAndPhoneShareOnePrivateLibrary() async throws {
         let me = UUID(), peer = UUID()
         let account = PhotoAccount(service: "MufflyTests.\(me)") { request in

@@ -16,5 +16,24 @@
     <array><string>audio</string><string>processing</string></array>
     <key>BGTaskSchedulerPermittedIdentifiers</key>
     <array><string>com.neckardt.Muffly.photo-processing</string></array>
+    <key>UIApplicationSceneManifest</key>
+    <dict>
+        <key>UIApplicationSupportsMultipleScenes</key>
+        <true/>
+        <key>UISceneConfigurations</key>
+        <dict>
+            <key>CPTemplateApplicationSceneSessionRoleApplication</key>
+            <array>
+                <dict>
+                    <key>UISceneClassName</key>
+                    <string>CPTemplateApplicationScene</string>
+                    <key>UISceneDelegateClassName</key>
+                    <string>$(PRODUCT_MODULE_NAME).CarPlayScene</string>
+                    <key>UISceneConfigurationName</key>
+                    <string>Audiobooks</string>
+                </dict>
+            </array>
+        </dict>
+    </dict>
 </dict>
 </plist>
