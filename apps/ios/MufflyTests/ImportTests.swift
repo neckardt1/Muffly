@@ -1392,6 +1392,33 @@ struct ImportTests {
         #expect(rate.perSecond(at: 151) == nil)
     }
 
+    @Test func liveImportRatesHideCompletedEditsWhileJPEGsStillDownload() {
+        var progress = ImportProgress(stage: .downloading, jpegDownloadsInFlight: 1, edits: 3)
+        var rates = ImportRates()
+        rates.observe(progress, at: 0)
+        progress.serverEditsDone = 2
+        progress.usage.downloaded = 1_000_000
+        rates.observe(progress, at: 10)
+        progress.rates = rates
+        #expect(progress.liveRates(running: true).edits.perSecond(at: 10) == 0.2)
+
+        progress.serverEditsDone = 3
+        rates.observe(progress, at: 15)
+        progress.rates = rates
+        let live = progress.liveRates(running: true)
+        #expect(live.edits.perSecond(at: 20) == nil)
+        #expect(live.downloads.perSecond(at: 20) == 50_000)
+        #expect(progress.liveRates(running: false).downloads.perSecond(at: 20) == nil)
+
+        var finished = progress
+        finished.stage = .finished
+        #expect(finished.liveRates(running: true).downloads.perSecond(at: 20) == nil)
+
+        progress.jpegDownloadsInFlight = 0
+        progress.jpegDownloadsQueued = 1
+        #expect(progress.liveRates(running: true).downloads.perSecond(at: 20) == nil)
+    }
+
     @Test func savedFolderReconnectsWhileFirstBurstIsStillSelecting() async throws {
         defer { clean() }
         let suite = "Replug.\(UUID())"

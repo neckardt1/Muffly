@@ -49,6 +49,25 @@ struct ImportProgress {
     var jobID: UUID?
     var suggestionsAdded = 0
     var previews: [PickPreview] = []
+
+    // Transfers overlap. Keep the measurements, but only show rates for work still in progress.
+    func liveRates(running: Bool, workload: ImportWorkload? = nil, activeEditRate: RollingRate? = nil) -> ImportRates {
+        var live = ImportRates()
+        guard running, ![.finished, .failed, .offline].contains(stage) else { return live }
+        if !safeToUnplug && copied < total { live.copy = rates.copy }
+        if previewBurstsInFlight > 0 && previewsSent < previewTotal { live.previews = rates.previews }
+        if rawUploadsInFlight > 0 { live.raws = rates.raws }
+        if jpegDownloadsInFlight > 0 { live.downloads = rates.downloads }
+        if burstsDone < bursts { live.shortlists = rates.shortlists }
+        if let workload {
+            if workload.previews >= workload.frames { live.previews = .init() }
+            if workload.ranked >= workload.bursts { live.shortlists = .init() }
+            if workload.edited < workload.edits, let activeEditRate { live.edits = activeEditRate }
+        } else if serverEditsDone < edits {
+            live.edits = rates.edits
+        }
+        return live
+    }
 }
 
 /// Cumulative measurements over a moving sixty-second observation window.
