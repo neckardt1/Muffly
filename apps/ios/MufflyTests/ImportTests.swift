@@ -1928,6 +1928,32 @@ struct ImportTests {
         #expect(again.suggestions.map(\.id) == [first] && service.receipts == [first])
     }
 
+    @Test func finishedImportSummaryYieldsToNewCopyFailureAndPause() async throws {
+        defer { clean() }
+        let model = ImportModel(service: service, library: library, root: root)
+        defer { model.stop() }
+        let pick = PhotoChoice(pick: 0, score: nil, auto: nil, job: UUID())
+        service.shortlist = true
+        service.choices = [pick]
+        service.verdicts[pick.job] = EditVerdict(decision: .review, score: 8)
+        service.steps = [.ranked, .childReady, .childReady]
+        model.read(.camera, source: Card())
+        try await until { !model.isRunning && model.progress.stage == .finished }
+        #expect(model.suggestions.count == 1 && model.showsImportCompletion)
+
+        let next = Card()
+        next.files += [file("next.ARW", 100), file("next.JPG", 100)]
+        next.truncate = "next.ARW"
+        model.read(.camera, source: next)
+        #expect(model.copying && !model.showsImportCompletion)
+        try await until { model.copyError != nil }
+        #expect(model.progress.stage == .finished && !model.showsImportCompletion)
+
+        model.read(.camera, source: next)
+        model.stop()
+        #expect(model.stopped && !model.isRunning && !model.showsImportCompletion)
+    }
+
     @Test func explicitPauseSurvivesRelaunchAndResumeDoesNotReupload() async throws {
         defer { clean() }
         let model = ImportModel(service: service, library: library, root: root)
