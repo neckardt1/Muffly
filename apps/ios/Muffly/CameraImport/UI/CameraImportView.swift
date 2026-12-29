@@ -2,6 +2,15 @@ import Photos
 import SwiftUI
 import UniformTypeIdentifiers
 
+extension ImportModel {
+    // The queue can finish while the camera is still copying another burst.
+    var showsImportCompletion: Bool {
+        progress.stage == .finished && !needsSignIn && !isRunning && !stopped && !isStopping &&
+            error == nil && copyError == nil && cardHint == nil && issues.isEmpty &&
+            (input == .sample || (inboxProgress == nil && inboxError == nil))
+    }
+}
+
 struct CameraImportView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.scenePhase) private var scenePhase
@@ -46,6 +55,7 @@ struct CameraImportView: View {
     private let backdrop = Color(uiColor: .systemGroupedBackground)
 
     var body: some View {
+        let finished = model.showsImportCompletion
         VStack(spacing: 0) {
             header
                 .padding(.horizontal, 21)
@@ -54,28 +64,16 @@ struct CameraImportView: View {
                 .frame(maxWidth: .infinity)
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
-                    if !model.needsSignIn {
-                        if !sample {
-                            HStack {
-                                Button("Video clips", systemImage: "film") { videosPresented = true }
-                                Button("Reprocess photos", systemImage: "arrow.clockwise") { reprocessPresented = true }
-                            }.buttonStyle(.bordered)
-                            BatchNoteField(text: Binding(get: { model.nextFocus }, set: model.setNextFocus))
-                            DisclosureGroup(model.savePolicy.summary) {
-                                SavePolicyControls(policy: Binding(get: { model.savePolicy }, set: model.setSavePolicy))
-                                    .padding(.top, 8)
-                            }
-                            PhoneInboxPanel(model: model) { phonePresented = true }
-                        }
-                        TimelineView(.periodic(from: .now, by: 2)) { _ in stages }
-                        if model.lastReceipt == nil && !sample {
-                            Text("Muffly stages originals on this iPhone. Dot compares previews before requesting full-size files.")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
+                    if !model.needsSignIn && !finished {
+                        importOptions
+                        transferDetails
                     }
                     summary
                     if !model.needsSignIn {
-                        if !sample { receipt }
+                        if photosBlocked && !sample {
+                            notice("Add to Photos is off. Edits can continue; enable access to save approved photos.")
+                        }
+                        if !sample && !finished { receipt }
                         if !model.issues.isEmpty { issues }
                     }
                     if let error = model.reviewError { notice(error) }
@@ -108,7 +106,14 @@ struct CameraImportView: View {
                     if complete && !state.previews.isEmpty {
                         PhotoStrip(previews: state.previews, index: $previewIndex)
                     }
+                    if finished {
+                        DisclosureGroup("Transfer details") {
+                            transferDetails
+                            if !sample { receipt }
+                        }
+                    }
                     actions
+                    if finished { importOptions }
                     Button { activityPresented = true } label: {
                         RecentActivity(events: model.activity.events)
                     }
@@ -242,12 +247,39 @@ struct CameraImportView: View {
         .tint(.primary)
     }
 
+    @ViewBuilder private var importOptions: some View {
+        if !sample {
+            HStack {
+                Button("Video clips", systemImage: "film") { videosPresented = true }
+                Button("Reprocess photos", systemImage: "arrow.clockwise") { reprocessPresented = true }
+            }.buttonStyle(.bordered)
+            BatchNoteField(text: Binding(get: { model.nextFocus }, set: model.setNextFocus))
+            DisclosureGroup(model.savePolicy.summary) {
+                SavePolicyControls(policy: Binding(get: { model.savePolicy }, set: model.setSavePolicy))
+                    .padding(.top, 8)
+            }
+            PhoneInboxPanel(model: model) { phonePresented = true }
+        }
+    }
+
+    @ViewBuilder private var transferDetails: some View {
+        TimelineView(.periodic(from: .now, by: 2)) { _ in stages }
+        if model.lastReceipt == nil && !sample {
+            Text("Muffly stages originals on this iPhone. Dot compares previews before requesting full-size files.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
     private var summary: some View {
         TimelineView(.periodic(from: .now, by: 1)) { clock in
             VStack(alignment: .leading, spacing: 8) {
                 if model.needsSignIn {
                     Text("Sign in to copy camera originals, process your picks and review the finished edits.")
                 } else {
+                    if model.showsImportCompletion {
+                        Text("Import complete").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                        results
+                    }
                     if let error = model.copyError { notice(error) }
                     if let hint = model.cardHint, !model.copying { notice(hint) }
                     if let message = model.error {
@@ -280,10 +312,14 @@ struct CameraImportView: View {
         }
     }
 
+    private var results: some View {
+        let review = model.reviewStatus
+        return row("Results", review.text, "photo.stack", color: review.hasResults ? doneColor : .secondary)
+    }
+
     private var stages: some View {
         let copy = sample ? state : model.copy
         let reading = sample ? !state.safeToUnplug && working : model.copying
-        let review = model.reviewStatus
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 row("Camera", model.cameraStatus, "camera")
@@ -308,9 +344,9 @@ struct CameraImportView: View {
                 (model.waitingForUnlock ? "Unlock to renew access" :
                     (model.processing ? (model.canSwitchApps ? "Can switch apps" : "Queuing transfers") : "Idle")),
                 "app.badge.checkmark")
-            Divider()
-            expandable("Review", detail: "Automatic keepers are saved to Photos. Optional finished edits stay available for review even while the rest of the import runs.") {
-                row("Review", review.text, "photo.stack", color: review.hasResults ? doneColor : .secondary)
+            if !model.showsImportCompletion {
+                Divider()
+                results
             }
             if !sample {
                 Divider()
@@ -329,7 +365,6 @@ struct CameraImportView: View {
                     }
                 }
             }
-            if photosBlocked && !sample { notice("Add to Photos is off. Edits can continue; enable access to save approved photos.") }
         }
         .padding(16).background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 16))
     }
