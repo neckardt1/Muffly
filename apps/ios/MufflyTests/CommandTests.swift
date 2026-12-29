@@ -3,6 +3,24 @@ import Testing
 @testable import Muffly
 
 struct CommandTests {
+    @Test func workDockTargetsTheVisibleModuleAndNamesTheSavedDestination() {
+        typealias Screen = MufflyShell.Screen
+        let photos = Screen.work(.photos)
+        #expect(photos.commandModule == .photos)
+        #expect(photos.resumeTitle(practiceFinished: false) == "Resume Photos")
+        #expect(Screen.commands(.photos).commandModule == nil)
+        #expect(Screen.commands(.alarm).commandModule == nil)
+        #expect(Screen.home.commandModule == nil)
+        #expect(Screen.experience("exercise").commandModule == nil)
+
+        #expect(Screen.work(.account).commandModule == .account)
+        #expect(Screen.bookManagement.commandModule == .books)
+        #expect(Screen.practice.commandModule == .habits)
+        #expect(Screen.practice.resumeTitle(practiceFinished: false) == "Resume habit practice")
+        #expect(Screen.practice.resumeTitle(practiceFinished: true) == nil)
+        #expect(Screen.work(.tasks).resumeTitle(practiceFinished: true) == "Resume Tasks")
+    }
+
     @Test func trustedOriginsAndFrames() {
         let project = PhotoProject.url.absoluteString
         for path in ["/tasks/", "/recall/?view=browse", "/audiobooks/", "/nounly/", "/sites/demo", "/settings/sharing", "/profile"] {

@@ -36,6 +36,23 @@ struct MufflyShell: View {
 
         var isHome: Bool { self == .home || self == .standardHome }
 
+        var commandModule: Module? {
+            switch self {
+            case .work(let app): app
+            case .practice: .habits
+            case .bookManagement: .books
+            case .home, .standardHome, .experience, .commands: nil
+            }
+        }
+
+        func resumeTitle(practiceFinished: Bool) -> String? {
+            switch self {
+            case .work(let app): "Resume \(app.rawValue)"
+            case .practice where !practiceFinished: "Resume habit practice"
+            default: nil
+            }
+        }
+
         func homeTap(in catalog: ShellCatalog) -> Self {
             self == .home && catalog.screen(catalog.home) != nil ? .standardHome : .home
         }
@@ -407,8 +424,8 @@ struct MufflyShell: View {
                     }
                 }
                 if let app {
-                    if lastWork[app] != nil {
-                        Section { row("Resume", "arrow.uturn.forward", app.color) { openModule(app) } }
+                    if let title = lastWork[app]?.resumeTitle(practiceFinished: practice?.state.round?.finished == true) {
+                        Section { row(title, "arrow.uturn.forward", app.color) { openModule(app) } }
                     }
                     moduleCommands(app)
                 } else {
@@ -853,17 +870,25 @@ struct MufflyShell: View {
         enterWork(.photos)
     }
 
+    private func moduleTab(_ app: Module) -> some View {
+        let working = screen.commandModule == app
+        // Name the existing second-tap action without moving the other dock buttons.
+        return tab(working ? "Commands" : app.rawValue, app.icon, working || screen == .commands(app)) {
+            if working || app == .account { center(app) }
+            else { openModule(app) }
+        }
+        .accessibilityLabel(working ? "Commands for \(app.rawValue)" : app.rawValue)
+    }
+
     private var dock: some View {
         HStack(spacing: 0) {
-            tab("Account", Module.account.icon, screen == .commands(.account) || screen == .work(.account)) { center(.account) }
-            if let app = catalog.screen(currentExperience), app.tier != .link {
+            moduleTab(.account)
+            if let app = screen.commandModule, app != .account {
+                moduleTab(app)
+            } else if let app = catalog.screen(currentExperience), app.tier != .link {
                 tab(app.title, app.icon, screen == .experience(app.id)) { navigate(app.link) }
             } else if catalog.showsShortcut(current) {
-                tab(current.rawValue, current.icon, screen == .commands(current) || screen == .work(current) || screen == .practice || screen == .bookManagement) {
-                    if screen == .work(current) || screen == .practice || screen == .bookManagement { center(current) }
-                    else { openModule(current) }
-                }
-                .accessibilityHint("Switch to your work or show commands for the current app")
+                moduleTab(current)
             }
             tab("Dot", openingDot ? "hourglass" : "bubble.left", false) { navigate(.dot) }
                 .disabled(openingDot)
