@@ -20,7 +20,7 @@ export async function run({ dir, handoff, allowed, device, loopback, relay, port
       port,
       lan,
       pairing,
-      dispatch: (r) => scheduler.dispatch(r),
+      dispatch: (r) => scheduler.request(r),
     });
     const { ticket, endpointId } = server;
     replace(path, { ticket, endpointId, pid: process.pid, mode: device.mode });

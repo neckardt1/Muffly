@@ -3,7 +3,7 @@ import { closeSync, constants, fstatSync, openSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { PublishedError, readPrivate, replace } from "./files.js";
-import { initial, valid } from "./schedule.js";
+import { active } from "./actions.js";
 
 // The intent is committed separately BEFORE replacing the JSON. A crash or
 // directory sync failure cannot make an unconfirmed JSON snapshot runnable.
@@ -45,24 +45,14 @@ export class Checkpoints {
     }
   }
 
-  load(now) {
+  load() {
     const raw = readPrivate(this.#path);
     const row = this.#withDb((db) => db.prepare("SELECT id, committed FROM checkpoint WHERE slot=1").get());
     // Older JSON has no token until its first journaled write. A partial
     // restore of a new checkpoint must never turn an old job into fresh work.
-    const data =
-      raw === null ? { revision: 0, schedule: initial, savedAt: now, run: null } : JSON.parse(raw);
-    if (row.id === null && (data.checkpoint ?? null) !== row.committed)
+    if (row.id === null && (JSON.parse(raw)?.checkpoint ?? null) !== row.committed)
       throw Error("Restore the matching schedule and intent journal together");
-    if (
-      !valid(data.schedule) ||
-      !Number.isSafeInteger(data.revision) ||
-      data.revision < 0 ||
-      !Number.isSafeInteger(data.savedAt) ||
-      !Object.hasOwn(data, "run")
-    )
-      throw Error("Schedule file invalid");
-    return data;
+    return raw;
   }
 
   pending() {
@@ -105,16 +95,28 @@ export class Checkpoints {
 
   // Local only, with the service stopped. Never run or reissue pending work.
   // Repeating recovery after an interrupted cleanup is safe.
-  discard(id, revision, now) {
+  discard(data, id, revision, now) {
     const intent = this.pending();
     if (!intent || intent.id !== id || intent.revision !== revision)
       throw Error("Review the current pending write first");
-    const safe = structuredClone(this.load(now));
+    const safe = structuredClone(data);
     safe.schedule.sunrise.enabled = false;
     safe.schedule.sunset.enabled = false;
     safe.savedAt = now;
     safe.revision = Math.max(safe.revision, revision) + 1;
-    safe.run = null;
+    for (const job of Object.values(safe.jobs)) {
+      if (active(job) || job.inFlight || job.id === id) {
+        Object.assign(job, {
+          status: "failed",
+          stoppedAt: now,
+          message: "Stopped during recovery. Verify the lamp before retrying.",
+        });
+        delete job.inFlight;
+      }
+    }
+    for (const receipt of safe.receipts) {
+      if (receipt.id === id) receipt.uncertain = true;
+    }
     // Even if the rename rolled back, fence the old request ID and revision.
     safe.discarded = { id, revision };
     safe.checkpoint = randomUUID();

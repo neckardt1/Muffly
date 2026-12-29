@@ -12,6 +12,7 @@ import { trusted } from "../authorize.js";
 import { spawn, execFileSync } from "node:child_process";
 import { createInterface } from "node:readline";
 import { once } from "node:events";
+import { setTimeout as wait } from "node:timers/promises";
 import { lanRoute } from "../local-route.js";
 
 const decode = (s) => Buffer.from(s, "base64");
@@ -237,8 +238,8 @@ test(
   },
 );
 test(
-  "operator pipe drives a disposable fixture all the way through enrollment and schedule RPC",
-  { timeout: 18000 },
+  "disposable fixture handles enrollment, authenticated all-light writes and disconnected ramps",
+  { timeout: 25000 },
   async (t) => {
     const child = spawn("./pair-fixture", ["--fixture-pipe"], { stdio: ["pipe", "pipe", "inherit"] });
     const exited = once(child, "exit");
@@ -261,6 +262,57 @@ test(
     assert.equal(s.revision, 0);
     assert.equal(s.schedule.sunrise.enabled, false);
     assert.deepEqual(s.schedule.roomIds, []);
+    const roomIds = s.rooms.map((r) => r.id);
+    const set = { v: 1, id: "all", op: "setLights", revision: 0, roomIds, brightness: 57, kelvin: 3200 };
+    const other = await bind();
+    try {
+      await assert.rejects(async () => rpc(await other.connect(addr, ALPN), set));
+    } finally {
+      await other.close();
+    }
+    assert.equal((await rpc(conn, set)).state.revision, 1);
+    const poll = async (connection, check) => {
+      for (let i = 0; i < 35; i++) {
+        const view = (await rpc(connection, state)).state;
+        if (check(view)) return view;
+        await wait(125);
+      }
+      throw Error("Fixture did not reach expected state");
+    };
+    const done = await poll(conn, (r) => r.lights.every((l) => l.action.status === "completed"));
+    assert.equal(done.lights.length, 4);
+    assert.ok(done.lights.every((l) => l.brightness === 57 && Math.abs(l.kelvin - 3200) < 10));
+    const manual = {
+      v: 1,
+      id: "one",
+      op: "startRamp",
+      revision: 1,
+      roomIds: ["office"],
+      phase: "sunset",
+      durationMin: 1,
+    };
+    const queued = await rpc(conn, manual);
+    assert.equal(queued.state.revision, 2);
+    conn.close(0n, Buffer.alloc(0));
+    await wait(1300);
+    const again = await phone.connect(addr, ALPN);
+    const office = (s) => s.lights.find((l) => l.id === "office");
+    const running = await poll(again, (r) => office(r).action.status === "running");
+    assert.ok(office(running).action.progress > 0);
+    assert.equal(office(running).skipped[0].phase, "sunset");
+    assert.ok(running.lights.filter((l) => l.id !== "office").every((l) => !l.skipped.length));
+    const replay = await rpc(again, manual);
+    assert.equal(replay.state.revision, 2);
+    assert.equal(office(replay.state).action.startedAt, office(queued.state).action.startedAt);
+    const cancelled = await rpc(again, {
+      v: 1,
+      id: "stop",
+      op: "cancelRamp",
+      revision: 2,
+      roomIds: ["office"],
+    });
+    assert.equal(office(cancelled.state).action.status, "cancelled");
+    assert.equal(cancelled.state.revision, 3);
   },
 );
 

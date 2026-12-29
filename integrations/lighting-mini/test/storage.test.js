@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs"
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { Checkpoints } from "../checkpoints.js";
+import { restore } from "../actions.js";
 import { Fake } from "../fake.js";
 import { lease, replace, PublishedError } from "../files.js";
 import { Scheduler } from "../scheduler.js";
@@ -163,7 +164,8 @@ test("interrupted discard cannot clear the guard even when the first rename roll
       throw Error("sync");
     }),
   );
-  assert.throws(() => store.discard("edit", 1, epoch), PublishedError);
+  const prior = restore({ revision: 0, schedule: initial, savedAt: epoch, run: null });
+  assert.throws(() => store.discard(prior, "edit", 1, epoch), PublishedError);
   h.restart();
   assert.equal(h.state.recovery.id, "edit");
   await h.tick();
@@ -210,7 +212,7 @@ test("a failed baseline checkpoint aborts the active tick and survives restart",
   h.fail(2); // Create the run, then save the initial lamp reading.
   await h.tick();
   assert.equal(h.state.status.phase, "error");
-  assert.equal(h.state.recovery.id, "daily-1");
+  assert.equal(h.state.recovery.id, "daily-" + (epoch + 1000));
   h.restart();
   await h.tick(6000);
   assert.equal(h.moves, 0);

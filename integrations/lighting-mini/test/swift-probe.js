@@ -23,7 +23,9 @@ try {
   assert.equal(JSON.parse(readPrivate(endpoint))?.pid, child.pid, "Fixture did not start");
   const { stdout } = await promisify(execFile)(resolve(process.argv[2]), [handoff], { timeout: 20000 });
   console.log(stdout.trim());
-  assert.equal(JSON.parse(readPrivate(join(handoff, "simulation", "schedule.json"))).revision, 1);
+  const saved = JSON.parse(readPrivate(join(handoff, "simulation", "schedule.json")));
+  assert.equal(saved.revision, 4);
+  assert.equal(saved.jobs.office.status, "cancelled");
 } finally {
   child.kill("SIGTERM");
   await exit;

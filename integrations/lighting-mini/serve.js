@@ -19,14 +19,22 @@ if (
   const unlock = lease(dir);
   try {
     const { Checkpoints } = await import("./checkpoints.js");
+    const { restore } = await import("./actions.js");
+    const { initial } = await import("./schedule.js");
     const store = new Checkpoints(dir);
     const marker = store.pending();
     if (op === "review-storage") {
       if (marker) console.log("Unresolved write", marker.id, "revision", marker.revision);
       else console.log("No unresolved write");
     } else {
-      store.discard(arg, Number(rest[0]), Date.now());
-      console.log("Uncertain schedule discarded. Daily routines disabled. Review the draft before saving.");
+      const raw = store.load();
+      const data = restore(
+        raw === null ? { revision: 0, savedAt: Date.now(), schedule: initial, run: null } : JSON.parse(raw),
+      );
+      store.discard(data, arg, Number(rest[0]), Date.now());
+      console.log(
+        "Uncertain work stopped. Daily routines disabled. Verify readings before issuing a new command.",
+      );
     }
   } finally {
     unlock();

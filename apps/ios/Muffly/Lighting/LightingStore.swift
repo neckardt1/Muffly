@@ -14,6 +14,15 @@ final class LightingStore {
     private(set) var lastActivity: (title: String, date: Date)?
     private(set) var failure: LightingFailure?
     private(set) var saving = false
+    private(set) var sending = false
+    private(set) var uncertain: LightingRequest?
+    var canControl: Bool {
+        !busy && failure == nil && synced != nil && confirmed?.controlEnabled == true &&
+            confirmed?.lights != nil && !paused && uncertain == nil
+    }
+    var watchingAction: Bool {
+        confirmed?.lights?.contains { $0.action?.active == true } == true
+    }
     private(set) var pairingFailure: EnrollmentFailure?
     var draft: LightingSchedule?
 
@@ -25,7 +34,7 @@ final class LightingStore {
         guard !paused, let confirmed else { return nil }
         return draft?.problem(rooms: confirmed.rooms, controlEnabled: confirmed.controlEnabled)
     }
-    var canSave: Bool { !paused && changed && !busy && failure == nil && synced != nil && problem == nil }
+    var canSave: Bool { changed && !paused && uncertain == nil && !busy && failure == nil && synced != nil && problem == nil }
 
     func open(owner: UUID?) {
         guard !busy else { return }
@@ -103,6 +112,7 @@ final class LightingStore {
             draft = nil
             confirmed = nil
             lastActivity = nil
+            uncertain = nil
             open(owner: owner)
         } catch {
             failure = .keychain
@@ -115,6 +125,7 @@ final class LightingStore {
         peer?.close()
         peer = nil
         saving = false
+        sending = false
         synced = nil
         route = nil
     }
@@ -129,16 +140,41 @@ final class LightingStore {
         send(LightingRequest(revision: confirmed.revision, schedule: draft), discard: true)
     }
 
+    func control(_ command: LightingCommand, rooms: [String]) {
+        guard canControl, let confirmed else { return }
+        do { send(try LightingRequest(command, rooms: rooms, state: confirmed), discard: false) }
+        catch { failure = error as? LightingFailure ?? .invalid }
+    }
+
+    // Retry only a user-confirmed, unchanged request. Never repeat an intent
+    // with a fresh UUID after an uncertain transport outcome.
+    func retry() {
+        guard !busy, failure == nil, synced != nil, let uncertain,
+              confirmed?.lights != nil, confirmed?.revision == uncertain.revision,
+              !paused, confirmed?.controlEnabled == true else { return }
+        send(uncertain, discard: false)
+    }
+
+    func dismissUncertain() {
+        guard !busy, failure == nil, synced != nil else { return }
+        uncertain = nil
+    }
+
     private func send(_ operation: LightingRequest, discard: Bool) {
         guard let identity else { return }
         let peer = self.peer ?? LightingPeer()
         self.peer = peer
         saving = operation.schedule != nil
+        sending = operation.manual
+        if operation.manual { uncertain = operation }
         request = Task {
             do {
                 let state = try await peer.perform(operation, as: identity)
                 guard !Task.isCancelled else { return }
                 try receive(state, discard: discard)
+                if operation.manual || state.recovery != nil || state.lights == nil || state.revision != uncertain?.revision {
+                    uncertain = nil
+                }
                 route = peer.route
                 synced = .now
                 failure = nil
@@ -147,6 +183,7 @@ final class LightingStore {
                 // A failed read after an uncertain write is still uncertain.
                 let reason = error as? LightingFailure ?? .offline
                 if failure != .unknown || reason == .conflict { failure = reason }
+                if failure == .unknown || (operation.manual && [.conflict, .locked, .invalid].contains(failure)) { uncertain = nil }
                 peer.close()
                 self.peer = nil
                 route = nil
@@ -154,7 +191,8 @@ final class LightingStore {
             let checkReceipt = saving && failure == .unknown
             request = nil
             saving = false
-            // Read once to look for a recovery hold. Never resubmit the write.
+            sending = false
+            // Read once after an uncertain schedule save. Never resubmit the write.
             if checkReceipt { refresh() }
         }
     }
@@ -163,11 +201,12 @@ final class LightingStore {
     // else's schedule. A matching read also reconciles a lost save response.
     func receive(_ state: LightingState, discard: Bool) throws {
         if state.recovery != nil {
-            // Recovery takes precedence over edit conflicts. Keep the user's
-            // local draft for reconciliation after the Mini is back online.
             if !changed { draft = state.schedule }
         } else if !discard, changed, state.schedule != draft {
-            guard state.revision == confirmed?.revision && state.schedule == confirmed?.schedule else {
+            // Manual writes share the revision. Only preserve the draft if its
+            // original daily schedule is still identical on a manual-capable Mini.
+            guard state.schedule == confirmed?.schedule,
+                  state.lights != nil || state.revision == confirmed?.revision else {
                 throw LightingFailure.conflict
             }
         } else {

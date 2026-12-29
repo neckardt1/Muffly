@@ -7,6 +7,8 @@ struct LightingView: View {
     @State private var forgetting = false
     @State private var discarding = false
     @State private var showDetails = false
+    @State private var controls = LightingControls()
+    @State private var manual = false
 
     var body: some View {
         NavigationStack {
@@ -16,27 +18,13 @@ struct LightingView: View {
                 } else if store.miniID == nil {
                     LightingSetup(store: store, owner: owner)
                 } else {
-                    Form {
-                        connection
-                        if let confirmed = store.confirmed {
-                            // A disappearing Toggle can read its binding after Forget
-                            // clears the draft. Keep its last confirmed value available.
-                            let draft = Binding(get: {
-                                store.paused ? confirmed.schedule : (store.draft ?? confirmed.schedule)
-                            }, set: {
-                                if store.confirmed != nil && !store.paused { store.draft = $0 }
-                            })
-                            editor(confirmed, draft)
-                                .disabled(store.paused || store.saving || store.failure != nil || store.synced == nil)
-                        }
-                        pairingDetails
-                    }
+                    paired
                 }
             }
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Lighting")
             .toolbar {
-                if store.confirmed != nil {
+                if store.confirmed != nil && !manual && store.changed && !store.paused {
                     ToolbarItem(placement: .confirmationAction) {
                         Button(store.saving ? "Saving…" : "Save") { store.save() }
                             .disabled(!store.canSave)
@@ -46,6 +34,8 @@ struct LightingView: View {
             .alert("Forget this Mini?", isPresented: $forgetting) {
                 Button("Forget Mini", role: .destructive) {
                     showDetails = false
+                    manual = false
+                    controls = LightingControls()
                     store.forget(owner: owner)
                 }
                 Button("Cancel", role: .cancel) {}
@@ -63,13 +53,62 @@ struct LightingView: View {
             guard phase == .active else { return }
             store.open(owner: owner)
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(12)) }
+                do { try await Task.sleep(for: .seconds(store.watchingAction ? 2 : 8)) }
                 catch { return }
                 if store.failure == nil { store.refresh() }
             }
         }
+        .task(id: store.watchingAction) {
+            guard store.watchingAction else { return }
+            try? await Task.sleep(for: .seconds(1))
+            if !Task.isCancelled && phase == .active && store.failure == nil { store.refresh() }
+        }
         .onChange(of: phase) { if phase == .background { store.close() } }
         .onDisappear { store.close() }
+    }
+
+    private var paired: some View {
+        VStack(spacing: 0) {
+            if store.confirmed?.lights != nil {
+                Picker("Lighting", selection: $manual) {
+                    Text("Schedule").tag(false)
+                    Text("Manual").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 4)
+            }
+            Form {
+                connection
+                if let state = store.confirmed {
+                    if manual && state.lights != nil {
+                        LightingManual(store: store, state: state, controls: $controls)
+                            .disabled(store.failure != nil || store.synced == nil || !state.controlEnabled || store.paused)
+                    } else {
+                        let draft = Binding(get: {
+                            store.paused ? state.schedule : (store.draft ?? state.schedule)
+                        }, set: {
+                            if store.confirmed != nil && !store.paused { store.draft = $0 }
+                        })
+                        editor(state, draft)
+                            .disabled(store.paused || store.saving || store.failure != nil || store.synced == nil)
+                        pairingDetails
+                    }
+                } else {
+                    pairingDetails
+                }
+            }
+            .id(manual)
+            .listSectionSpacing(.compact)
+            .contentMargins(.top, 10, for: .scrollContent)
+        }
+        .onChange(of: store.confirmed?.lights != nil) {
+            if store.confirmed?.lights == nil {
+                manual = false
+                controls = LightingControls()
+            }
+        }
+        .navigationBarTitleDisplayMode(.inline)
     }
 
     private func fingerprint(_ id: String) -> some View {
@@ -127,7 +166,7 @@ struct LightingView: View {
             DisclosureGroup("Paired devices", isExpanded: $showDetails) {
                 phone
                 if let id = store.miniID { mini(id) }
-                Button("Forget Mini", role: .destructive) { forgetting = true }.disabled(store.saving)
+                Button("Forget Mini", role: .destructive) { forgetting = true }.disabled(store.saving || store.sending)
             }
         } footer: {
             if !store.paused && store.failure != .unknown {
@@ -136,12 +175,10 @@ struct LightingView: View {
         }
     }
 
-    @ViewBuilder private var connection: some View {
+    private var connection: some View {
         Section {
             if let failure = store.failure {
-                let title = failure == .conflict ? "Schedule changed" :
-                    failure == .unknown ? "Save unconfirmed" : "Sync failed"
-                Label(title, systemImage: "exclamationmark.triangle")
+                Label(failure == .conflict ? "Lighting changed" : failure == .unknown ? "Check the Mini" : "Sync failed", systemImage: "exclamationmark.triangle")
                     .font(.headline).foregroundStyle(.orange)
                 Text(failure.rawValue).font(.subheadline)
                 if store.busy {
@@ -174,40 +211,29 @@ struct LightingView: View {
                         }
                     }
                 }
-                if let recovery = state.recovery {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Label("Check the Mini", systemImage: "exclamationmark.triangle.fill")
-                            .font(.headline).foregroundStyle(.primary, .orange)
-                        Text(recovery.message)
-                        Text("The save may have taken effect. Editing is disabled until the Mini recovers.")
-                            .foregroundStyle(.secondary)
-                    }.font(.subheadline)
-                } else if store.failure == .unknown {
-                    Text("Last known schedule").font(.caption).foregroundStyle(.secondary)
-                } else {
-                    VStack(alignment: .leading, spacing: 6) {
-                        if store.failure != nil || store.synced == nil {
-                            Text("Last known schedule").font(.caption).foregroundStyle(.secondary)
-                        }
-                        if state.status.phase == .sunrise || state.status.phase == .sunset {
-                            Text(state.status.phase == .sunrise ? "Sunrise" : "Sunset").font(.headline)
-                        }
+                if store.failure != nil || store.synced == nil {
+                    Text("Last known state").font(.caption).foregroundStyle(.secondary)
+                }
+                if !state.controlEnabled && state.recovery == nil {
+                    Text("Controls locked on the Mini").foregroundStyle(.orange)
+                }
+                LightingActivity(state: state, store: store)
+                if state.lights == nil && !store.paused && store.failure == nil {
+                    Text("Update the Mini to use manual controls.")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
+                if !store.watchingAction && !manual && !store.paused && store.failure != .unknown {
+                    VStack(alignment: .leading, spacing: 4) {
                         Text(state.status.message)
                             .foregroundStyle(state.status.phase == .error ? .red : .primary)
-                        if [.sunrise, .sunset].contains(state.status.phase) {
-                            ProgressView(value: state.status.progress)
-                        }
-                        if !state.controlEnabled {
-                            Text("Controls locked on the Mini").foregroundStyle(.orange)
-                        }
                         if let observed = store.lastActivity {
                             Text("\(observed.title) observed \(observed.date, style: .time)")
                                 .font(.caption).foregroundStyle(.secondary)
-                        } else if state.status.phase != .error {
-                            Text("Last run not reported").font(.caption).foregroundStyle(.secondary)
                         }
-                    }
-                    .font(.subheadline)
+                        if state.lights == nil && [.sunrise, .sunset].contains(state.status.phase) {
+                            ProgressView(value: state.status.progress)
+                        }
+                    }.font(.subheadline)
                 }
             }
         } footer: {
@@ -215,7 +241,7 @@ struct LightingView: View {
                 if let problem = store.problem {
                     Text(problem).foregroundStyle(.orange)
                 } else if store.changed {
-                    Text("Unsaved changes").foregroundStyle(.orange)
+                    Text("Unsaved schedule changes").foregroundStyle(.orange)
                 }
             }
         }
@@ -223,7 +249,7 @@ struct LightingView: View {
 
     @ViewBuilder
     private func editor(_ state: LightingState, _ draft: Binding<LightingSchedule>) -> some View {
-        Section("Lights for both fades") {
+        Section("Daily schedule · Lights") {
             LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 2), alignment: .leading, spacing: 8) {
                 ForEach(state.rooms) { room in
                     let selected = draft.roomIds.wrappedValue.contains(room.id)
