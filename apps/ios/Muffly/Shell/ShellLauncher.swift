@@ -3,6 +3,19 @@ import SwiftUI
 extension ShellCatalog.Entry {
     var icon: String { module?.icon ?? "rectangle.on.rectangle.angled" }
     var color: Color { module?.color ?? .indigo }
+
+    fileprivate var launcherArtwork: ImageResource? {
+        switch module {
+        case .tasks: .launcherTasks
+        case .habits: .launcherHabits
+        case .photos: .launcherPhotos
+        case .books: .launcherAudiobooks
+        case .nounly: .launcherNounly
+        case .alarm: .launcherAlarm
+        case .sites: .launcherSites
+        case .account, nil: nil
+        }
+    }
 }
 
 struct AppBadge: View {
@@ -74,11 +87,19 @@ struct ShellLauncher: View {
                     select(app.link)
                 } label: {
                     VStack {
-                        Image(systemName: app.icon).font(.title).foregroundStyle(.white)
-                            .frame(width: 56, height: 56).background(app.color, in: RoundedRectangle(cornerRadius: 14))
-                            .overlay(alignment: .topTrailing) {
-                                if app.badge > 0 { AppBadge(count: app.badge) }
+                        ZStack {
+                            if let artwork = app.launcherArtwork {
+                                Image(artwork).resizable().accessibilityHidden(true)
+                            } else {
+                                app.color
+                                Image(systemName: app.icon).font(.title).foregroundStyle(.white)
                             }
+                        }
+                        .frame(width: 56, height: 56)
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                        .overlay(alignment: .topTrailing) {
+                            if app.badge > 0 { AppBadge(count: app.badge) }
+                        }
                         Text(app.title).font(.subheadline).foregroundStyle(.primary)
                     }
                 }
