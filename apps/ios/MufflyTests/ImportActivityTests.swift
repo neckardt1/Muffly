@@ -8,7 +8,7 @@ import UIKit
 struct ImportActivityTests {
     #if canImport(UIKit)
     @MainActor
-    @Test func inspectorFitsTheFullEditAndPansInsteadOfPagingWhileZoomed() throws {
+    @Test func inspectorFitsTheFullEditAndPansInsteadOfPagingOrClosingWhileZoomed() throws {
         let url = try #require(Bundle.main.url(forResource: "Peaks", withExtension: "jpg"))
         let image = try #require(UIImage(contentsOfFile: url.path))
         let canvas = ZoomPhoto.Canvas(frame: CGRect(x: 0, y: 0, width: 390, height: 680))
@@ -18,15 +18,20 @@ struct ImportActivityTests {
         #expect(canvas.photo.image?.size == CGSize(width: 1800, height: 1200))
         #expect(abs(canvas.minimumZoomScale - 390 / image.size.width) < 0.001)
         #expect(canvas.maximumZoomScale >= 1)
-        let swipe = UISwipeGestureRecognizer()
-        #expect(canvas.gestureRecognizerShouldBegin(swipe))
+        let swipes = try #require(canvas.gestureRecognizers?.compactMap { $0 as? UISwipeGestureRecognizer })
+        let page = try #require(swipes.first { $0.direction == .left })
+        let close = try #require(swipes.first { $0.direction == .down })
+        #expect(canvas.gestureRecognizerShouldBegin(page))
+        #expect(canvas.gestureRecognizerShouldBegin(close))
         canvas.setZoomScale(canvas.minimumZoomScale * 2, animated: false)
-        #expect(!canvas.gestureRecognizerShouldBegin(swipe))
+        #expect(!canvas.gestureRecognizerShouldBegin(page))
+        #expect(!canvas.gestureRecognizerShouldBegin(close))
         canvas.frame = CGRect(x: 0, y: 0, width: 740, height: 270)
         canvas.setNeedsLayout()
         canvas.layoutIfNeeded()
         #expect(abs(canvas.zoomScale - 270 / image.size.height) < 0.001)
-        #expect(canvas.gestureRecognizerShouldBegin(swipe))
+        #expect(canvas.gestureRecognizerShouldBegin(page))
+        #expect(canvas.gestureRecognizerShouldBegin(close))
     }
     #endif
 

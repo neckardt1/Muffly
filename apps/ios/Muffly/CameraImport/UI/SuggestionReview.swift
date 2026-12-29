@@ -133,7 +133,7 @@ private struct PickInspector: View {
                 let imageURL = comparison?.preview ?? item.inspectorURL
                 PhotoViewer(index: index, count: items.count, source: .file(imageURL),
                             name: comparison == nil ? item.shot.original.name : "Already saved winner",
-                            controlsDisabled: model.deciding, swipeEnabled: comparison == nil, move: move) {
+                            controlsDisabled: model.deciding, pagingEnabled: comparison == nil, move: move) {
                     if comparison == nil {
                         Text(item.shot.original.name + " · " + item.rating).font(.subheadline)
                     } else if let comparison {
@@ -172,7 +172,7 @@ struct PhotoViewer<Footer: View>: View {
     let source: ZoomPhoto.Source
     let name: String
     var controlsDisabled = false
-    var swipeEnabled = true
+    var pagingEnabled = true
     let move: (Int) -> Void
     @ViewBuilder let footer: () -> Footer
     @Environment(\.dismiss) private var dismiss
@@ -189,10 +189,14 @@ struct PhotoViewer<Footer: View>: View {
                 Button("Done") { dismiss() }
             }
             .padding(.horizontal).tint(.white).disabled(controlsDisabled)
-            ZoomPhoto(source: source) { step in if swipeEnabled { move(step) } }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .id(source).accessibilityLabel(name)
-                .accessibilityHint("Pinch or double tap to zoom.")
+            ZoomPhoto(source: source) { direction in
+                guard !controlsDisabled else { return }
+                if direction == .down { dismiss() }
+                else if pagingEnabled { move(direction == .left ? 1 : -1) }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .id(source).accessibilityLabel(name)
+            .accessibilityHint("Pinch or double tap to zoom. Swipe down when zoomed out to close.")
             VStack(spacing: 8) { footer() }
                 .padding(.horizontal).padding(.bottom, 8)
         }
@@ -207,7 +211,7 @@ struct ZoomPhoto: UIViewRepresentable {
     }
 
     let source: Source
-    let swipe: (Int) -> Void
+    let swipe: (UISwipeGestureRecognizer.Direction) -> Void
 
     func makeUIView(context: Context) -> Canvas {
         let view = Canvas()
@@ -222,7 +226,7 @@ struct ZoomPhoto: UIViewRepresentable {
 
     final class Canvas: UIScrollView, UIScrollViewDelegate {
         let photo = UIImageView()
-        var swipe: ((Int) -> Void)?
+        var swipe: ((UISwipeGestureRecognizer.Direction) -> Void)?
         private var lastSize = CGSize.zero
 
         func configure(_ image: UIImage?) {
@@ -246,8 +250,8 @@ struct ZoomPhoto: UIViewRepresentable {
             let tap = UITapGestureRecognizer(target: self, action: #selector(toggleZoom))
             tap.numberOfTapsRequired = 2
             addGestureRecognizer(tap)
-            for direction in [UISwipeGestureRecognizer.Direction.left, .right] {
-                let gesture = UISwipeGestureRecognizer(target: self, action: #selector(turn))
+            for direction in [UISwipeGestureRecognizer.Direction.left, .right, .down] {
+                let gesture = UISwipeGestureRecognizer(target: self, action: #selector(handleSwipe))
                 gesture.direction = direction
                 addGestureRecognizer(gesture)
                 panGestureRecognizer.require(toFail: gesture)
@@ -271,14 +275,16 @@ struct ZoomPhoto: UIViewRepresentable {
                                    y: max(bounds.height, contentSize.height) / 2)
         }
 
+        private var canSwipe: Bool { !isZooming && !isZoomBouncing && zoomScale <= minimumZoomScale }
+
         override func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
-            if gesture is UISwipeGestureRecognizer { return zoomScale <= minimumZoomScale }
+            if gesture is UISwipeGestureRecognizer { return canSwipe }
             return super.gestureRecognizerShouldBegin(gesture)
         }
 
-        @objc private func turn(_ gesture: UISwipeGestureRecognizer) {
-            guard zoomScale <= minimumZoomScale else { return }
-            swipe?(gesture.direction == .left ? 1 : -1)
+        @objc private func handleSwipe(_ gesture: UISwipeGestureRecognizer) {
+            guard canSwipe else { return }
+            swipe?(gesture.direction)
         }
 
         @objc private func toggleZoom(_ tap: UITapGestureRecognizer) {
