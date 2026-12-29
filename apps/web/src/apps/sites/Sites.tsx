@@ -6,6 +6,8 @@ import { Link, useParams } from "react-router";
 import { readPublicSupabaseConfig } from "../../shell/browser-auth.mts";
 import { getSiteClient } from "../../shell/site-client.ts";
 import { useSiteSession } from "../../shell/session.tsx";
+import { inMuffly } from "../../shell/muffly";
+import "./sites.css";
 
 declare const __SITE_PUBLIC_CONFIG__: unknown;
 type View = { title: string; links: { href: string; title: string; ownedSlug?: string }[]; html?: string; message?: string };
@@ -20,9 +22,11 @@ async function load(slug: string | undefined, path: string, userId: string): Pro
   const retry = "Couldn’t check pending shares. Reload to try again.";
   if (!slug) {
     const { data } = await client.from("sites").select("slug,title,owner_id").order("title").throwOnError();
-    return { title: "Private sites", links: data.filter(site => !isBook(site.slug)).map(site => ({ href: "/sites/" + site.slug, title: site.title,
-      ownedSlug: site.owner_id === userId ? site.slug : undefined })),
-      message: claimError ? retry : data.length ? undefined : "Your sites and sites shared with you will appear here." };
+    const links = data.filter(site => !isBook(site.slug)).map(site => ({
+      href: "/sites/" + site.slug, title: site.title, ownedSlug: site.owner_id === userId ? site.slug : undefined
+    }));
+    return { title: "Private sites", links,
+      message: claimError ? retry : links.length ? undefined : "Your sites and sites shared with you will appear here." };
   }
   const base = "/sites/" + slug;
   const [{ data: page }, { data: pages }, { data: related }] = await Promise.all([
@@ -46,13 +50,16 @@ function SiteContent({ slug, path, userId }: { slug?: string; path: string; user
     load(slug, path, userId).then(show, () => show({ title: "Couldn’t load sites", links: [], message: "Reload to try again." }));
     return () => { active = false; };
   }, [slug, path, userId, isCurrent]);
-  if (!view) return <p role="status">Loading…</p>;
+  if (!view) return <>{!slug && <h1>Private sites</h1>}<p role="status">Loading…</p></>;
   return <>
     <h1>{view.title}</h1>
     {view.message && <p>{view.message}</p>}
-    {view.links.length > 0 && <nav aria-label="Site navigation"><ul>
-      {view.links.map(link => <li key={link.href}><Link to={link.href}>{link.title}</Link>{" "}
-        {link.ownedSlug && <SiteSharing slug={link.ownedSlug} title={link.title} />}</li>)}
+    {view.links.length > 0 && <nav aria-label="Site navigation" className={slug ? "site-pages" : "site-index"}><ul>
+      {view.links.map(link => <li key={link.href}>
+        <Link to={link.href}>{link.title}</Link>
+        {link.ownedSlug && <SiteSharing slug={link.ownedSlug} title={link.title} />}
+        {!slug && !link.ownedSlug && <span>Shared with you</span>}
+      </li>)}
     </ul></nav>}
     {view.html !== undefined && <iframe sandbox="" referrerPolicy="no-referrer" title={view.title}
       style={{ width: "100%", height: "75dvh", border: 0, background: "Canvas" }} srcDoc={frameHead + view.html} />}
@@ -64,6 +71,7 @@ export function Sites() {
   const { slug, "*": rest } = useParams();
   const path = (rest ?? "").replace(/\/+$/, "");
   return <section className="launcher">
+    {inMuffly && slug && <Link className="sites-return" to="/sites">All sites</Link>}
     {session.status === "signed-in" && session.user
       ? <SiteContent key={JSON.stringify([session.user.id, slug, path])} slug={slug} path={path} userId={session.user.id} />
       : <><h1>Private sites</h1>{session.status === "signed-out"
