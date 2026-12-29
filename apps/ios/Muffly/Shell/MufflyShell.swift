@@ -54,6 +54,7 @@ struct MufflyShell: View {
     @State private var replayingIntro = false
     private var account: PhotoAccount { camera.account }
     @State private var practice: PracticeStore?
+    @State private var wake = WakeSession()
     private let listening = ListeningSession.shared
     private var offlineShelf: BookShelf? { listening.shelf?.api.active == true ? listening.shelf : nil }
     private var listener: ListeningPlayer? { offlineShelf == nil ? nil : listening.player }
@@ -226,6 +227,7 @@ struct MufflyShell: View {
             }
         }
         .onChange(of: account.userID) {
+            wake.discardIfOwnerChanged(to: account.userID)
             pairedRevision = nil
             if screen == .standardHome { screen = .home }
             currentExperience = nil
@@ -600,7 +602,7 @@ struct MufflyShell: View {
                 }
             }
         case .alarm:
-            WakePanel(owner: account.userID).id(account.userID)
+            WakePanel(owner: account.userID, session: wake).id(account.userID)
         case .nounly:
             Section { row("Practice nouns", app.icon, app.color) { nounly() } }
         case .sites:
