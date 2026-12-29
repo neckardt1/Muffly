@@ -1,11 +1,12 @@
 # Muffly for iPhone
 
-Open [Muffly.xcodeproj](Muffly.xcodeproj), select **Muffly** and run on iOS 18 or later. For a physical device select your team under Signing & Capabilities. Keep signing settings local. On the first launch of this version, **Muffin Armageddon** plays for 16.47 seconds before Home, even if you saw the previous intro.
-Sound starts at your current media volume, even in Silent Mode, and mixes with other audio. Use the volume buttons to adjust media volume or tap **Mute** to silence just the intro. Tap the animation for more muffins. There’s no skip control. Reduce Motion bypasses the intro and counts it as seen.
+Open [Muffly.xcodeproj](Muffly.xcodeproj), select **Muffly** and run on iOS 18 or later. For a physical device select your team under Signing & Capabilities. Keep signing settings local.
 
-Tap the muffin in the top-right corner of Home to replay **Muffin Armageddon**. Each replay starts with sound on and returns to the same Home screen. With Reduce Motion on, tap **Play** to confirm. Replaying leaves the first-launch flag alone.
+Muffly opens directly to Home on first launch. Tap the muffin in the top-right corner of Home to play **Muffin Armageddon**. With Reduce Motion on, tap **Play** to confirm. The animation returns to the same Home screen after 16.47 seconds.
 
-To test in the simulator, use the temporary Xcode launch argument pair `-hasSeenMuffinArmageddon NO`. Check that **Mute** and **Unmute** only change the sound, while repeated taps elsewhere trigger **UNSKIPPABLE CUTSCENE** without shortening or extending playback. Home opens at the same time either way. Remove the argument and relaunch to check that Home opens immediately.
+Each replay starts with sound at your current media volume, even in Silent Mode, and mixes with other audio. Use the volume buttons to adjust media volume or tap **Mute** to silence just the intro. Tap the animation for more muffins. There’s no skip control.
+
+To test, launch a fresh install with no arguments and check that Home opens without the intro. Tap the muffin. Check that **Mute** and **Unmute** only change the sound, while repeated taps elsewhere trigger **UNSKIPPABLE CUTSCENE** without shortening or extending playback. Relaunch and check that Home opens immediately.
 
 ## Command center
 

@@ -13,19 +13,6 @@ struct MufflyIntro: View {
     var audioInUse: () -> Bool = { false }
     let finish: () -> Void
 
-    static func shouldPlay() -> Bool {
-        #if targetEnvironment(simulator)
-        let args = ProcessInfo.processInfo.arguments
-        if args.contains("-SamplePreview") || args.contains("-SampleSave") { return false }
-        #endif
-
-        // Consume this particular joke even on interruption or Reduce Motion.
-        let key = "hasSeenMuffinArmageddon"
-        guard !UserDefaults.standard.bool(forKey: key) else { return false }
-        UserDefaults.standard.set(true, forKey: key)
-        return !UIAccessibility.isReduceMotionEnabled
-    }
-
     var body: some View {
         ZStack(alignment: .topTrailing) {
             Color.black.ignoresSafeArea()
