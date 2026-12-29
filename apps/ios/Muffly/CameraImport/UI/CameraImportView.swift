@@ -298,7 +298,7 @@ struct CameraImportView: View {
             expandable("Originals", detail: copy.timing.breakdown + "\n\(copy.knownShots) previously imported. Copied originals stay on this iPhone until processing.") {
                 meter("Originals", copy.copied, copy.total, "tray.and.arrow.down", "photos",
                       empty: reading ? "Counting" : (copy.stage == .checking ? "No new RAWs" : "Waiting"),
-                      rate: dataRate(copy.rates.copy), color: copy.safeToUnplug ? doneColor : .secondary)
+                      rate: dataRate(copy.liveRates(running: reading && !model.stopped).copy), color: copy.safeToUnplug ? doneColor : .secondary)
             }
             row("Camera copy", copy.safeToUnplug && !sample ? "Safe to unplug" :
                 (reading ? "Keep connected" : (model.copyError != nil ? "Interrupted" : "Idle")), "cable.connector")
@@ -359,23 +359,28 @@ struct CameraImportView: View {
         let edits = sample ? state.edits : work.edits
         let edited = sample ? state.serverEditsDone : work.edited
         let received = sample ? state.jpegDownloadsDone : work.received
+        let rates = state.liveRates(
+            running: model.processing && !model.stopped && !model.waitingForWiFi && !model.changingPhotoNetwork,
+            workload: sample ? nil : work,
+            activeEditRate: model.queueCurrent && model.activeEdits > 0 ? model.editRate : nil
+        )
         expandable("Previews", detail: "\(state.previewBurstsInFlight) active · \(state.previewBurstsQueued) queued. Up to two bursts upload small JPEGs from this phone at once. \(bytes(state.usage.previewUploaded)) sent of \(bytes(state.plannedPreviewBytes)) planned.") {
             meter("Upload previews", sample ? state.previewsSent : work.previews, sample ? state.previewTotal : work.frames, "arrow.up.circle.fill", "",
-                  rate: dataRate(state.rates.previews), color: uploadColor)
+                  rate: dataRate(rates.previews), color: uploadColor)
         }
         expandable("Shortlist", detail: "Dot compares previews in each batch. Only shortlisted originals upload.") {
             meter("Shortlist", ranked, bursts, "server.rack", "bursts",
-                  rate: countRate(state.rates.shortlists), color: serverColor)
+                  rate: countRate(rates.shortlists), color: serverColor)
         }
         expandable("Original uploads", detail: "\(state.rawUploadsInFlight) active · \(state.rawUploadsQueued) queued. Up to three originals upload at once. \(bytes(state.usage.rawUploaded)) sent of \(bytes(state.plannedRAWBytes)) planned.") {
-            row("Original uploads", transferStatus(state.rawUploadsInFlight, state.rawUploadsQueued, rate: state.rates.raws),
+            row("Original uploads", transferStatus(state.rawUploadsInFlight, state.rawUploadsQueued, rate: rates.raws),
                 "arrow.up.circle.fill", color: uploadColor)
         }
         expandable("Server edits", detail: editDetail) {
             VStack(alignment: .leading, spacing: 4) {
                 meter("Server edits", edited, edits, "server.rack", "edited",
                       empty: ranked < bursts ? "Awaiting shortlist" : nil,
-                      rate: sample || model.queueCurrent ? countRate(sample ? state.rates.edits : model.editRate) : nil, color: serverColor)
+                      rate: countRate(rates.edits), color: serverColor)
                 if !sample && edited < edits {
                     Text(queueStatus)
                         .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
@@ -385,7 +390,7 @@ struct CameraImportView: View {
         expandable("JPEG downloads", detail: "\(state.jpegDownloadsInFlight) active · \(state.jpegDownloadsQueued) queued on this phone. Unchanged stills use the local file. Up to two downloads at once. \(bytes(state.usage.downloaded)) received this run.") {
             let transferring = state.jpegDownloadsInFlight + state.jpegDownloadsQueued > 0
             let detail = transferring ? " · " + transferStatus(state.jpegDownloadsInFlight, state.jpegDownloadsQueued,
-                                                               rate: state.rates.downloads) : ""
+                                                               rate: rates.downloads) : ""
             row("JPEG downloads", "\(received) received" + detail, "arrow.down.circle.fill", color: downloadColor)
         }
     }
