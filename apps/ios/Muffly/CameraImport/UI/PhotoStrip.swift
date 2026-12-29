@@ -3,15 +3,29 @@ import SwiftUI
 struct PhotoStrip: View {
     let previews: [PickPreview]
     @Binding var index: Int
+    @State private var inspecting = false
 
     var body: some View {
         VStack(spacing: 12) {
             TabView(selection: $index) {
                 ForEach(previews.indices, id: \.self) { position in
                     if let image = UIImage(data: previews[position].data) {
-                        Image(uiImage: image).resizable().scaledToFit()
-                            .accessibilityLabel("Pick \(position + 1) of \(previews.count)")
-                            .tag(position)
+                        Button {
+                            index = position
+                            inspecting = true
+                        } label: {
+                            Image(uiImage: image).resizable().scaledToFit()
+                                .overlay(alignment: .bottomTrailing) {
+                                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                        .font(.caption.bold()).foregroundStyle(.white)
+                                        .padding(8).background(.black.opacity(0.55), in: Circle())
+                                        .padding(10)
+                                }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Pick \(position + 1) of \(previews.count), \(previews[position].filename)")
+                        .accessibilityHint("View full screen and zoom")
+                        .tag(position)
                     }
                 }
             }
@@ -51,5 +65,24 @@ struct PhotoStrip: View {
                 .scrollBounceBehavior(.basedOnSize)
             }
         }
+        .fullScreenCover(isPresented: $inspecting) {
+            if previews.indices.contains(index) {
+                let preview = previews[index]
+                PhotoViewer(index: index, count: previews.count, source: .preview(preview.data),
+                            name: preview.filename, move: move) {
+                    Text(preview.filename).font(.subheadline).multilineTextAlignment(.center)
+                    if let frame = preview.selection {
+                        Text(frame.label).font(.subheadline.weight(.semibold)).monospacedDigit()
+                    }
+                }
+            } else {
+                Button("Done") { inspecting = false }
+            }
+        }
+    }
+
+    private func move(_ step: Int) {
+        guard previews.indices.contains(index + step) else { return }
+        index += step
     }
 }

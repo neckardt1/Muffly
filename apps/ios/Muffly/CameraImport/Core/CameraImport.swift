@@ -105,6 +105,7 @@ struct CopyTiming: Sendable {
 
 struct PickPreview {
     let data: Data
+    let filename: String
     let selection: RankedFrame?
 }
 
@@ -1176,7 +1177,9 @@ final class CameraImport {
         delivered.saved = true
         delivered.savedAt = Date()
         state.picked += 1
-        if let thumbnail, state.previews.count < 12 { state.previews.append(PickPreview(data: thumbnail, selection: state.selected)) }
+        if let thumbnail, state.previews.count < 12 {
+            state.previews.append(PickPreview(data: thumbnail, filename: file.name, selection: delivered.selection))
+        }
         announce(.recording, file)
         try await history.store(delivered)
         // Never claim a comparison was saved for a simulated result or an

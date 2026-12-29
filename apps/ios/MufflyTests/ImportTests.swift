@@ -580,6 +580,23 @@ struct ImportTests {
         })
     }
 
+    @Test func automaticPickInspectorPairsOriginalFilenamesWithFinalScores() async throws {
+        defer { clean() }
+        let winner = PhotoChoice(pick: 1, score: nil, auto: nil, job: UUID())
+        let other = PhotoChoice(pick: 0, score: nil, auto: nil, job: UUID())
+        service.shortlist = true
+        service.choices = [winner, other]
+        service.verdicts = [winner.job: EditVerdict(decision: .save, score: 9, scoreTenths: 93),
+                            other.job: EditVerdict(decision: .save, score: 9)]
+        service.steps = [.ranked, .childReady, .childReady]
+
+        let result = try await importer().run(source: Card()) { _ in }
+        let dng = try #require(result.previews.first { $0.filename == "winner.DNG" })
+        let arw = try #require(result.previews.first { $0.filename == "first.ARW" })
+        #expect(dng.selection?.label.hasSuffix("9.3/10") == true)
+        #expect(arw.selection?.label.hasSuffix("9/10") == true)
+    }
+
     @Test func shortlistUploadsBeforeWaitingAndOnlyFinalEditsDecide() async throws {
         defer { clean() }
         let card = Card()
