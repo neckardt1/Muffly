@@ -1,6 +1,6 @@
 // Only install inside the independently pinned disposable-VM fixture.
 // Dynamic scheduler functions run as the synthetic UID with no real Matter.
-import { existsSync, readFileSync, realpathSync, appendFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, appendFileSync, lstatSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as wait } from "node:timers/promises";
@@ -17,7 +17,14 @@ const receipt = JSON.parse(readFileSync(join(admin, "fixture-pins.json")));
 const spec = { job: receipt.job, pin: receipt.entry };
 const read = authority({owner:0, admin, job:join(root,"worker.plist"), entry:join(root,"worker.mjs"), spec, mode:"enabled"});
 const grant = read();
-const selectedTarget=execFileSync("/usr/bin/python3",["-ISB",join(root,"selector.py"),root],{
+// Root-selected exact direct interpreter, never Apple's developer-tool shim.
+const cfgPath=join(root,"python.json"),cfgInfo=lstatSync(cfgPath);
+if(!cfgInfo.isFile()||cfgInfo.uid!==0||cfgInfo.nlink!==1||(cfgInfo.mode&0o022)||cfgInfo.size>512)
+  throw Error("unsealed fixture interpreter");
+const {path:python} = JSON.parse(readFileSync(cfgPath));
+const protectedPython="/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/bin/python3.9";
+if(python!==protectedPython&&python!==join(root,"python/bin/python3.9"))throw Error("unknown fixture interpreter");
+const selectedTarget=execFileSync(python,["-ISB",join(root,"selector.py"),root],{
   cwd:root,env:{PATH:"/usr/bin:/bin"},timeout:4000,maxBuffer:256,encoding:"utf8",
   stdio:["ignore","pipe","ignore"],
 }).trim();

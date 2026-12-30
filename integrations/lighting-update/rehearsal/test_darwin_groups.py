@@ -2,10 +2,13 @@
 import importlib.util
 import builtins
 import contextlib
+import os
+import stat
+import tempfile
 import json
 import symtable
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 from pathlib import Path
 import unittest
 spec=importlib.util.spec_from_file_location("fixture_port",Path(__file__).parent/"ci-inputs/system_integration_port.py")
@@ -43,25 +46,52 @@ class CredentialFixture(unittest.TestCase):
         self.assertEqual(missing,set())
 
     def test_actual_guard_call_path_with_fake_child_and_files(self):
-        driver=self.driver; root=Path("/private/var/tmp/mock-credential-fixture")
+        driver=self.driver; root=Path("/private/var/tmp/mock-credential-fixture"); python=root/"python/bin/python3.9"
         for result,accepted in [
             ([445,445,445,445,[445],True,True],True),
             ([445,445,445,445,[445,0],True,True],False),
             ([445,445,445,445,[445],True,False],False),
             ([445,445,445,445,[445],False,True],False),
         ]:
-            fake=SimpleNamespace(returncode=0,stdout=json.dumps(result).encode())
-            with patch.object(driver.tempfile,"TemporaryDirectory",return_value=contextlib.nullcontext(str(root))), \
-                 patch.object(driver.os,"chown"),patch.object(driver.P,"chmod"), \
-                 patch.object(driver,"install") as install,patch.object(driver.subprocess,"run",return_value=fake) as run:
-                if accepted:driver.verify_actual_child(445)
+            fake=(0,json.dumps(result).encode())
+            with patch.object(driver,"credential_dir",return_value=root/"credentials"), \
+                 patch.object(driver,"install") as install,patch.object(driver,"run_restricted_child",return_value=fake) as run:
+                if accepted:driver.verify_actual_child(445,root,python)
                 else:
-                    with self.assertRaises(RuntimeError):driver.verify_actual_child(445)
+                    with self.assertRaises(RuntimeError):driver.verify_actual_child(445,root,python)
                 self.assertEqual(install.call_count,2)
-                install.assert_any_call(root/"own-group",b"fixture",445,0o440)
-                install.assert_any_call(root/"wheel-only",b"fixture",0,0o440)
-                self.assertEqual(run.call_args.kwargs["user"],445)
-                self.assertEqual(run.call_args.kwargs["group"],445)
-                self.assertEqual(run.call_args.kwargs["extra_groups"],[])
+                install.assert_any_call(root/"credentials"/"own-group",b"fixture",445,0o440)
+                install.assert_any_call(root/"credentials"/"wheel-only",b"fixture",0,0o440)
+                self.assertEqual(run.call_args.args[0][0],str(python))
+                self.assertEqual(run.call_args.args[1],445)
+
+    def test_actual_fixture_mode_despite_restrictive_umask(self):
+        driver=self.driver
+        # Ordinary user real mkdir/chmod, no account or ownership change.
+        with tempfile.TemporaryDirectory() as d:
+            prev=os.umask(0o077)
+            try:
+                with patch.object(driver.os,"chown"):
+                    root=driver.credential_dir(Path(d),os.getegid())
+                self.assertEqual(stat.S_IMODE(root.stat().st_mode),0o750)
+            finally:os.umask(prev)
+
+    def test_tracked_child_timeout_and_stale_identity(self):
+        driver=self.driver
+        for running in (True,False):
+            child=Mock();child.pid=123;child.stdout=Mock()
+            child.communicate.side_effect=driver.subprocess.TimeoutExpired(["fake"],1)
+            child.poll.return_value=None if running else 0
+            with patch.object(driver.subprocess,"Popen",return_value=child) as popen, \
+                 patch.object(driver,"cmd",return_value=SimpleNamespace(returncode=0,stdout=b"445")), \
+                 patch.object(driver.os,"getpgid",return_value=123),patch.object(driver.os,"getsid",return_value=123), \
+                 patch.object(driver.os,"killpg") as kill:
+                with self.assertRaises(RuntimeError):
+                    driver.run_restricted_child(["fake"],445,1)
+                self.assertTrue(popen.call_args.kwargs["start_new_session"])
+                self.assertEqual(popen.call_args.kwargs["extra_groups"],[])
+                if running:kill.assert_called_once_with(123,driver.signal.SIGKILL)
+                else:kill.assert_not_called()
+                child.stdout.close.assert_called_once()
 
 if __name__=="__main__":unittest.main()
