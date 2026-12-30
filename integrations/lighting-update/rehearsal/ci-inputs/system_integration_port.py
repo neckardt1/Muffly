@@ -154,6 +154,22 @@ def process_context(raw,uid,argv):
                         re.escape(expected)+rb"[ \t]*(?:\r?\n)?",raw) is not None
 
 
+def launch_summary(raw, returncode):
+    # Strictly bounded allowlist: no environment, arbitrary path or argument
+    # logging. This is diagnostic only, never an identity/stop decision.
+    result={"print_rc":returncode}
+    for key,pattern in (
+        ("state",rb"[a-zA-Z -]{1,40}"),
+        ("pid",rb"[1-9][0-9]{0,9}"),
+        ("runs",rb"[0-9]{1,10}"),
+        ("last exit code",rb"-?[0-9]{1,10}(?:: [A-Z_]{1,32})?"),
+        ("last terminating signal",rb"[0-9]{1,3}(?:: [A-Z][A-Z ]{1,30})?"),
+    ):
+        rows=re.findall(rb"(?m)^[ \t]*"+key.encode()+rb" = ("+pattern+rb")[ \t]*$",raw)
+        if len(rows)==1:result[key]=rows[0].decode("ascii")
+    return result
+
+
 class SystemPort:
     """Actual launchd and separate-user probes; fixture-only Operator protocol."""
     def __init__(self,root,label,approval,fixed,change,verified_pins):
@@ -232,6 +248,16 @@ class SystemPort:
         # Disposable synthetic data only. Never print argv of a different
         # UID, inherited environment, full output, or arbitrary filesystem.
         print("Synthetic launchd diagnostic:",reason,flush=True)
+        try:
+            result=command("/bin/launchctl","print",self.target)
+            summary=launch_summary(result.stdout,result.returncode)
+            print("Synthetic launchd state:",json.dumps(summary,sort_keys=True),flush=True)
+            if proc is None and "pid" in summary:proc=self._process(int(summary["pid"]))
+        except (OSError,subprocess.SubprocessError):
+            print("Synthetic launchd state unavailable",flush=True)
+        print("Synthetic readiness metadata:",
+              {name:os.path.lexists(self.root/"data"/name)
+               for name in ("endpoint.json","loader-status.json")},flush=True)
         if proc is not None:
             row=re.match(rb"[ \t]*(\d+)[ \t]+",proc.stdout)
             print("ps return",proc.returncode,"observed uid",
@@ -244,6 +270,7 @@ class SystemPort:
             fd=os.open(self.root/"worker.stderr",os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
             st=os.fstat(fd)
             require(stat.S_ISREG(st.st_mode) and st.st_uid==0 and st.st_nlink==1,"unknown synthetic log")
+            print("Synthetic stderr bytes:",st.st_size,flush=True)
             os.lseek(fd,max(0,st.st_size-4096),os.SEEK_SET)
             raw=os.read(fd,4096).decode(errors="replace")
             for line in raw.splitlines()[-12:]:
