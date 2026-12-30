@@ -15,7 +15,16 @@ import tarfile
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 # ruff: noqa: E402
-from release import BASE, FIXED, CHANGE, FIXED_PIN, MAX, regular, canonical, need, digest
+from release import CHANGE, MAX, regular, canonical, need, digest
+# This auditor concerns the old reviewed offline Manual package, not the
+# provisional remote candidate's profile. Do not let a reseal change its trust.
+BASE = "e62a719a463a3b49bda1bd11028a8c70e936c841"
+FIXED = (
+    "actions.js authorize.js botan.js checkpoints.js code.js files.js inspect.js "
+    "local-route.js matter.js operator.js package.json pairing.js pnpm-lock.yaml "
+    "run.js schedule.js serve.js transport.js"
+).split()
+FIXED_PIN = "9964b18119c4671c1e9016c2c78c22f30d76b9b46cfec19372f028b2bad715f8"
 
 
 def inspect_packet(root, expected):

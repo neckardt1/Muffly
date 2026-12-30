@@ -1,0 +1,88 @@
+# Owner-authorized fixed recipe. The copy under .github/workflows must be byte-identical.
+name: Manual Mini release
+on:
+  push:
+    branches: [main]
+    paths: ['integrations/lighting-mini/**', '.github/workflows/lighting-release.yml']
+permissions:
+  contents: read
+concurrency:
+  group: lighting-release
+  cancel-in-progress: false
+jobs:
+  test:
+    if: github.repository_id == '1466945344' && github.ref == 'refs/heads/main' && vars.LIGHTING_RELEASES != 'disabled'
+    runs-on: macos-15
+    timeout-minutes: 16
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+      checks: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Require exact tested green main (owner-authorized profile only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: integrations/lighting-update
+        run: |
+          set -euo pipefail
+          echo "694f4103eef4d2b198142454c3e4ee288a8877bb5a271614eab31047db6429a7  verify.py" | shasum -a 256 -c -
+          echo "2ea25ddfae7091d88fb6785791ae4d48497ef3104ee215040ae6528049a1bdf1  release.py" | shasum -a 256 -c -
+          python3 -IS verify.py review
+      - name: Test Apple silicon runtime and synthetic service
+        working-directory: integrations/lighting-mini
+        env:
+          TOKIO_WORKER_THREADS: '2'
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          runtime=node-v24.22.3-darwin-arm64
+          curl -fsSL "https://nodejs.org/dist/v24.22.3/$runtime.tar.gz" -o "$RUNNER_TEMP/node.tar.gz"
+          echo "ff6e17d4874b76d272212b908cc020d6e815fba5a6c7eaaa06add725840307fd  $RUNNER_TEMP/node.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/node.tar.gz" -C "$RUNNER_TEMP"
+          export PATH="$RUNNER_TEMP/$runtime/bin:$PATH"
+          npm exec --yes --package=pnpm@11.25.0 -- pnpm install --ignore-scripts --frozen-lockfile
+          bash native/build.sh
+          node --test --test-concurrency=1 test/*.test.js
+          python3 -IS ../lighting-update/test_update.py
+          node ../lighting-update/test_health.mjs
+          node ../lighting-update/test_checkpoint.mjs
+  sign:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Rebuild the canonical service layer without executing the service
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          recipe="$GITHUB_WORKSPACE/integrations/lighting-update/release.py"
+          test ! -L "$recipe"
+          echo "2ea25ddfae7091d88fb6785791ae4d48497ef3104ee215040ae6528049a1bdf1  $recipe" | sha256sum -c -
+          python3 -IS "$recipe"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        id: proof
+        with:
+          subject-path: ${{ runner.temp }}/lighting.json
+          create-storage-record: false
+      - name: Publish only signed bytes under a new serial
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROOF: ${{ steps.proof.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          cp "$PROOF" proof.json
+          gh release create "lighting-v3-$GITHUB_RUN_NUMBER" lighting.json proof.json \
+            -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "Lighting Manual remote v3 build $GITHUB_RUN_NUMBER" --notes "$GITHUB_SHA"

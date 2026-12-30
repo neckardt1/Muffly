@@ -9,19 +9,20 @@ import stat
 
 REPO = "neckardt1/Muffly"
 REPO_ID = 1466945344
-BASE = "e62a719a463a3b49bda1bd11028a8c70e936c841"
-ABI = "macos-arm64/node24.22.3/manual-v2"
+BASE = "778b1e309c45023eb844092b802ad3c00bc5926f"
+ABI = "macos-arm64/node24.22.3/manual-remote-v3"
 # Only the application layer changes. Explicitly pin auth, enrollment, storage,
 # schedule and action schema, native inputs, launcher and device authority.
 FIXED = (
     "actions.js authorize.js botan.js checkpoints.js code.js files.js inspect.js "
-    "local-route.js matter.js operator.js package.json pairing.js pnpm-lock.yaml "
+    "known-key.js local-route.js matter.js operator.js package.json pairing.js pnpm-lock.yaml "
     "run.js schedule.js serve.js transport.js"
 ).split()
 CHANGE = ["observations.js", "scheduler.js"]
 NATIVE = "native/bonjour.cpp native/build.sh native/link.sh native/vectors.cpp native/worker.cpp".split()
-PIN = "40ebe7e4b18518621c9590cbefa6b7d0d5f9e8c85625fe2c8c366d109c334077"
-FIXED_PIN = "9964b18119c4671c1e9016c2c78c22f30d76b9b46cfec19372f028b2bad715f8"
+PIN = "56fcb8d04a827ce28f6587b26363a72f3a18422e28c0ffefd5b193a489724dd1"
+FIXED_PIN = "f8c8b24a51ab0eb93e0b748eb5d93671d71f82d2112bd5a136782a1937d782ed"
+PROVISIONAL = False  # Exact reviewed final profile; owner authorization is required before merge and installation.
 MAX = 512 * 1024
 HERE = Path(__file__).resolve().parent
 

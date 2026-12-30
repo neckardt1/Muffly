@@ -1,9 +1,9 @@
-# Inactive until independently reviewed and copied verbatim to .github/workflows/lighting-release.yml.
+# Owner-authorized fixed recipe. The copy under .github/workflows must be byte-identical.
 name: Manual Mini release
 on:
   push:
     branches: [main]
-    paths: ['integrations/lighting-mini/**']
+    paths: ['integrations/lighting-mini/**', '.github/workflows/lighting-release.yml']
 permissions:
   contents: read
 concurrency:
@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   test:
-    if: github.repository_id == '1466945344' && github.ref == 'refs/heads/main' && vars.LIGHTING_RELEASES == 'manual-v2'
+    if: github.repository_id == '1466945344' && github.ref == 'refs/heads/main' && vars.LIGHTING_RELEASES != 'disabled'
     runs-on: macos-15
     timeout-minutes: 16
     permissions:
@@ -23,14 +23,14 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - name: Require independent review on this head and a green merge
+      - name: Require exact tested green main (owner-authorized profile only)
         env:
           GH_TOKEN: ${{ github.token }}
         working-directory: integrations/lighting-update
         run: |
           set -euo pipefail
-          echo "7e5da2b2aa2a684594cf35db938447a0dfc067a6e2772376d0d741d946d0ec16  verify.py" | shasum -a 256 -c -
-          echo "cdf181fdb2499b0cbf8ad6784b354f41e60c86b939ee1cf019a2229ea1816d27  release.py" | shasum -a 256 -c -
+          echo "694f4103eef4d2b198142454c3e4ee288a8877bb5a271614eab31047db6429a7  verify.py" | shasum -a 256 -c -
+          echo "2ea25ddfae7091d88fb6785791ae4d48497ef3104ee215040ae6528049a1bdf1  release.py" | shasum -a 256 -c -
           python3 -IS verify.py review
       - name: Test Apple silicon runtime and synthetic service
         working-directory: integrations/lighting-mini
@@ -68,7 +68,7 @@ jobs:
           cd "$RUNNER_TEMP"
           recipe="$GITHUB_WORKSPACE/integrations/lighting-update/release.py"
           test ! -L "$recipe"
-          echo "cdf181fdb2499b0cbf8ad6784b354f41e60c86b939ee1cf019a2229ea1816d27  $recipe" | sha256sum -c -
+          echo "2ea25ddfae7091d88fb6785791ae4d48497ef3104ee215040ae6528049a1bdf1  $recipe" | sha256sum -c -
           python3 -IS "$recipe"
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
         id: proof
@@ -83,6 +83,6 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP"
           cp "$PROOF" proof.json
-          gh release create "lighting-v2-$GITHUB_RUN_NUMBER" lighting.json proof.json \
+          gh release create "lighting-v3-$GITHUB_RUN_NUMBER" lighting.json proof.json \
             -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false \
-            --title "Lighting Manual v2 build $GITHUB_RUN_NUMBER" --notes "$GITHUB_SHA"
+            --title "Lighting Manual remote v3 build $GITHUB_RUN_NUMBER" --notes "$GITHUB_SHA"

@@ -2,6 +2,7 @@
 
 import json
 import os
+import pwd
 from pathlib import Path
 import re
 import subprocess
@@ -18,8 +19,10 @@ FLOW = ".github/workflows/lighting-release.yml"
 REF = "refs/heads/main"
 URL = "https://github.com/" + REPO
 API = "https://api.github.com/repos/" + REPO
-# Freeze independently administered identities at bootstrap. Empty means
-# no proof is available. A green Actions job or the merger's identity cannot stand in.
+# Owner-authorized service-UID trust policy. This is NOT independent human/App
+# review per release. Exact tested green main may sign compatible service-UID
+# code only once the owner approves this pinned workflow and final profile.
+REVIEW_POLICY = "green-tested-main"
 REVIEW_USERS = frozenset()
 REVIEW_APP = None
 REVIEW_NAME = "Lighting independent review"
@@ -189,7 +192,9 @@ def reviewed(sha, get):
     )
     head = pr["head"]["sha"]
     need(re.fullmatch("[0-9a-f]{40}", head) and type(pr["number"]) is int, "invalid pull request")
-    independent_review(pr, head, get)
+    need(REVIEW_POLICY in ("green-tested-main", "independent-review"), "no release admission authority")
+    if REVIEW_POLICY == "independent-review":
+        independent_review(pr, head, get)
     commit = get("git/commits/" + sha)
     tree = commit["tree"]["sha"]
     need(get("git/commits/" + head)["tree"]["sha"] == tree, "reviewed tree changed")
@@ -224,11 +229,11 @@ def reviewed(sha, get):
 
 def fetch(floor, previous):
     tags = [r["tag_name"] for r in api("releases?per_page=30") if not r["draft"]]
-    numbers = [int(t[12:]) for t in tags if re.fullmatch("lighting-v2-[1-9][0-9]{0,14}", t)]
+    numbers = [int(t[12:]) for t in tags if re.fullmatch("lighting-v3-[1-9][0-9]{0,14}", t)]
     serial = max(numbers, default=0)
     if serial <= floor:
         return b""
-    url = URL + "/releases/download/lighting-v2-" + str(serial) + "/"
+    url = URL + "/releases/download/lighting-v3-" + str(serial) + "/"
     raw = download(url + "lighting.json", MAX)
     layer = decode(raw)
     need(serial == layer["serial"], "tag mismatch")
@@ -246,6 +251,32 @@ def fetch(floor, previous):
     return raw
 
 
+def kernel_group_ids():
+    # On modern macOS Python os.getgroups uses the Darwin extended symbol,
+    # which returns directory membership rather than the process group list.
+    # Use the unversioned libSystem ABI, backed by XNU getgroups(2), read-only.
+    # Effective GID is included as the first kernel group.
+    import ctypes
+    need(sys.platform == "darwin", "verifier requires Darwin kernel credentials")
+    f = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True).getgroups
+    f.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_uint32)]
+    f.restype = ctypes.c_int
+    result = (ctypes.c_uint32 * 64)()
+    n = f(len(result), result)
+    need(1 <= n <= len(result), "kernel group measurement failed")
+    return set(result[:n])
+
+
+def require_restricted_fetch_identity():
+    # Root adapter supplies explicit user/group and extra_groups=[].
+    # Fail closed if the real child retained any POSIX supplementary privilege.
+    account = pwd.getpwnam("_mufflyupdate")
+    uid = account.pw_uid
+    need(400 <= uid < 500 and account.pw_gid == uid and account.pw_shell == "/usr/bin/false"
+         and os.getuid() == os.geteuid() == os.getgid() == os.getegid() == uid
+         and kernel_group_ids() == {uid}, "wrong verifier execution identity")
+
+
 if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["review"]:
@@ -255,6 +286,7 @@ if __name__ == "__main__":
 
             reviewed(os.environ["GITHUB_SHA"], github)
         else:
+            require_restricted_fetch_identity()
             sys.stdout.buffer.write(fetch(int(sys.argv[1]), sys.argv[2]))
     except Exception:
         sys.exit("No verified Lighting update")

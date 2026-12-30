@@ -91,7 +91,7 @@ async function fixture(t, phase = "open", edit = () => {}) {
     const path = join(root, trial);
     mkdirSync(path, { recursive: true });
     const keys =
-      "actions.js authorize.js botan.js checkpoints.js code.js files.js inspect.js local-route.js matter.js observations.js operator.js package.json pairing.js pnpm-lock.yaml run.js schedule.js scheduler.js serve.js transport.js";
+      "actions.js authorize.js botan.js checkpoints.js code.js files.js inspect.js known-key.js local-route.js matter.js observations.js operator.js package.json pairing.js pnpm-lock.yaml run.js schedule.js scheduler.js serve.js transport.js";
     for (const k of keys.split(" ")) copyFileSync(join(runtime, k), join(path, k));
     symlinkSync(join(runtime, "node_modules"), join(path, "node_modules"));
   }

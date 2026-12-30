@@ -479,6 +479,19 @@ class Upgrade(unittest.TestCase):
         self.assertEqual(self.state()["high"], 4)
         self.assertEqual(mode.read_bytes(), b"approved fixture")
 
+    @unittest.skipUnless(sys.platform=="darwin","Darwin link modes")
+    def test_staged_links_readable_under_umask_077(self):
+        old=os.umask(0o077)
+        try:
+            target=self.pub.stage(decode(self.raw))
+            self.pub.select(target)
+        finally:os.umask(old)
+        import stat
+        for path in (self.root/"app",self.root/target/"node_modules",self.root/target/".local"):
+            self.assertEqual(stat.S_IMODE(path.lstat().st_mode),0o550)
+            self.assertEqual(path.lstat().st_gid,os.getegid())
+        self.assertEqual(os.readlink(self.root/"app"),target)
+        self.assertEqual(os.readlink(self.root/target/"node_modules"),str(self.root/"runtime/node_modules"))
     def test_staging_rejects_host_schema_drift_and_unsafe_orphans(self):
         (self.runtime / "actions.js").write_text("changed schema")
         with self.assertRaises(ValueError):
@@ -583,6 +596,7 @@ class Provenance(unittest.TestCase):
             with self.assertRaises(ValueError):
                 certificate({**c, k: "wrong"}, layer)
 
+    @patch("verify.REVIEW_POLICY", "independent-review")
     def test_no_trust_by_default_or_self_approval(self):
         layer = decode(build(SRC, SHA, 3, 21))
         with (
@@ -600,6 +614,7 @@ class Provenance(unittest.TestCase):
         ):
             evidence(layer, 1, BASE, data.__getitem__)
 
+    @patch("verify.REVIEW_POLICY", "independent-review")
     @patch("verify.REVIEW_APP", 333)
     @patch("verify.REVIEW_USERS", frozenset())
     def test_exact_app_check_without_personal_review(self):
@@ -626,6 +641,7 @@ class Provenance(unittest.TestCase):
         with self.assertRaises(ValueError):
             evidence(layer, 1, BASE, data.__getitem__)
 
+    @patch("verify.REVIEW_POLICY", "independent-review")
     @patch("verify.REVIEW_USERS", {222})
     @patch("verify.REVIEW_APP", None)
     def test_no_approval_rejected_ci_or_changed_merge(self):
@@ -646,9 +662,45 @@ class Provenance(unittest.TestCase):
             with self.assertRaises(ValueError):
                 evidence(layer, 1, BASE, f.__getitem__)
 
+    @patch("verify.REVIEW_POLICY", "green-tested-main")
+    def test_green_main_uses_no_fabricated_or_manual_review(self):
+        layer = decode(build(SRC, SHA, 3, 21))
+        data = facts()
+        data.pop("pulls/8/reviews?per_page=100")
+        evidence(layer, 1, BASE, data.__getitem__)
+        for mutate in [
+            lambda x: x["actions/runs/21"].update(conclusion="failure"),
+            lambda x: x["actions/runs/21"].update(head_sha=HEAD),
+            lambda x: x["git/commits/" + HEAD].update(tree=dict(sha=SHA)),
+            lambda x: x["git/commits/" + MERGE].update(parents=[{"sha": HEAD}, {"sha": BASE}]),
+            lambda x: x["actions/runs/7/jobs"]["jobs"][0].update(conclusion="skipped"),
+            lambda x: x[f"compare/{SHA}...main?per_page=1"].update(status="behind"),
+        ]:
+            f = facts()
+            mutate(f)
+            with self.assertRaises(ValueError):
+                evidence(layer, 1, BASE, f.__getitem__)
+        with patch("verify.REVIEW_POLICY", "deny"), self.assertRaises(ValueError):
+            evidence(layer, 1, BASE, data.__getitem__)
+
+    def test_verifier_fetch_checks_actual_dropped_supplementary_groups(self):
+        import verify
+        from types import SimpleNamespace
+        from contextlib import ExitStack
+        account=SimpleNamespace(pw_uid=444,pw_gid=444,pw_shell="/usr/bin/false")
+        with ExitStack() as stack:
+            stack.enter_context(patch("verify.pwd.getpwnam",return_value=account))
+            for n in ("getuid","geteuid","getgid","getegid"):
+                stack.enter_context(patch("verify.os."+n,return_value=444))
+            with patch("verify.kernel_group_ids",return_value={444}):
+                verify.require_restricted_fetch_identity()
+            for bad in (set(),{80},{444,12},{445}):
+                with patch("verify.kernel_group_ids",return_value=bad), self.assertRaises(ValueError):
+                    verify.require_restricted_fetch_identity()
+
     def test_download_cannot_skip_attestation(self):
         with (
-            patch("verify.api", return_value=[dict(draft=False, tag_name="lighting-v2-3")]),
+            patch("verify.api", return_value=[dict(draft=False, tag_name="lighting-v3-3")]),
             patch("verify.download", side_effect=[build(SRC, SHA, 3, 21), b"unsigned"]),
             patch("verify.verify_signature", side_effect=ValueError("rejected")) as verifier,
         ):

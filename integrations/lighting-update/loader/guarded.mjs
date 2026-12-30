@@ -15,7 +15,7 @@ const blocked = Object.freeze({
 // Every worker starts closed. Once fenced, it can never reopen. On deferral or
 // commit the supervisor starts a fresh process, so queued streams cannot survive.
 export async function runGuarded(options, { read, runtime, selected }) {
-  const { device, allowed, dir, handoff, port, loopback } = options;
+  const { device, allowed, dir, handoff, port, loopback, relay = false } = options;
   const initial = read();
   const { privateDir, lease, replace } = await load(runtime, "files.js");
   const { listen } = await load(runtime, "transport.js");
@@ -115,7 +115,7 @@ export async function runGuarded(options, { read, runtime, selected }) {
       dir,
       port,
       loopback,
-      relay: false,
+      relay,
       allowed: (id) => admitted() && allowed(id),
       dispatch: (req) => work(() => scheduler.request(req)),
     });

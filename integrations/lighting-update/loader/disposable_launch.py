@@ -44,7 +44,7 @@ def check():
     with tempfile.TemporaryDirectory(prefix="manual-loader-") as scratch:
         root = Path(scratch).resolve()
         (root / "data").mkdir(mode=0o700)
-        abi = "macos-arm64/node24.22.3/manual-v2"
+        abi = "macos-arm64/node24.22.3/manual-remote-v3"
         grant = dict(
             abi=abi,
             manager="d860c94061abe0bb23fa24b8d0f091547415d8ba0b1e48945045345d143dee49",
@@ -52,7 +52,7 @@ def check():
             mode="enabled",
             job=hashlib.sha256(b"fixture job").hexdigest(),
             target="runtime",
-            pin="5e1d7cb3ada419faa45a4b83aededc37b782b76bf6cbfe5fb931e66ea6c37b54",
+            pin="77c3f64809664b72fe7c84bea955a5da67e9bd613b1c2d5f97371834184fb9e6",
             epoch=secrets.token_hex(16),
             nonce=secrets.token_hex(16),
             until=int(time.time() * 1000) + 45000,

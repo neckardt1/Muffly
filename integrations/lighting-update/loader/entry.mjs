@@ -28,7 +28,6 @@ export async function run(options) {
     options.dir === join(STATE, "lighting") &&
       options.handoff === options.dir &&
       options.loopback === false &&
-      !options.relay &&
       options.port === 47581 &&
       options.device.mode === "matter",
   );
@@ -41,6 +40,7 @@ export async function run(options) {
   if (options.pairing) {
     check(
       mode === "locked" &&
+        !options.relay &&
         options.lan &&
         process.argv.length === 4 &&
         process.argv[2] === "enroll" &&
@@ -53,16 +53,17 @@ export async function run(options) {
   }
   check(
     !options.lan &&
+      options.relay === true &&
       !options.ttl &&
       (mode === "enabled"
         ? process.argv.length === 2
-        : process.argv.length === 3 && process.argv[2] === "serve"),
+        : process.argv.length === 4 && process.argv[2] === "serve" && process.argv[3] === "--relay"),
   );
   const read = authority({ owner: 0, admin: ADMIN, job: JOB, entry, spec, mode });
   const receipt = read();
   // Choose under the publisher's separate live POSIX lock. A stale pending
   // journal alone is never enough to import a candidate on boot.
-  const target = execFileSync("/usr/bin/python3", ["-ISB", join(ADMIN, "selector.py")], {
+  const target = execFileSync(join(ADMIN,"python","bin","python3.9"), ["-ISB", join(ADMIN, "selector.py")], {
     cwd: ADMIN,
     env: { PATH: "/usr/bin:/bin" },
     timeout: 4000,
