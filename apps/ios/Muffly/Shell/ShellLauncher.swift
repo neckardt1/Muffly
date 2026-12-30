@@ -31,6 +31,8 @@ struct AppBadge: View {
 }
 
 struct ShellLauncher: View {
+    let owner: UUID?
+    @State private var showLab = false
     let catalog: ShellCatalog
     let now: Date
     let failed: Bool
@@ -42,7 +44,7 @@ struct ShellLauncher: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 20) {
-                if !catalog.primary.isEmpty { tiles(catalog.primary) }
+                tiles(catalog.primary, includeLab: true)
                 if !catalog.more.isEmpty {
                     Text("More").font(.headline).accessibilityAddTraits(.isHeader)
                     tiles(catalog.more)
@@ -77,11 +79,14 @@ struct ShellLauncher: View {
         }
         .onAppear { Task { await refresh() } }
         .refreshable { await refresh() }
+        .fullScreenCover(isPresented: $showLab) {
+            PrototypeLab(journal: PilotJournal(owner: owner)).id(owner)
+        }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
     }
 
-    private func tiles(_ apps: [ShellCatalog.Entry]) -> some View {
+    private func tiles(_ apps: [ShellCatalog.Entry], includeLab: Bool = false) -> some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 100))], spacing: 22) {
             ForEach(apps) { app in
                 Button {
@@ -105,6 +110,18 @@ struct ShellLauncher: View {
                     }
                 }
                 .buttonStyle(.plain)
+            }
+            if includeLab {
+                Button { showLab = true } label: {
+                    VStack {
+                        Image(systemName: "testtube.2")
+                            .font(.system(size: 28, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 56, height: 56)
+                            .background(.indigo.gradient, in: RoundedRectangle(cornerRadius: 14))
+                        Text("Prototype Lab").font(.subheadline).foregroundStyle(.primary)
+                    }
+                }.buttonStyle(.plain)
             }
         }
     }
