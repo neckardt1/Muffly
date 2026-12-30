@@ -7,24 +7,24 @@ export const CODE = "/Library/Application Support/MufflyLighting";
 export const ADMIN = CODE + "Updater";
 export const JOB = "/Library/LaunchDaemons/com.muffly.lighting.plist";
 export const STATE = "/private/var/db/muffly-lighting/controller";
-export const ABI = "macos-arm64/node24.22.3/manual-v2";
+export const ABI = "macos-arm64/node24.22.3/manual-remote-v3";
 export const MANAGER = "d860c94061abe0bb23fa24b8d0f091547415d8ba0b1e48945045345d143dee49";
-export const BASELINE = "5e1d7cb3ada419faa45a4b83aededc37b782b76bf6cbfe5fb931e66ea6c37b54";
+export const BASELINE = "77c3f64809664b72fe7c84bea955a5da67e9bd613b1c2d5f97371834184fb9e6";
 export const MODES = Object.freeze({
   locked: Object.freeze({
-    job: "bc08238afae31bb2ffdfe895813cf423500fb73b28d5ef74b085795d715b5971",
+    job: "56c575388244e2e008968de37baa985c7d1708bd2ae10b6ab5403bc52ecb93ab",
     entry: "serve.js",
-    pin: "c8fa38d19b88eb90c9ee70ce7437b7d7d9a4218a4cb61513ea70f3a66330d3da",
+    pin: "0deae63fda95ff085bb1dc2d9ca8528901be042cce4bc7785096819d089cc2f7",
   }),
   enabled: Object.freeze({
     job: "832dc36e81d0264d920cc3615bc06aba85660cf71c06f7824c8b6d901b357ccf",
     entry: "controlled.mjs",
-    pin: "7dd89bab9aa0b720448885c56722d4896c2c246dfe7473288f35173f22ef414d",
+    pin: "2c34c195cdf57fb896400dcc3277250f9c1b9ae0e42438b3eb941cd399c43f43",
   }),
 });
-const FIXED = "9964b18119c4671c1e9016c2c78c22f30d76b9b46cfec19372f028b2bad715f8";
+const FIXED = "f8c8b24a51ab0eb93e0b748eb5d93671d71f82d2112bd5a136782a1937d782ed";
 const FILES = (
-  "actions.js authorize.js botan.js checkpoints.js code.js files.js inspect.js local-route.js " +
+  "actions.js authorize.js botan.js checkpoints.js code.js files.js inspect.js known-key.js local-route.js " +
   "matter.js observations.js operator.js package.json pairing.js pnpm-lock.yaml run.js schedule.js " +
   "scheduler.js serve.js transport.js"
 ).split(" ");

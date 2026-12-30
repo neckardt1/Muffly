@@ -19,7 +19,8 @@ const require = createRequire(join(process.argv[4], "package.json"));
 const { Endpoint, EndpointAddr, EndpointTicket, RelayMode, SecretKey } = require("@number0/iroh");
 const address = EndpointTicket.fromString(endpoint.ticket).endpointAddr();
 const pin = address.id().toString();
-check(!address.relayUrl() && pin === endpoint.endpointId);
+// A temporary N0 outage must not prevent local rollback or service availability.
+check(pin === endpoint.endpointId);
 const key = SecretKey.fromBytes(Buffer.from(load("identity.json"), "hex"));
 check(key.public().toString() === pin);
 const builder = Endpoint.builder();

@@ -17,7 +17,7 @@ CODE = Path("/Library/Application Support/MufflyLighting")
 ADMIN = CODE.parent / "MufflyLightingUpdater"
 JOB = Path("/Library/LaunchDaemons/com.muffly.lighting.plist")
 CONTROL = Path("/private/var/db/muffly-lighting")
-BASELINE = "5e1d7cb3ada419faa45a4b83aededc37b782b76bf6cbfe5fb931e66ea6c37b54"
+BASELINE = "77c3f64809664b72fe7c84bea955a5da67e9bd613b1c2d5f97371834184fb9e6"
 
 
 @dataclass(frozen=True)

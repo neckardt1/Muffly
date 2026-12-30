@@ -27,6 +27,18 @@ def sync_dir(directory):
         os.close(fd)
 
 
+def seal_link(path, gid):
+    """Fixed link only; Darwin readlink requires group readability."""
+    before = os.readlink(path)
+    os.lchown(path, os.geteuid(), gid)
+    if sys.platform == "darwin":
+        os.lchmod(path, 0o550)
+    st = path.lstat()
+    need(stat.S_ISLNK(st.st_mode) and st.st_uid == os.geteuid()
+         and st.st_gid == gid and os.readlink(path) == before
+         and (sys.platform != "darwin" or stat.S_IMODE(st.st_mode) == 0o550),
+         "unsafe dependency link")
+
 def write(directory, name, data, gid, mode):
     fd, tmp = tempfile.mkstemp(dir=directory)
     try:
@@ -73,6 +85,7 @@ class Publisher:
         pointer = self.code / ".select"
         pointer.unlink(missing_ok=True)
         pointer.symlink_to(target)
+        seal_link(pointer, self.gid)
         os.replace(pointer, self.code / "app")
         sync_dir(self.code)
 
@@ -95,6 +108,7 @@ class Publisher:
                 write(staging, key, layer["files"][key].encode(), self.gid, 0o440)
             for key in ("node_modules", ".local"):
                 (staging / key).symlink_to(base / key)
+                seal_link(staging / key, self.gid)
             os.chown(staging, os.geteuid(), self.gid)
             os.chmod(staging, 0o750)
             sync_dir(staging)
@@ -121,7 +135,12 @@ class Publisher:
                         "orphan bytes",
                     )
                 for key in ("node_modules", ".local"):
-                    need(os.readlink(prior / key) == str(base / key), "orphan links")
+                    link = prior / key
+                    st = link.lstat()
+                    need(stat.S_ISLNK(st.st_mode) and st.st_uid == os.geteuid()
+                         and st.st_gid == self.gid and os.readlink(link) == str(base / key)
+                         and (sys.platform != "darwin" or stat.S_IMODE(st.st_mode) == 0o550),
+                         "orphan links")
                 return "versions/" + name
             staging.rename(parent / name)
             os.chmod(parent / name, 0o550)
