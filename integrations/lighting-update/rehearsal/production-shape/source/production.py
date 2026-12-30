@@ -42,7 +42,8 @@ def measure_tree(root):
         st = p.lstat()
         need(st.st_uid == 0, "unexpected file owner")
         if stat.S_ISLNK(st.st_mode):
-            need(not os.path.isabs(os.readlink(p)) and root in p.resolve(strict=True).parents, "unsafe link")
+            need(stat.S_IMODE(st.st_mode) in (0o550,0o555) and
+                 not os.path.isabs(os.readlink(p)) and root in p.resolve(strict=True).parents, "unsafe link")
             value = "->" + os.readlink(p)
         elif stat.S_ISDIR(st.st_mode):
             need(not st.st_mode & 0o022, "writable directory")
@@ -208,8 +209,9 @@ class RootHost:
              "unexpected selected runtime inputs")
         for key in ("node_modules", ".local"):
             link = root / key
-            need(link.is_symlink() and link.lstat().st_uid == 0
-                 and os.readlink(link) == str(ADMIN / "runtime" / key), "unsafe selected dependency link")
+            info = link.lstat()
+            need(stat.S_ISLNK(info.st_mode) and info.st_uid == 0 and info.st_gid == self.uid
+                 and stat.S_IMODE(info.st_mode) == 0o550 and os.readlink(link) == str(ADMIN / "runtime" / key), "unsafe selected dependency link")
         name = target.removeprefix("versions/")
         value = sealed(ADMIN / ("pin-" + name), 128, 0o400).decode()
         need(re.fullmatch("[0-9a-f]{64}", value), "no verified release pin")

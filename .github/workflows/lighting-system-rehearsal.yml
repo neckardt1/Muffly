@@ -47,7 +47,7 @@ jobs:
           set -euo pipefail
           fixture="$GITHUB_WORKSPACE/integrations/lighting-update/rehearsal"
           DRIVER="$fixture/root_driver_ci.py"
-          DRIVER_SHA=6a769a7caed92212ae0c3d05fab451f7df09702e92eafcce9ba132d2b42ae32e
+          DRIVER_SHA=b464fdbd6055925af1008c6f0f3fddff512ee591261751721b458e5529256587
           PACKET="$RUNNER_TEMP/FixturePacket.tar"
           PACKET_SHA="$(cat "$RUNNER_TEMP/packet-pin")"
           # SHA on generated packet is transit integrity, not an independent
