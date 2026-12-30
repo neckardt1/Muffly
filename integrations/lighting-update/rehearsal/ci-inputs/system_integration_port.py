@@ -146,6 +146,14 @@ def classify(raw,returncode):
     return int(ids[0])
 
 
+def process_context(raw,uid,argv):
+    # Match the complete UID plus complete fixed argv, allowing only normal
+    # column separator and trailing whitespace. No prefix or partial match.
+    expected=" ".join(argv).encode()
+    return re.fullmatch(rb"[ \t]*"+str(uid).encode()+rb"[ \t]+"+
+                        re.escape(expected)+rb"[ \t]*(?:\r?\n)?",raw) is not None
+
+
 class SystemPort:
     """Actual launchd and separate-user probes; fixture-only Operator protocol."""
     def __init__(self,root,label,approval,fixed,change,verified_pins):
@@ -209,15 +217,51 @@ class SystemPort:
         result=command("/bin/launchctl","print",self.target)
         return result,classify(result.stdout,result.returncode)
 
+    def _process(self,pid):
+        return command("/bin/ps","-ww","-p",str(pid),"-o","uid=,command=")
+
     def _same_process(self,pid):
-        result=command("/bin/ps","-ww","-p",str(pid),"-o","uid=,command=")
-        expected=str(self.uid)+" "+" ".join(self.argv)
-        return result.returncode==0 and result.stdout.decode().strip()==expected
+        result=self._process(pid)
+        return result.returncode==0 and process_context(result.stdout,self.uid,self.argv)
+
+    def _raced(self,pid,proc):
+        _,current=self._loaded()
+        return current!=pid or (proc.returncode==1 and not proc.stdout.strip())
+
+    def diagnostic(self,reason,proc=None):
+        # Disposable synthetic data only. Never print argv of a different
+        # UID, inherited environment, full output, or arbitrary filesystem.
+        print("Synthetic launchd diagnostic:",reason,flush=True)
+        if proc is not None:
+            row=re.match(rb"[ \t]*(\d+)[ \t]+",proc.stdout)
+            print("ps return",proc.returncode,"observed uid",
+                  int(row[1]) if row else "none",flush=True)
+            if row and int(row[1])==self.uid:
+                line=proc.stdout[:512].decode(errors="replace")
+                print("Synthetic argv:", "".join(c if c.isprintable() else " " for c in line),flush=True)
+        fd=None
+        try:
+            fd=os.open(self.root/"worker.stderr",os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+            st=os.fstat(fd)
+            require(stat.S_ISREG(st.st_mode) and st.st_uid==0 and st.st_nlink==1,"unknown synthetic log")
+            os.lseek(fd,max(0,st.st_size-4096),os.SEEK_SET)
+            raw=os.read(fd,4096).decode(errors="replace")
+            for line in raw.splitlines()[-12:]:
+                line=re.sub(r"[A-Fa-f0-9]{32,}","[synthetic id]",line)
+                print("Synthetic stderr:","".join(c if c.isprintable() else " " for c in line)[:240],flush=True)
+        except (OSError,RuntimeError):
+            print("Synthetic stderr unavailable",flush=True)
+        finally:
+            if fd is not None:os.close(fd)
 
     def pid(self):
         _,pid=self._loaded()
         if pid:
-            require(self._same_process(pid),"fixture launchd PID belongs to another process")
+            proc=self._process(pid)
+            if not (proc.returncode==0 and process_context(proc.stdout,self.uid,self.argv)):
+                if self._raced(pid,proc):return 0
+                self.diagnostic("stable unverified worker",proc)
+                raise RuntimeError("stable fixture launchd PID belongs to another process")
             self.processes.add(pid)
         return pid
 
@@ -304,18 +348,27 @@ class SystemPort:
                 write(self.admin/"admission.json",b'{"phase":"stop"}',self.uid,0o640)
 
     def unload(self):
-        result,n=self._loaded()
-        if n is None:return
-        if n:
-            require(self._same_process(n),"fixture PID unverified")
-            self.processes.add(n)
+        for _ in range(8):
+            result,n=self._loaded()
+            if n is None:return
+            if n:
+                proc=self._process(n)
+                if not (proc.returncode==0 and process_context(proc.stdout,self.uid,self.argv)):
+                    if self._raced(n,proc):
+                        time.sleep(.1)
+                        continue
+                    self.diagnostic("stable unverified stop worker",proc)
+                    raise RuntimeError("stable fixture PID unverified")
+                self.processes.add(n)
+            else:
+                text=result.stdout
+                require(str(self.job).encode() in text and str(self.node).encode() in text and
+                        b"_mufflyrehearsal" in text,"unidentified fixture job in backoff")
+            require(command("/bin/launchctl","bootout",self.target).returncode==0 or
+                    self._loaded()[1] is None,"fixture bootout failed")
+            break
         else:
-            # Only the exact test label/path/program may be booted out in backoff.
-            text=result.stdout
-            require(str(self.job).encode() in text and str(self.node).encode() in text and
-                    b"_mufflyrehearsal" in text,"unidentified fixture job in backoff")
-        require(command("/bin/launchctl","bootout",self.target).returncode==0 or
-                self._loaded()[1] is None,"fixture bootout failed")
+            raise RuntimeError("fixture PID did not stabilize")
         deadline=time.monotonic()+25
         while time.monotonic()<deadline:
             if self.stopped():return

@@ -10,6 +10,15 @@ def assemble(src,node,out):
     rpins=json.loads((HERE/'ci-inputs/runtime-pins.json').read_bytes())
     files={n:(HERE/'ci-inputs'/n).read_bytes() for n in pins}
     assert all(digest(b)==pins[n] for n,b in files.items())
+    shape=HERE/'production-shape'
+    shape_pins=json.loads((shape/'source-pins.json').read_bytes())
+    extra={'production_shape.py':(shape/'production_shape.py').read_bytes(),
+           'production-shape-pins.json':(shape/'source-pins.json').read_bytes()}
+    extra.update({'prodshape_'+n:(shape/'source'/n).read_bytes() for n in shape_pins})
+    assert all(digest(extra['prodshape_'+n])==pin for n,pin in shape_pins.items())
+    assert not (files.keys() & extra.keys())
+    files.update(extra)
+
     assert all(digest((src/n).read_bytes())==pin for n,pin in rpins.items())
     assert digest(node.read_bytes())=='ba7073582822078d8c90bca3facacc46690bc5366fab4b815aeef9148cd6e854'
     assert (src/'node_modules').is_dir()
