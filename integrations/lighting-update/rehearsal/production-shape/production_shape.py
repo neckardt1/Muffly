@@ -1,7 +1,7 @@
 """Test-only production-shaped adapter. No standalone entrypoint or real installer."""
 import hashlib, json, os, pathlib, plistlib, re, select, shutil, stat, subprocess, sys, time
 P=pathlib.Path
-SOURCE_PINS = {"authority.mjs":"a071b6d14ee59b98e5c07eb015da535217696ee8a06fc7a292195eceabd5987e","checkpoint.mjs":"60fbddd0c15da209768e7b06ba7d5c22bd687c3526c6182bebdc5a4ad083099a","entry.mjs":"806e4cc4d91a22495d5431e1fb439d022ee2b59845c65b5316e36ec90c183123","gate.py":"7d93281168582b6d37d9dc73a3e43be7c9e9b8f88a6f27ea14590752c408b94d","guarded.mjs":"066914ac780c5bedce956df5f9523ccd70dc0410f2d73b2994fb9c645b5b3fc6","host_manager.py":"1839f5d01bc1f82403fd209fac01ffc498908ea4e1254b396b4b73cdf5c2f8ef","host_probe.mjs":"bcc416fa1f96f193c86764335f0dc7b1b795bb0da9ca90c9df8f4760ab2bdcfb","installed.py":"18d42c2e366d7fd44df3c7110efadbf7d0dd5cc8d7e1b4aac04d3cacf0e03d6a","manager.py":"85a5031789e07af4e14df77f71cc79c4f52d1b0e5f24e9c5a540b93083e5f0d7","production.py":"ece84fc75c2ed9ecb86bdd88e3a6a0d6defe17e0c7599cc3729af30c41ba0a90","release.py":"2dc4988ad50155f98fa9259b153439b695d655d4b6903a6ef5a46d824300e241","remote-consent-check.mjs":"9332938db96ecae109fe47f8cfccc83974d17c94e61e5193d6c2bfa7a7db6e0f","selector.py":"47988a4b1f6da4b568e68cdc314318156a8890ab1d96dbb38dcf2af253e89de5","supervisor.py":"023046668113beae1254d695fd8fb78894e24f6fec35527d78eded5aedb8b113","supervisor_job.py":"ac2df34906f3f58a9e4659544236a583f127cc6f2a38ea450028ed1329a804e9","update.py":"dace8afe9e5d48ce995be947e0927297984fefe741703b8e7a36d1dcd8d3ba51"}
+SOURCE_PINS = {"authority.mjs":"a071b6d14ee59b98e5c07eb015da535217696ee8a06fc7a292195eceabd5987e","checkpoint.mjs":"60fbddd0c15da209768e7b06ba7d5c22bd687c3526c6182bebdc5a4ad083099a","entry.mjs":"806e4cc4d91a22495d5431e1fb439d022ee2b59845c65b5316e36ec90c183123","gate.py":"7d93281168582b6d37d9dc73a3e43be7c9e9b8f88a6f27ea14590752c408b94d","guarded.mjs":"066914ac780c5bedce956df5f9523ccd70dc0410f2d73b2994fb9c645b5b3fc6","host_manager.py":"1839f5d01bc1f82403fd209fac01ffc498908ea4e1254b396b4b73cdf5c2f8ef","host_probe.mjs":"bcc416fa1f96f193c86764335f0dc7b1b795bb0da9ca90c9df8f4760ab2bdcfb","installed.py":"18d42c2e366d7fd44df3c7110efadbf7d0dd5cc8d7e1b4aac04d3cacf0e03d6a","manager.py":"85a5031789e07af4e14df77f71cc79c4f52d1b0e5f24e9c5a540b93083e5f0d7","production.py":"8b0c4f15ea3c3b526b46eec46ced587d6cc1c97c1a449abe8adf2a8516feb5cd","release.py":"2dc4988ad50155f98fa9259b153439b695d655d4b6903a6ef5a46d824300e241","remote-consent-check.mjs":"9332938db96ecae109fe47f8cfccc83974d17c94e61e5193d6c2bfa7a7db6e0f","selector.py":"47988a4b1f6da4b568e68cdc314318156a8890ab1d96dbb38dcf2af253e89de5","supervisor.py":"023046668113beae1254d695fd8fb78894e24f6fec35527d78eded5aedb8b113","supervisor_job.py":"ac2df34906f3f58a9e4659544236a583f127cc6f2a38ea450028ed1329a804e9","update.py":"db5125e57bc7ea05c3282d8b50ed1899d9ab86dc9869c2739d064c60290238e3"}
 def need(v,m):
     if not v: raise RuntimeError(m)
 def digest(b):return hashlib.sha256(b).hexdigest()
@@ -10,6 +10,13 @@ def put(p,b,gid=0,mode=0o440):
     p.write_bytes(b if isinstance(b,bytes) else b.encode());os.chown(p,0,gid);p.chmod(mode)
 def folder(p,gid=0,mode=0o750):
     p.mkdir();os.chown(p,0,gid);p.chmod(mode)
+    st=p.lstat();need(stat.S_ISDIR(st.st_mode) and (st.st_uid,st.st_gid,stat.S_IMODE(st.st_mode))==(0,gid,mode),"fixture directory seal failed")
+def seal_link(path,gid,mode=0o550):
+    target=os.readlink(path)
+    os.lchown(path,0,gid);os.lchmod(path,mode)
+    st=path.lstat()
+    need(stat.S_ISLNK(st.st_mode) and (st.st_uid,st.st_gid,stat.S_IMODE(st.st_mode))==(0,gid,mode)
+         and os.readlink(path)==target,"fixture link seal failed")
 def checked_sub(s,old,new):
     need(old in s,"production source no longer matches mapped fixture");return s.replace(old,new)
 def until(fn,timeout=50):
@@ -154,7 +161,7 @@ def seal_fixture_python(root,source,dest,expected):
     for p in [dest,*dest.rglob("*")]:
         st=p.lstat()
         if stat.S_ISLNK(st.st_mode):
-            os.lchown(p,0,0)
+            seal_link(p,0,0o555)
             need(dest in p.resolve(strict=True).parents,"copied Python link escaped")
         else:
             need(stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode),"unexpected copied Python type")
@@ -213,7 +220,7 @@ def rehearse(root, runtime_source, node_source, source, uid, vm_gate, python_sou
     python_home=admin/"python"
     python_pin=seal_fixture_python(root,python_source,python_home,python_inventory)
     python=python_home/"bin/python3.9"
-    folder(code/"app",uid);folder(code/"bin",uid);folder(admin/"versions",uid)
+    folder(code/"app",uid);folder(code/"bin",uid);folder(admin/"versions",uid,0o550)
     folder(state,uid);os.chown(state,uid,uid);state.chmod(0o700)
     data=state/"lighting";folder(data,uid);os.chown(data,uid,uid);data.chmod(0o700)
     runtime=admin/"runtime";shutil.copytree(runtime_source,runtime,symlinks=True)
@@ -224,12 +231,16 @@ def rehearse(root, runtime_source, node_source, source, uid, vm_gate, python_sou
     for p in [runtime,*runtime.rglob("*")]:
         if not p.is_symlink():
             os.chown(p,0,uid);p.chmod(0o550 if p.is_dir() or p.parent==runtime/".local" else 0o440)
-        else:need(runtime.resolve() in p.resolve(strict=True).parents,"unsafe runtime link")
+        else:
+            need(runtime.resolve() in p.resolve(strict=True).parents,"unsafe runtime link")
+            seal_link(p,uid)
     shutil.copytree(runtime,code/"app",symlinks=True,dirs_exist_ok=True)
     for p in [code/"app",*(code/"app").rglob("*")]:
         if not p.is_symlink():
             os.chown(p,0,uid);p.chmod(0o550 if p.is_dir() or p.parent==code/"app/.local" else 0o440)
-        else:need(code/"app" in p.resolve(strict=True).parents,"unsafe CODE app link")
+        else:
+            need(code/"app" in p.resolve(strict=True).parents,"unsafe CODE app link")
+            seal_link(p,uid)
     shutil.copyfile(node_source,code/"bin/node");os.chown(code/"bin/node",0,uid);(code/"bin/node").chmod(0o550)
     ident=root.name.rsplit("-",1)[1];label="local.muffly.prodshape."+ident;sup=label+".supervisor"
     job=jobs/(label+".plist");sj=jobs/(sup+".plist")
@@ -427,6 +438,7 @@ process.stdout.write(JSON.stringify(report));
     from supervisor import Supervisor
     put(code/"REVISION",BASE+"\n",uid)
     (admin/"app").symlink_to("runtime")
+    seal_link(admin/"app",uid)
     for n,mode in (("generation.lock",0o600),("update.lock",0o600),("trial.lock",0o640)):put(admin/n,b"",uid,mode)
     put(admin/"release-state.json",canonical(initial()),uid,0o640);put(admin/"admission.json",b'{"phase":"stop"}',uid,0o640)
     bp={"manager":control/"manage.py","entry":code/"app/run.js","authority":code/"app/authority.mjs","guarded":code/"app/guarded.mjs","checkpoint":code/"checkpoint.mjs","selector":admin/"selector.py"}

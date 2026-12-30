@@ -48,18 +48,24 @@ class CredentialFixture(unittest.TestCase):
     def test_actual_guard_call_path_with_fake_child_and_files(self):
         driver=self.driver; root=Path("/private/var/tmp/mock-credential-fixture"); python=root/"python/bin/python3.9"
         for result,accepted in [
-            ([445,445,445,445,[445],True,True],True),
-            ([445,445,445,445,[445,0],True,True],False),
-            ([445,445,445,445,[445],True,False],False),
-            ([445,445,445,445,[445],False,True],False),
+            ([445,445,445,445,[445],True,True,True,True],True),
+            ([445,445,445,445,[445,0],True,True,True,True],False),
+            ([445,445,445,445,[445],True,False,True,True],False),
+            ([445,445,445,445,[445],False,True,True,True],False),
+            ([445,445,445,445,[445],True,True,False,True],False),
+            ([445,445,445,445,[445],True,True,True,False],False),
         ]:
             fake=(0,json.dumps(result).encode())
             with patch.object(driver,"credential_dir",return_value=root/"credentials"), \
-                 patch.object(driver,"install") as install,patch.object(driver,"run_restricted_child",return_value=fake) as run:
+                 patch.object(driver,"install") as install,patch.object(Path,"symlink_to") as link, \
+                 patch.object(driver,"seal_link") as seal,patch.object(driver,"run_restricted_child",return_value=fake) as run:
                 if accepted:driver.verify_actual_child(445,root,python)
                 else:
                     with self.assertRaises(RuntimeError):driver.verify_actual_child(445,root,python)
                 self.assertEqual(install.call_count,2)
+                self.assertEqual(link.call_count,2)
+                seal.assert_any_call(root/"credentials"/"own-link",445)
+                seal.assert_any_call(root/"credentials"/"root-only-link",445,0o700)
                 install.assert_any_call(root/"credentials"/"own-group",b"fixture",445,0o440)
                 install.assert_any_call(root/"credentials"/"wheel-only",b"fixture",0,0o440)
                 self.assertEqual(run.call_args.args[0][0],str(python))
@@ -76,6 +82,22 @@ class CredentialFixture(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(root.stat().st_mode),0o750)
             finally:os.umask(prev)
 
+    @unittest.skipUnless(hasattr(os,"lchmod"),"Darwin symlink mode support required")
+    def test_real_link_mode_with_umask_and_nondereferencing(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);target=root/"target";target.write_bytes(b"fake")
+            target.chmod(0o640);link=root/"link"
+            prev=os.umask(0o077)
+            try:link.symlink_to("target")
+            finally:os.umask(prev)
+            self.assertEqual(stat.S_IMODE(link.lstat().st_mode),0o700)
+            os.lchmod(link,0)
+            with self.assertRaises(PermissionError):os.readlink(link)
+            os.lchmod(link,0o550)
+            self.assertEqual(os.readlink(link),"target")
+            self.assertEqual(stat.S_IMODE(link.lstat().st_mode),0o550)
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode),0o640)
+            self.assertEqual(target.read_bytes(),b"fake")
     def test_tracked_child_timeout_and_stale_identity(self):
         driver=self.driver
         for running in (True,False):
