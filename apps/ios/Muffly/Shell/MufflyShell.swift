@@ -930,7 +930,7 @@ struct MufflyShell: View {
     }
 
     private var picker: some View {
-        ShellLauncher(catalog: catalog, now: store.now, failed: store.failed, refresh: {
+        ShellLauncher(owner: account.userID, catalog: catalog, now: store.now, failed: store.failed, refresh: {
             await store.refresh(account)
         }, select: { link in
             PushDevice.shared.cancelPendingTap()
