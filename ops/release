@@ -1,0 +1,547 @@
+#!/usr/bin/python3 -B
+"""Author-run Muffly release. Internal delivery requires exact private host approval."""
+import argparse
+from datetime import datetime
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+import internal_beta as beta
+
+APP = "6851974214"
+GITHUB = "https://api.github.com/repos/neckardt1/Muffly/"
+APPLE = "https://api.appstoreconnect.apple.com/v1/"
+
+
+class Pending(Exception):
+    """Uncertain release state. Reconcile before doing more work."""
+
+
+def gate(test, reason):
+    if not test:
+        raise Pending(reason)
+
+
+def save(path, record):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w") as f:
+        json.dump(record, f, sort_keys=True)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, path)
+    fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def locked(path):
+    with path.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+@contextlib.contextmanager
+def lease():
+    # Same worktree lock as tests/lab. Never call the helper under its own lock.
+    try:
+        lab = json.loads(beta.capture("tests/lab", "info"))
+    except subprocess.CalledProcessError:
+        raise ValueError("Run tests/lab enter in your own worktree first") from None
+    gitdir = beta.capture("git", "rev-parse", "--absolute-git-dir").decode().strip()
+    home = Path.home() / "Library/Application Support/MufflyLab"
+    owner = hashlib.sha256(gitdir.encode()).hexdigest()
+    with locked(home / (owner + ".lock")):
+        beta.require(json.loads((Path(gitdir) / "muffly-lab").read_text()) == lab["id"]
+                     and Path(lab["tree"]) == Path.cwd()
+                     and Path(lab["build"]) == home / lab["id"] / "DerivedData",
+                     "Lab changed while waiting. Re-enter the original worktree.")
+        yield lab
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def get(url, headers=None):
+    request = urllib.request.Request(url, headers=headers or {})
+    with urllib.request.build_opener(NoRedirect).open(request, timeout=30) as response:
+        return json.load(response)
+
+
+def check_author(sha):
+    beta.capture("git", "fetch", "--no-tags", "--no-write-fetch-head", beta.REMOTE,
+                 "refs/heads/main", env=dict(beta.ENV, GIT_SSH_COMMAND="ssh -o BatchMode=yes"))
+    beta.check_main(sha)
+    head = beta.capture("git", "rev-parse", "HEAD").decode().strip()
+    beta.require(not beta.capture("git", "status", "--porcelain")
+                 and beta.capture("git", "rev-parse", "HEAD^{tree}") ==
+                 beta.capture("git", "rev-parse", sha + "^{tree}"),
+                 "Use the clean tested PR worktree. Its tree must match the exact merge.")
+    pulls = get(GITHUB + "commits/" + sha + "/pulls")
+    beta.require(any(p["merged_at"] and p["merge_commit_sha"] == sha and
+                     p["base"]["ref"] == "main" and p["head"]["sha"] == head for p in pulls),
+                 "This worktree HEAD is not the merged PR head")
+    checks = get(GITHUB + "commits/" + head + "/check-runs?filter=all&per_page=100")
+    jobs = [c for c in checks["check_runs"] if c["app"]["slug"] == "github-actions"
+            and c["name"] == "Typecheck, test, and build" and c["head_sha"] == head]
+    latest = max(jobs, key=lambda job: job["id"], default=None)
+    beta.require(len(checks["check_runs"]) == checks["total_count"] and latest
+                 and latest["status"] == "completed" and latest["conclusion"] == "success",
+                 "Latest PR validation has not passed or history is incomplete")
+    return head
+
+
+def auth(key_id):
+    beta.require(re.fullmatch("[A-Z0-9]{10,16}", key_id), "Invalid individual key ID")
+    key = Path.home() / ".appstoreconnect/private_keys" / ("ApiKey_" + key_id + ".p8")
+    for path, mode in ((key.parent, 0o700), (key, 0o600)):
+        beta.require(not path.is_symlink() and path.stat().st_uid == os.getuid()
+                     and path.stat().st_mode & 0o777 == mode, "Check local credential permissions")
+    return ["--api-key", key_id, "--api-issuer", "", "--api-key-subject", "user", "--p8-file-path", key]
+
+
+def reader(key_id):
+    proc = subprocess.run(["xcrun", "altool", "--generate-jwt", *auth(key_id)],
+                          capture_output=True, env=beta.ENV, timeout=30)
+    match = re.search(rb"eyJ[-_A-Za-z0-9]+\.[-_A-Za-z0-9]+\.[-_A-Za-z0-9]+", proc.stdout + proc.stderr)
+    gate(proc.returncode == 0 and match, "Individual key authentication failed")
+    headers = {"Authorization": "Bearer " + match.group().decode("ascii")}
+
+    def read(path, document=False, **query):
+        url = APPLE + path + "?" + urllib.parse.urlencode(query)
+        rows = []
+        while url:
+            gate(url.startswith(APPLE), "Unexpected Apple pagination URL")
+            page = get(url, headers)
+            if isinstance(page["data"], dict):
+                return page if document else page["data"]
+            rows.extend(page["data"])
+            url = page.get("links", {}).get("next")
+        return rows
+    return read
+
+
+def scope(read, group):
+    app = read("apps/" + APP, **{"fields[apps]": "bundleId"})
+    gate(app["id"] == APP and app["attributes"]["bundleId"] == beta.BUNDLE, "Wrong Apple app")
+    query = {"filter[app]": APP, "limit": 200}
+    groups = read("betaGroups", **query)
+    gate(len(groups) == 1 and groups[0]["id"] == group
+         and groups[0]["attributes"]["isInternalGroup"] is True
+         and groups[0]["attributes"]["hasAccessToAllBuilds"] is True,
+         "Expected exactly the approved automatic internal group")
+
+
+def floor(read, group):
+    scope(read, group)
+    product = read("apps/" + APP + "/ciProduct")
+    runs = read("ciProducts/" + product["id"] + "/buildRuns", limit=200)
+    uploads = read("apps/" + APP + "/buildUploads", limit=200)
+    builds = read("builds", **{"filter[app]": APP, "limit": 200})
+    gate(runs and uploads and builds, "Missing release history")
+    numbers = []
+    for row in runs:
+        a = row["attributes"]
+        gate(a["executionProgress"] == "COMPLETE", "Cloud is busy. Wait and resubmit this SHA.")
+        numbers.append(str(a["number"]))
+    for row in uploads:
+        a = row["attributes"]
+        gate(a["state"]["state"] in {"COMPLETE", "FAILED"}, "An Apple upload is unresolved")
+        numbers.append(a["cfBundleVersion"])
+    for row in builds:
+        a = row["attributes"]
+        gate(a["processingState"] in {"VALID", "INVALID", "FAILED"}, "Apple is processing a build")
+        numbers.append(a["version"])
+    return max(numbers, key=beta.version)
+
+
+def prepare(sha, number, config, folder, lab):
+    args = beta.parse([sha, "--export", "--exclusive", "--latest", number,
+                       "--profile", config["profile"], "--profile-name", config["profile_name"],
+                       "--certificate", config["certificate"], "--team", config["team"]])
+    export, receipt = beta.execute(args, lab=lab, assigned=number, evidence=folder)
+    opts = plistlib.loads((export / "ExportOptions.plist").read_bytes())
+    gate(opts["destination"] == "export" and opts["method"] == "app-store-connect"
+         and opts["testFlightInternalTestingOnly"] is True
+         and opts["manageAppVersionAndBuildNumber"] is False and opts["teamID"] == args.team,
+         "Xcode did not confirm internal-only export")
+    save(folder / "export.json", {k: opts[k] for k in beta.options(args) if k in opts})
+    ipa = folder / "Muffly.ipa"
+    temp = folder / "candidate.tmp"
+    shutil.copyfile(export / receipt["ipa"], temp)
+    temp.replace(ipa)
+    ipa.chmod(0o400)
+    return receipt["sha256"], receipt["marketingVersion"]
+
+
+# Source permission alone cannot authorize a send. No CLI/env override.
+LIVE_DELIVERY = True
+UNRESOLVED = {"attempted", "accepted", "processing", "awaiting-group"}
+POLL_COUNT = 12
+
+
+def enabled(config):
+    return LIVE_DELIVERY and config.get("delivery") == {
+        "app": APP, "group": config["group"], "audience": "INTERNAL_ONLY"}
+
+
+def artifact(ipa, state):
+    beta.require(ipa.is_file() and not ipa.is_symlink() and ipa.stat().st_mode & 0o777 == 0o400
+                 and ipa.stat().st_uid == os.getuid() and ipa.stat().st_nlink == 1,
+                 "Expected a private read-only IPA")
+    data = ipa.read_bytes()
+    gate(hashlib.sha256(data).hexdigest() == state["digest"], "IPA changed")
+    # Apple returns MD5 for the ASSET file. SHA-256 remains the local integrity check.
+    return dict(size=len(data), apple_md5=hashlib.md5(data).hexdigest())
+
+
+def send(ipa, config, state):
+    gate(enabled(config) and state["phase"] == "attempted", "Delivery disabled")
+    args = auth(config["key_id"])
+    gate(state["app"] == APP and state["group"] == config["group"] and
+         artifact(ipa, state)["apple_md5"] == state["apple_md5"], "Attempt scope or file mismatch")
+    try:
+        result = subprocess.run(["xcrun", "altool", "--upload-package", ipa, *args,
+                                 "--output-format", "json"], capture_output=True,
+                                env=beta.ENV, timeout=900)
+    except (OSError, subprocess.TimeoutExpired):
+        return {"outcome": "unknown"}
+    details = {"exit": result.returncode}
+    try:
+        body = json.loads(result.stdout)
+    except (ValueError, UnicodeError):
+        body = {}
+    if isinstance(body, dict):
+        for key in ("delivery-id", "deliveryId", "delivery-uuid", "upload-id"):
+            if re.fullmatch(r"[a-fA-F0-9-]{32,36}", str(body.get(key, ""))):
+                details["delivery"] = body[key].lower()
+                break
+    return details
+
+
+def matching_upload(read, state):
+    scope(read, state["group"])
+    matches = [u for u in read("apps/" + APP + "/buildUploads", limit=200)
+               if u["attributes"]["cfBundleVersion"] == state["build"]]
+    if not matches:
+        return None
+    gate(len(matches) == 1, "Multiple Apple uploads match. Stop for review.")
+    uid, a = matches[0]["id"], matches[0]["attributes"]
+    created = datetime.fromisoformat(a["createdDate"].replace("Z", "+00:00")).timestamp()
+    gate(a["platform"] == "IOS" and a["cfBundleShortVersionString"] == state["version"]
+         and -5 <= created - state["started"] <= 960 and state.get("upload_id", uid) == uid
+         and state.get("delivery", uid.lower()) == uid.lower(), "Apple upload identity mismatch")
+    return uid, a["state"]["state"]
+
+
+def verified_build(read, state, uid):
+    files = read("buildUploads/" + uid + "/buildUploadFiles", limit=200)
+    assets = [f["attributes"] for f in files if f["attributes"]["assetType"] == "ASSET"]
+    gate(len(assets) == 1 and assets[0]["fileSize"] == state["size"]
+         and assets[0]["fileName"] == "Muffly.ipa"
+         and assets[0]["assetDeliveryState"]["state"] == "COMPLETE"
+         and assets[0]["sourceFileChecksums"]["file"] ==
+         {"algorithm": "MD5", "hash": state["apple_md5"]}, "Apple asset mismatch or missing checksum")
+    upload = read("buildUploads/" + uid, include="build")
+    link = upload["relationships"]["build"]["data"]
+    if not link:
+        return None
+    bid = link["id"]
+    gate(upload["id"] == uid and link["type"] == "builds" and state.get("build_id", bid) == bid,
+         "Apple build link changed")
+    doc = read("builds/" + bid, document=True,
+               include="app,preReleaseVersion,buildBetaDetail,betaGroups,buildUpload")
+    build = doc["data"]
+    links = build["relationships"]
+    attrs = build["attributes"]
+    gate(build["id"] == bid and links["buildUpload"]["data"]["id"] == uid
+         and links["app"]["data"]["id"] == APP and attrs["version"] == state["build"],
+         "Apple build belongs to a different upload or app")
+    return doc
+
+
+def lookup(read, state, mark):
+    match = matching_upload(read, state)
+    if not match:
+        return None
+    uid, status = match
+    gate(status in {"AWAITING_UPLOAD", "PROCESSING", "COMPLETE"},
+         "Apple upload failed or has unknown state. Inspect the existing upload.")
+    if status == "AWAITING_UPLOAD":
+        print("Apple record exists, awaiting transfer confirmation", flush=True)
+        return None
+    if state["phase"] in {"attempted", "accepted"}:
+        mark("processing", upload_id=uid)
+    if status != "COMPLETE":
+        return None
+
+    doc = verified_build(read, state, uid)
+    if not doc:
+        return None
+    build = doc["data"]
+    bid, links, attrs = build["id"], build["relationships"], build["attributes"]
+    if attrs["processingState"] == "PROCESSING":
+        return None
+    gate(attrs["processingState"] == "VALID" and attrs["buildAudienceType"] == "INTERNAL_ONLY"
+         and attrs["expired"] is False, "Unexpected build audience or processing result")
+    groups = links["betaGroups"]["data"]
+    gate(not groups or [g["id"] for g in groups] == [state["group"]], "Unexpected tester groups")
+    if state["phase"] != "awaiting-group":
+        mark("awaiting-group", build_id=bid, upload_id=uid,
+             server_md5=state["apple_md5"])
+    if not groups or not any(i["type"] == "buildBetaDetails" and
+                             i["attributes"]["internalBuildState"] == "IN_BETA_TESTING"
+                             for i in doc["included"]):
+        return None
+    # Retain only receipt fields. No upload operations, signed URLs or tokens.
+    keep = {"apps": ["bundleId"], "preReleaseVersions": ["platform", "version"],
+            "betaGroups": ["isInternalGroup"], "buildBetaDetails": ["internalBuildState"]}
+    data = dict(id=bid, type=build["type"],
+                attributes={k: attrs[k] for k in ("version", "processingState", "buildAudienceType", "expired")},
+                relationships={k: {"data": links[k]["data"]} for k in
+                               ("app", "preReleaseVersion", "buildBetaDetail", "betaGroups", "buildUpload")})
+    gate(not links["betaGroups"].get("links", {}).get("next"), "Incomplete group list")
+    return dict(data=data, included=[
+        dict(id=i["id"], type=i["type"], attributes={k: i["attributes"][k] for k in keep[i["type"]]})
+        for i in doc["included"] if i["type"] in keep])
+
+
+def burn(root, state, read, mark, attempt, failed_upload=None):
+    """Explicit terminal resolution. Never reset or retry this SHA."""
+    gate(state["phase"] in UNRESOLVED and state["attempt"] == attempt
+         and state["app"] == APP, "Expected the exact open attempt")
+    number = state["build"]
+    gate(beta.version((root / "last-build").read_text().strip()) >= beta.version(number),
+         "Ledger behind attempted build")
+    builds = [b for b in read("builds", **{"filter[app]": APP, "limit": 200})
+              if b["attributes"]["version"] == number]
+    match = matching_upload(read, state)
+    if failed_upload is not None:
+        gate(match and match[0] == failed_upload, "Expected the exact Apple upload")
+        if match[1] == "COMPLETE":
+            doc = verified_build(read, state, failed_upload)
+            gate(doc and len(builds) == 1 and builds[0]["id"] == doc["data"]["id"],
+                 "Missing or ambiguous build for this upload")
+            status = doc["data"]["attributes"]["processingState"]
+            gate(status in {"INVALID", "FAILED"} and builds[0]["attributes"]["processingState"] == status,
+                 "Require a definitive INVALID or FAILED Apple build")
+            mark("burned", resolution="build-" + status.lower(), upload_id=failed_upload,
+                 build_id=builds[0]["id"], server_md5=state["apple_md5"], resolved=time.time())
+        else:
+            gate(not builds and match[1] == "FAILED", "Expected a definitively failed Apple upload")
+            mark("burned", resolution="apple-failed", upload_id=failed_upload, resolved=time.time())
+    else:
+        gate(not builds and not match and state["phase"] == "attempted"
+             and not any(k in state for k in ("delivery", "upload_id", "build_id")),
+             "Cannot confirm no upload for this attempt")
+        proof = private_json(root / ("no-upload-" + attempt + ".json"))
+        gate(proof["confirmed_no_upload"] is True and proof["attempt"] == attempt
+             and proof["sha"] == state["sha"] and proof["build"] == number
+             and re.fullmatch(r"[A-Za-z0-9._-]{1,100}", proof["evidence_ref"]),
+             "Require independent operator evidence for this exact attempt")
+        mark("burned", resolution="operator-no-upload", evidence_ref=proof["evidence_ref"],
+             resolved=time.time())
+    print("Number burned. No delivery. Submit only a new approved merge.")
+    return 6
+
+
+def private_json(path):
+    beta.require(path.is_file() and not path.is_symlink() and path.stat().st_uid == os.getuid()
+                 and not path.stat().st_mode & 0o077, "Missing or unsafe private file: " + str(path))
+    return json.loads(path.read_text())
+
+
+def retire(folder, state, latest, ledger):
+    gate("attempt" not in state and beta.version(ledger) >= beta.version(state["build"])
+         and beta.version(latest) >= beta.version(state["latest"]), "Release history regressed")
+    if ledger == state["build"] and latest == state["latest"]:
+        return False
+    # Snapshot the old reservation before advancing. A crash here can only waste a number.
+    dest = folder / "retired" / state["build"]
+    dest.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for name in ("submission.json", "events.jsonl", "export.json", "Muffly.ipa"):
+        src = folder / name
+        if src.is_file():
+            with tempfile.NamedTemporaryFile(dir=dest, delete=False) as tmp:
+                shutil.copy2(src, tmp.name)
+                os.fsync(tmp.fileno())
+            Path(tmp.name).replace(dest / name)
+    return True
+
+
+def manual_hold(sha, config):
+    """Serialize a separately authorized operator session. Never start Cloud here."""
+    with lease():
+        check_author(sha)
+        latest = floor(reader(config["key_id"]), config["group"])
+        beta.check_main(sha)
+        print("Lock held for", sha, "at", latest, flush=True)
+        try:
+            answer = input("Keep merges and writers paused. Type DONE after verifying Cloud is idle: ")
+        except EOFError:
+            answer = ""
+        gate(answer == "DONE", "Interrupted. Keep writers paused until operator verification.")
+        current = floor(reader(config["key_id"]), config["group"])
+        gate(beta.version(current) >= beta.version(latest), "Apple history regressed")
+        beta.check_main(sha)
+        print("Apple idle at", current, "Verify distribution separately.")
+        return 7
+
+
+def submit(sha, root, *, attempt=None, failed_upload=None, hold=False):
+    beta.require(re.fullmatch("[0-9a-f]{40}", sha), "Use a full lowercase merge SHA")
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    beta.require(root.stat().st_mode & 0o077 == 0 and root.stat().st_uid == os.getuid()
+                 and not root.is_symlink(), "Use private state")
+    folder = root / beta.BUNDLE / sha
+    record = folder / "submission.json"
+    start = time.monotonic()
+    print("Waiting for", beta.BUNDLE, "lock", flush=True)
+    with locked(root / "lock"):
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        print("Evidence:", folder, flush=True)
+        state = json.loads(record.read_text()) if record.exists() else dict(sha=sha, phase="new")
+        gate(state["sha"] == sha, "Submission record mismatch")
+
+        def mark(phase, **fields):
+            state.update(phase=phase, **fields)
+            save(record, state)
+            line = dict(at=time.time(), phase=phase, build=state.get("build"), sha=sha,
+                        seconds=round(time.monotonic() - start, 3))
+            with (folder / "journal.jsonl").open("a") as out:
+                print(json.dumps(line), file=out)
+            print(json.dumps(line), flush=True)
+
+        ipa = folder / "Muffly.ipa"
+        path = folder / "receipt.json"
+
+        def confirmed():
+            doc = json.loads(path.read_text())["data"]
+            gate(state["server_md5"] == state["apple_md5"] and doc["id"] == state["build_id"] and
+                 doc["relationships"]["buildUpload"]["data"]["id"] == state["upload_id"]
+                 and doc["relationships"]["app"]["data"]["id"] == APP, "Receipt link changed")
+            beta.verify_receipt([str(path), state["version"], state["build"], state["group"]])
+
+        if state["phase"] == "available":
+            gate(not attempt and not hold, "Already delivered")
+            gate(artifact(ipa, state)["apple_md5"] == state["apple_md5"], "Saved artifact mismatch")
+            confirmed()
+            print("Already confirmed", state["build"])
+            return 0
+        config_path = root / "release.json"
+        config = private_json(config_path)
+        group = config["group"]
+
+        def reconcile():
+            gate(state["group"] == group and state["app"] == APP and state["attempt"],
+                 "Attempt scope mismatch")
+            metadata = artifact(ipa, state)
+            gate(all(state[k] == v for k, v in metadata.items()), "Attempt metadata changed")
+            for n in range(POLL_COUNT):
+                if n:
+                    time.sleep(15)
+                receipt = lookup(reader(config["key_id"]), state, mark)
+                if receipt:
+                    save(path, receipt)
+                    confirmed()
+                    mark("available")
+                    return 0
+            raise Pending("Still " + state["phase"] + ". Submit this SHA again for read-only reconciliation.")
+
+        if attempt:
+            gate(state.get("group") == group and not hold, "Attempt scope changed")
+            return burn(root, state, reader(config["key_id"]), mark, attempt, failed_upload)
+        if state["phase"] in UNRESOLVED:
+            gate(not hold, "Resolve the preceding upload first")
+            return reconcile()
+        gate(state["phase"] != "burned", "Number burned. Submit a new approved merge.")
+        gate(state["phase"] in {"new", "reserved", "staged"}, "Unknown release state")
+        for prior in folder.parent.glob("*/submission.json"):
+            gate(json.loads(prior.read_text())["phase"] not in UNRESOLVED,
+                 "Resolve the preceding upload first: " + str(prior))
+        if hold:
+            return manual_hold(sha, config)
+        with lease() as lab:
+            head = check_author(sha)
+            latest = floor(reader(config["key_id"]), group)
+            if state["phase"] != "new":
+                gate(state["head"] == head and state["group"] == group, "Reservation scope changed")
+                if retire(folder, state, latest, (root / "last-build").read_text().strip()):
+                    state = dict(sha=sha, phase="new")
+            if state["phase"] == "new":
+                number = beta.allocate(root, latest)
+                mark("reserved", build=number, head=head, latest=latest, group=group)
+            if state["phase"] == "reserved":
+                digest, version = prepare(sha, state["build"], config, folder, lab)
+                mark("staged", digest=digest, version=version)
+            gate(check_author(sha) == head, "Tested PR head changed")
+            gate(floor(reader(config["key_id"]), group) == latest and
+                 (root / "last-build").read_text().strip() == state["build"],
+                 "Number floor changed. Submit this SHA again to restage.")
+            metadata = artifact(ipa, state)
+            if not enabled(config):
+                print("Verified local stage", state["build"], "only. Delivery disabled. Check source and host approval.")
+                return 5
+            opts = json.loads((folder / "export.json").read_text())
+            gate(opts["testFlightInternalTestingOnly"] is True and opts["destination"] == "export"
+                 and opts["method"] == "app-store-connect" and opts["teamID"] == config["team"]
+                 and opts["manageAppVersionAndBuildNumber"] is False, "Export evidence mismatch")
+            scope(reader(config["key_id"]), group)
+            beta.check_main(sha)
+            gate(json.loads(config_path.read_text()) == config, "Host approval changed")
+            mark("attempted", attempt=os.urandom(16).hex(), app=APP, started=time.time(), **metadata)
+            result = send(ipa, config, state)
+            mark("accepted" if result.get("exit") == 0 else "attempted", **result)
+        return reconcile()
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    for action in ("submit", "burn", "hold"):
+        sub = commands.add_parser(action, allow_abbrev=False)
+        sub.add_argument("sha")
+        if action == "burn":
+            sub.add_argument("--attempt", required=True)
+            proof = sub.add_mutually_exclusive_group(required=True)
+            proof.add_argument("--failed-upload")
+            proof.add_argument("--confirmed-no-upload", action="store_true")
+    args = parser.parse_args()
+    try:
+        if args.action == "burn":
+            beta.require(re.fullmatch("[0-9a-f]{32}", args.attempt), "Expected attempt ID")
+            return submit(args.sha, beta.STATE, attempt=args.attempt, failed_upload=args.failed_upload)
+        return submit(args.sha, beta.STATE, hold=args.action == "hold")
+    except beta.Superseded as e:
+        print(e, file=sys.stderr)
+        return 3
+    except (Pending, urllib.error.URLError, subprocess.TimeoutExpired, TimeoutError) as e:
+        print(str(e) if isinstance(e, Pending) else "Network request failed. Check release state.", file=sys.stderr)
+        return 4
+    except subprocess.CalledProcessError as e:
+        print(e.cmd[0], "failed", e.returncode, "Check the last phase and rerun the same SHA.", file=sys.stderr)
+        return 1
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        print("Check inputs or saved evidence:", e, file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
