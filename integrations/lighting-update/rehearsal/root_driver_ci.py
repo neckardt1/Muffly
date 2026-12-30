@@ -4,7 +4,7 @@ P=pathlib.Path
 def need(ok,msg):
     if not ok: raise RuntimeError(msg)
 def digest(b):return hashlib.sha256(b).hexdigest()
-SOURCE_PINS={'authority.mjs': 'a071b6d14ee59b98e5c07eb015da535217696ee8a06fc7a292195eceabd5987e', 'checkpoint.mjs': '60fbddd0c15da209768e7b06ba7d5c22bd687c3526c6182bebdc5a4ad083099a', 'fake.js': '37ba4e0011e7e94608d90c46f98b3352d04b8fca117efeb6129aaedc56408db3', 'fixture_selector.py': '7bacd7da4ea0bdcff8276957a8895b3ea17be505ba7870985159f95713deaec7', 'gate.py': '7d93281168582b6d37d9dc73a3e43be7c9e9b8f88a6f27ea14590752c408b94d', 'guarded.mjs': '066914ac780c5bedce956df5f9523ccd70dc0410f2d73b2994fb9c645b5b3fc6', 'release.py': '2dc4988ad50155f98fa9259b153439b695d655d4b6903a6ef5a46d824300e241', 'supervisor.py': '023046668113beae1254d695fd8fb78894e24f6fec35527d78eded5aedb8b113', 'system_fixture_probe.mjs': 'c7617a635acc400e2d0a8b65768ba56a99240149840b07922c7b8d1c5ce517da', 'system_fixture_worker.mjs': '2bda6cc2e5d431fde01835a903bc0c9486c1f1552b703c96e85c9c9641825df7', 'system_integration_port.py': 'a230210a4612cb5744e5ca0d16e585f5afd38bca5bddf937aeb6257c119e4a6c', 'update.py': 'dace8afe9e5d48ce995be947e0927297984fefe741703b8e7a36d1dcd8d3ba51', 'production_shape.py': '06c6f68289706442092e6f49c98302baf92047b53d90852d2ffa9bbba9fa7f91', 'production-shape-pins.json': '8a84b702e56f97ae8db2f41484fdf176ec9597da24ef24bfc5c3555d1d5d08d2', 'prodshape_authority.mjs': 'a071b6d14ee59b98e5c07eb015da535217696ee8a06fc7a292195eceabd5987e', 'prodshape_checkpoint.mjs': '60fbddd0c15da209768e7b06ba7d5c22bd687c3526c6182bebdc5a4ad083099a', 'prodshape_entry.mjs': '806e4cc4d91a22495d5431e1fb439d022ee2b59845c65b5316e36ec90c183123', 'prodshape_gate.py': '7d93281168582b6d37d9dc73a3e43be7c9e9b8f88a6f27ea14590752c408b94d', 'prodshape_guarded.mjs': '066914ac780c5bedce956df5f9523ccd70dc0410f2d73b2994fb9c645b5b3fc6', 'prodshape_host_manager.py': '1839f5d01bc1f82403fd209fac01ffc498908ea4e1254b396b4b73cdf5c2f8ef', 'prodshape_host_probe.mjs': 'bcc416fa1f96f193c86764335f0dc7b1b795bb0da9ca90c9df8f4760ab2bdcfb', 'prodshape_installed.py': '18d42c2e366d7fd44df3c7110efadbf7d0dd5cc8d7e1b4aac04d3cacf0e03d6a', 'prodshape_manager.py': '85a5031789e07af4e14df77f71cc79c4f52d1b0e5f24e9c5a540b93083e5f0d7', 'prodshape_production.py': 'ece84fc75c2ed9ecb86bdd88e3a6a0d6defe17e0c7599cc3729af30c41ba0a90', 'prodshape_release.py': '2dc4988ad50155f98fa9259b153439b695d655d4b6903a6ef5a46d824300e241', 'prodshape_remote-consent-check.mjs': '9332938db96ecae109fe47f8cfccc83974d17c94e61e5193d6c2bfa7a7db6e0f', 'prodshape_selector.py': '47988a4b1f6da4b568e68cdc314318156a8890ab1d96dbb38dcf2af253e89de5', 'prodshape_supervisor.py': '023046668113beae1254d695fd8fb78894e24f6fec35527d78eded5aedb8b113', 'prodshape_supervisor_job.py': 'ac2df34906f3f58a9e4659544236a583f127cc6f2a38ea450028ed1329a804e9', 'prodshape_update.py': 'dace8afe9e5d48ce995be947e0927297984fefe741703b8e7a36d1dcd8d3ba51'}
+SOURCE_PINS={'authority.mjs': 'a071b6d14ee59b98e5c07eb015da535217696ee8a06fc7a292195eceabd5987e', 'checkpoint.mjs': '60fbddd0c15da209768e7b06ba7d5c22bd687c3526c6182bebdc5a4ad083099a', 'fake.js': '37ba4e0011e7e94608d90c46f98b3352d04b8fca117efeb6129aaedc56408db3', 'fixture_selector.py': '7bacd7da4ea0bdcff8276957a8895b3ea17be505ba7870985159f95713deaec7', 'gate.py': '7d93281168582b6d37d9dc73a3e43be7c9e9b8f88a6f27ea14590752c408b94d', 'guarded.mjs': '066914ac780c5bedce956df5f9523ccd70dc0410f2d73b2994fb9c645b5b3fc6', 'release.py': '2dc4988ad50155f98fa9259b153439b695d655d4b6903a6ef5a46d824300e241', 'supervisor.py': '023046668113beae1254d695fd8fb78894e24f6fec35527d78eded5aedb8b113', 'system_fixture_probe.mjs': 'c7617a635acc400e2d0a8b65768ba56a99240149840b07922c7b8d1c5ce517da', 'system_fixture_worker.mjs': '2bda6cc2e5d431fde01835a903bc0c9486c1f1552b703c96e85c9c9641825df7', 'system_integration_port.py': 'f6eec2fc7bd6d53057e1a1c7964d7a3914f23f1812a0cef0de2785f129d1b820', 'update.py': 'dace8afe9e5d48ce995be947e0927297984fefe741703b8e7a36d1dcd8d3ba51', 'production_shape.py': '06c6f68289706442092e6f49c98302baf92047b53d90852d2ffa9bbba9fa7f91', 'production-shape-pins.json': '8a84b702e56f97ae8db2f41484fdf176ec9597da24ef24bfc5c3555d1d5d08d2', 'prodshape_authority.mjs': 'a071b6d14ee59b98e5c07eb015da535217696ee8a06fc7a292195eceabd5987e', 'prodshape_checkpoint.mjs': '60fbddd0c15da209768e7b06ba7d5c22bd687c3526c6182bebdc5a4ad083099a', 'prodshape_entry.mjs': '806e4cc4d91a22495d5431e1fb439d022ee2b59845c65b5316e36ec90c183123', 'prodshape_gate.py': '7d93281168582b6d37d9dc73a3e43be7c9e9b8f88a6f27ea14590752c408b94d', 'prodshape_guarded.mjs': '066914ac780c5bedce956df5f9523ccd70dc0410f2d73b2994fb9c645b5b3fc6', 'prodshape_host_manager.py': '1839f5d01bc1f82403fd209fac01ffc498908ea4e1254b396b4b73cdf5c2f8ef', 'prodshape_host_probe.mjs': 'bcc416fa1f96f193c86764335f0dc7b1b795bb0da9ca90c9df8f4760ab2bdcfb', 'prodshape_installed.py': '18d42c2e366d7fd44df3c7110efadbf7d0dd5cc8d7e1b4aac04d3cacf0e03d6a', 'prodshape_manager.py': '85a5031789e07af4e14df77f71cc79c4f52d1b0e5f24e9c5a540b93083e5f0d7', 'prodshape_production.py': 'ece84fc75c2ed9ecb86bdd88e3a6a0d6defe17e0c7599cc3729af30c41ba0a90', 'prodshape_release.py': '2dc4988ad50155f98fa9259b153439b695d655d4b6903a6ef5a46d824300e241', 'prodshape_remote-consent-check.mjs': '9332938db96ecae109fe47f8cfccc83974d17c94e61e5193d6c2bfa7a7db6e0f', 'prodshape_selector.py': '47988a4b1f6da4b568e68cdc314318156a8890ab1d96dbb38dcf2af253e89de5', 'prodshape_supervisor.py': '023046668113beae1254d695fd8fb78894e24f6fec35527d78eded5aedb8b113', 'prodshape_supervisor_job.py': 'ac2df34906f3f58a9e4659544236a583f127cc6f2a38ea450028ed1329a804e9', 'prodshape_update.py': 'dace8afe9e5d48ce995be947e0927297984fefe741703b8e7a36d1dcd8d3ba51'}
 RUNTIME_PINS={'authorize.js': '36d0f07b8b946f8a3890f8841604f956b75c22e5ad2dc00662fece9b8534e974', 'botan.js': 'f8549f3f70ad9d11a03a3ecf566885abbe26610c8497092627f15f2bd3380d70', 'checkpoints.js': '1ebaa7a39a0164dd759338a44f2e8aec2a11cfcfc66369fe0a541ae46b6a18e6', 'code.js': '05ea0e2f60c0670f8030b89df7fac185db6fb53aaff18a2ee76db84216d33e5d', 'files.js': '6dd4270367cb5d0c5103f53884063dbf379a06e36f314228c9d5e5e84ca8f1e7', 'inspect.js': 'f17d405e650e988b18986aadaf64ac4228d96eed2e05826cc56960be4eba72f8', 'local-route.js': '0d4a24db9bf2e48b4219396e5d8762b380a7a9b58687bc2e8cc8ab73d9448f8b', 'matter.js': '03b71fd7f1dbeb4ab0964f8de360ca4f61d5d1f2d518029b7ab3fc4707cff7cb', 'operator.js': '1790efc9ddd7ddab30d6e8a0b733be1375114551e3542e343b876d5d91d0f91f', 'package.json': '3496541d7a5f1ac2ed177e095982495fa3ee325e538c75ff893f47697ca95cb7', 'pairing.js': '6dbb37189388964f6a9211e5087910303908b569b48b8e2418b1c6fcae8b094a', 'pnpm-lock.yaml': 'f7ebabe5e627dc54841a0015113db426351019dee0d9feb3b7d525135783d753', 'run.js': 'b1bcfd5f766fbb11a2c82d73f399277214d68317edb05763d09618adc85ae1e8', 'schedule.js': '5366dc01534768494dfa59aa5d4af01b976912ebe541aebfaeee729c506ab4a0', 'scheduler.js': '279fcc5e0309d4816d03c22a9c51d76c41e6140eaa76fdbd4f223b2d46f2bd4b', 'serve.js': '0deae63fda95ff085bb1dc2d9ca8528901be042cce4bc7785096819d089cc2f7', 'transport.js': '4c0835cf6850c3efc3d50c00902ee0cc59efba761888185b57c271da72fd82ff', 'actions.js': '87cdccfbb48cdf2ee67db0a6db5e3465f10e750255fff3ff99411f3c28de7d36', 'observations.js': '5b1fa0cda919eacc9a454869ebb30844002620388dd9650eebad45b941344334', 'known-key.js': '8ec20612f267539963b339a018fcbf4ee534a0ee77a7ac3e33dc572d241eebab'}
 NODE_PIN="ba7073582822078d8c90bca3facacc46690bc5366fab4b815aeef9148cd6e854"
 def canonical(o):return json.dumps(o,sort_keys=True,separators=(',',':')).encode()
@@ -250,6 +250,46 @@ def wait(fn,seconds=90):
         if val:return val
         time.sleep(.15)
     raise RuntimeError('fixture wait expired')
+def direct_worker_preflight(port):
+    # Exactly the sealed worker and approved receipt, but bypass launchd once
+    # inside this disposable guest to distinguish worker/layout from spawning.
+    # Existing synthetic UID only; no production paths or renderer.
+    from system_integration_port import process_context
+    need(port.pid() is None and port.stopped(),"fixture must be idle before direct preflight")
+    log=port.root/"worker.stderr"
+    with log.open("ab") as stderr:
+        child=subprocess.Popen(port.argv,user=port.uid,group=port.uid,extra_groups=[],
+            start_new_session=True,umask=0o077,stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,stderr=stderr,cwd=str(port.root),
+            env={"PATH":"/usr/bin:/bin","HOME":"/var/empty"})
+        try:
+            def ready():
+                need(child.poll() is None,"direct synthetic worker exited before acknowledgment")
+                result=port._process(child.pid)
+                need(result.returncode==0 and process_context(result.stdout,port.uid,port.argv),
+                     "direct worker identity mismatch")
+                ack=port.acknowledgment()
+                return ack.get("pid")==child.pid and ack.get("phase")=="open"
+            wait(ready,45)
+            print("PASS exact sealed direct synthetic UID worker OPEN",flush=True)
+        except BaseException:
+            port.diagnostic("direct synthetic worker preflight failed")
+            raise
+        finally:
+            # Popen owns this direct child until reaped. No arbitrary PID or
+            # process-group signal. Any surviving fixture UID process is a
+            # hard failure and the outer disposal guard preserves the guest.
+            if child.poll() is None:child.terminate()
+            try:child.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                child.kill();child.wait(timeout=5)
+            need(port.stopped(),"direct worker quiescence unconfirmed")
+    need(child.returncode==0 and not any(os.path.lexists(port.root/"data"/n)
+                                         for n in ("endpoint.json","loader-status.json")),
+         "direct synthetic worker exit or acknowledgment cleanup unconfirmed")
+    print("PASS direct synthetic worker clean exit and absent acknowledgment",flush=True)
+
+
 def exercise(root,stage,uid):
     admin=root/'admin';admin.mkdir();seal(admin,uid,0o750)
     src=stage/'baseline';unpack_runtime(stage/'runtime.tar.gz',src)
@@ -309,6 +349,7 @@ def exercise(root,stage,uid):
     first=dict(abi=ABI,manager=sup.OPERATOR,mode='enabled',job=approval.job,epoch=approval.epoch,nonce=secrets.token_hex(16),phase='open',target='runtime',pin=baseline)
     port.publish(first)
     try:
+        direct_worker_preflight(port)
         port.boot()
         pid=wait(lambda:port.pid() and port.acknowledgment().get('pid')==port.pid() and port.pid())
         identity=service.health(pid,'runtime')
