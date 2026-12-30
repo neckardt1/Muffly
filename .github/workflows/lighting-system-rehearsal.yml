@@ -39,15 +39,15 @@ jobs:
           cd "$src"
           echo "f7ebabe5e627dc54841a0015113db426351019dee0d9feb3b7d525135783d753  pnpm-lock.yaml" | /usr/bin/shasum -a 256 -c -
           npm exec --yes --package=pnpm@11.25.0 -- pnpm install --ignore-scripts --frozen-lockfile
-          echo "ca92e543a64b8743598857885f5b6691a91d8ab17c409c589c53de79a4560388  $fixture/assemble_ci.py" | /usr/bin/shasum -a 256 -c -
+          echo "79166f204cb028c39b3416b133e260d9031ff75d3e7486bd89e7a9432206e5aa  $fixture/assemble_ci.py" | /usr/bin/shasum -a 256 -c -
           /usr/bin/python3 -ISB "$fixture/assemble_ci.py" "$src" "$RUNNER_TEMP/$runtime/bin/node" "$RUNNER_TEMP/FixturePacket.tar" > "$RUNNER_TEMP/packet-pin"
-      - name: Exercise exact fixture with real system launchd inside hosted VM
+      - name: Exercise core + production-shaped fixtures with real system launchd inside hosted VM
         shell: bash
         run: |
           set -euo pipefail
           fixture="$GITHUB_WORKSPACE/integrations/lighting-update/rehearsal"
           DRIVER="$fixture/root_driver_ci.py"
-          DRIVER_SHA=8dfc7aa896f82c11099985a085273e317ef0e7a273c75331d634a09b1e658e33
+          DRIVER_SHA=37c989f766186e91d6eb839e5c6e3bdbfb113e51b70320ab19da21d442dd0807
           PACKET="$RUNNER_TEMP/FixturePacket.tar"
           PACKET_SHA="$(cat "$RUNNER_TEMP/packet-pin")"
           # SHA on generated packet is transit integrity, not an independent

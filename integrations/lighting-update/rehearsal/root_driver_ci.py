@@ -4,7 +4,7 @@ P=pathlib.Path
 def need(ok,msg):
     if not ok: raise RuntimeError(msg)
 def digest(b):return hashlib.sha256(b).hexdigest()
-SOURCE_PINS={'authority.mjs': 'a071b6d14ee59b98e5c07eb015da535217696ee8a06fc7a292195eceabd5987e', 'checkpoint.mjs': '60fbddd0c15da209768e7b06ba7d5c22bd687c3526c6182bebdc5a4ad083099a', 'fake.js': '37ba4e0011e7e94608d90c46f98b3352d04b8fca117efeb6129aaedc56408db3', 'fixture_selector.py': '7bacd7da4ea0bdcff8276957a8895b3ea17be505ba7870985159f95713deaec7', 'gate.py': '7d93281168582b6d37d9dc73a3e43be7c9e9b8f88a6f27ea14590752c408b94d', 'guarded.mjs': '066914ac780c5bedce956df5f9523ccd70dc0410f2d73b2994fb9c645b5b3fc6', 'release.py': '2dc4988ad50155f98fa9259b153439b695d655d4b6903a6ef5a46d824300e241', 'supervisor.py': '023046668113beae1254d695fd8fb78894e24f6fec35527d78eded5aedb8b113', 'system_fixture_probe.mjs': 'c7617a635acc400e2d0a8b65768ba56a99240149840b07922c7b8d1c5ce517da', 'system_fixture_worker.mjs': '2bda6cc2e5d431fde01835a903bc0c9486c1f1552b703c96e85c9c9641825df7', 'system_integration_port.py': '687c572eaa0334531cbd513fbbe18b684fab0a665471752302bdc2298569b80e', 'update.py': 'dace8afe9e5d48ce995be947e0927297984fefe741703b8e7a36d1dcd8d3ba51'}
+SOURCE_PINS={'authority.mjs': 'a071b6d14ee59b98e5c07eb015da535217696ee8a06fc7a292195eceabd5987e', 'checkpoint.mjs': '60fbddd0c15da209768e7b06ba7d5c22bd687c3526c6182bebdc5a4ad083099a', 'fake.js': '37ba4e0011e7e94608d90c46f98b3352d04b8fca117efeb6129aaedc56408db3', 'fixture_selector.py': '7bacd7da4ea0bdcff8276957a8895b3ea17be505ba7870985159f95713deaec7', 'gate.py': '7d93281168582b6d37d9dc73a3e43be7c9e9b8f88a6f27ea14590752c408b94d', 'guarded.mjs': '066914ac780c5bedce956df5f9523ccd70dc0410f2d73b2994fb9c645b5b3fc6', 'release.py': '2dc4988ad50155f98fa9259b153439b695d655d4b6903a6ef5a46d824300e241', 'supervisor.py': '023046668113beae1254d695fd8fb78894e24f6fec35527d78eded5aedb8b113', 'system_fixture_probe.mjs': 'c7617a635acc400e2d0a8b65768ba56a99240149840b07922c7b8d1c5ce517da', 'system_fixture_worker.mjs': '2bda6cc2e5d431fde01835a903bc0c9486c1f1552b703c96e85c9c9641825df7', 'system_integration_port.py': 'a230210a4612cb5744e5ca0d16e585f5afd38bca5bddf937aeb6257c119e4a6c', 'update.py': 'dace8afe9e5d48ce995be947e0927297984fefe741703b8e7a36d1dcd8d3ba51', 'production_shape.py': '06c6f68289706442092e6f49c98302baf92047b53d90852d2ffa9bbba9fa7f91', 'production-shape-pins.json': '8a84b702e56f97ae8db2f41484fdf176ec9597da24ef24bfc5c3555d1d5d08d2', 'prodshape_authority.mjs': 'a071b6d14ee59b98e5c07eb015da535217696ee8a06fc7a292195eceabd5987e', 'prodshape_checkpoint.mjs': '60fbddd0c15da209768e7b06ba7d5c22bd687c3526c6182bebdc5a4ad083099a', 'prodshape_entry.mjs': '806e4cc4d91a22495d5431e1fb439d022ee2b59845c65b5316e36ec90c183123', 'prodshape_gate.py': '7d93281168582b6d37d9dc73a3e43be7c9e9b8f88a6f27ea14590752c408b94d', 'prodshape_guarded.mjs': '066914ac780c5bedce956df5f9523ccd70dc0410f2d73b2994fb9c645b5b3fc6', 'prodshape_host_manager.py': '1839f5d01bc1f82403fd209fac01ffc498908ea4e1254b396b4b73cdf5c2f8ef', 'prodshape_host_probe.mjs': 'bcc416fa1f96f193c86764335f0dc7b1b795bb0da9ca90c9df8f4760ab2bdcfb', 'prodshape_installed.py': '18d42c2e366d7fd44df3c7110efadbf7d0dd5cc8d7e1b4aac04d3cacf0e03d6a', 'prodshape_manager.py': '85a5031789e07af4e14df77f71cc79c4f52d1b0e5f24e9c5a540b93083e5f0d7', 'prodshape_production.py': 'ece84fc75c2ed9ecb86bdd88e3a6a0d6defe17e0c7599cc3729af30c41ba0a90', 'prodshape_release.py': '2dc4988ad50155f98fa9259b153439b695d655d4b6903a6ef5a46d824300e241', 'prodshape_remote-consent-check.mjs': '9332938db96ecae109fe47f8cfccc83974d17c94e61e5193d6c2bfa7a7db6e0f', 'prodshape_selector.py': '47988a4b1f6da4b568e68cdc314318156a8890ab1d96dbb38dcf2af253e89de5', 'prodshape_supervisor.py': '023046668113beae1254d695fd8fb78894e24f6fec35527d78eded5aedb8b113', 'prodshape_supervisor_job.py': 'ac2df34906f3f58a9e4659544236a583f127cc6f2a38ea450028ed1329a804e9', 'prodshape_update.py': 'dace8afe9e5d48ce995be947e0927297984fefe741703b8e7a36d1dcd8d3ba51'}
 RUNTIME_PINS={'authorize.js': '36d0f07b8b946f8a3890f8841604f956b75c22e5ad2dc00662fece9b8534e974', 'botan.js': 'f8549f3f70ad9d11a03a3ecf566885abbe26610c8497092627f15f2bd3380d70', 'checkpoints.js': '1ebaa7a39a0164dd759338a44f2e8aec2a11cfcfc66369fe0a541ae46b6a18e6', 'code.js': '05ea0e2f60c0670f8030b89df7fac185db6fb53aaff18a2ee76db84216d33e5d', 'files.js': '6dd4270367cb5d0c5103f53884063dbf379a06e36f314228c9d5e5e84ca8f1e7', 'inspect.js': 'f17d405e650e988b18986aadaf64ac4228d96eed2e05826cc56960be4eba72f8', 'local-route.js': '0d4a24db9bf2e48b4219396e5d8762b380a7a9b58687bc2e8cc8ab73d9448f8b', 'matter.js': '03b71fd7f1dbeb4ab0964f8de360ca4f61d5d1f2d518029b7ab3fc4707cff7cb', 'operator.js': '1790efc9ddd7ddab30d6e8a0b733be1375114551e3542e343b876d5d91d0f91f', 'package.json': '3496541d7a5f1ac2ed177e095982495fa3ee325e538c75ff893f47697ca95cb7', 'pairing.js': '6dbb37189388964f6a9211e5087910303908b569b48b8e2418b1c6fcae8b094a', 'pnpm-lock.yaml': 'f7ebabe5e627dc54841a0015113db426351019dee0d9feb3b7d525135783d753', 'run.js': 'b1bcfd5f766fbb11a2c82d73f399277214d68317edb05763d09618adc85ae1e8', 'schedule.js': '5366dc01534768494dfa59aa5d4af01b976912ebe541aebfaeee729c506ab4a0', 'scheduler.js': '279fcc5e0309d4816d03c22a9c51d76c41e6140eaa76fdbd4f223b2d46f2bd4b', 'serve.js': '0deae63fda95ff085bb1dc2d9ca8528901be042cce4bc7785096819d089cc2f7', 'transport.js': '4c0835cf6850c3efc3d50c00902ee0cc59efba761888185b57c271da72fd82ff', 'actions.js': '87cdccfbb48cdf2ee67db0a6db5e3465f10e750255fff3ff99411f3c28de7d36', 'observations.js': '5b1fa0cda919eacc9a454869ebb30844002620388dd9650eebad45b941344334', 'known-key.js': '8ec20612f267539963b339a018fcbf4ee534a0ee77a7ac3e33dc572d241eebab'}
 NODE_PIN="ba7073582822078d8c90bca3facacc46690bc5366fab4b815aeef9148cd6e854"
 def canonical(o):return json.dumps(o,sort_keys=True,separators=(',',':')).encode()
@@ -203,7 +203,7 @@ def unpack_packet(path,pin,stage):
         s=os.fstat(f.fileno());need(stat.S_ISREG(s.st_mode) and s.st_size<100*1024*1024,'invalid packet')
         raw=f.read(100*1024*1024)
     need(digest(raw)==pin,'packet does not match independent pin')
-    names=set('release.py update.py gate.py checkpoint.mjs authority.mjs guarded.mjs supervisor.py system_integration_port.py system_fixture_worker.mjs system_fixture_probe.mjs fixture_selector.py fake.js runtime.tar.gz source-pins.json'.split())
+    names=set(SOURCE_PINS)|{'runtime.tar.gz','source-pins.json'}
     with tarfile.open(fileobj=io.BytesIO(raw),mode='r:') as tar:
         seen=set()
         for item in tar:
@@ -286,7 +286,8 @@ def exercise(root,stage,uid):
     from update import Publisher,initial
     from release import ABI,BASE,REPO_ID,PIN
     label='local.muffly.vm-integration.'+root.name.rsplit('-',1)[1]
-    job=plistlib.dumps(dict(Label=label,ProgramArguments=[str(root/'node'),str(root/'worker.mjs'),str(root)],WorkingDirectory=str(root),UserName='_mufflyrehearsal',GroupName='_mufflyrehearsal',KeepAlive=True,RunAtLoad=True,ThrottleInterval=2,ExitTimeOut=5,Umask=0o077,StandardOutPath='/dev/null',StandardErrorPath='/dev/null'))
+    install(root/"worker.stderr",b"",uid,0o620)
+    job=plistlib.dumps(dict(Label=label,ProgramArguments=[str(root/'node'),str(root/'worker.mjs'),str(root)],WorkingDirectory=str(root),UserName='_mufflyrehearsal',GroupName='_mufflyrehearsal',KeepAlive=True,RunAtLoad=True,ThrottleInterval=2,ExitTimeOut=5,Umask=0o077,StandardOutPath='/dev/null',StandardErrorPath=str(root/"worker.stderr")))
     install(root/'worker.plist',job,uid,0o644)
     approval=sup.Approval('enabled',secrets.token_hex(16),sup.OPERATOR,digest(job),digest((root/'worker.mjs').read_bytes()))
     # Fixture-only approval descriptor pins; no production operator pin modified.
@@ -333,10 +334,72 @@ def exercise(root,stage,uid):
         port.invalidate()
         need(not service.watchdog() and port.stopped(),'withdrawal failed')
         print('PASS actual system-domain withdrawal and verified absent worker',flush=True)
+    except BaseException:
+        port.diagnostic("core fixture failed")
+        raise
     finally:
         try:port.invalidate()
         finally:
             port.unload();need(port.stopped(),'cleanup failed')
+def shape_source(stage):
+    # Every flat member was matched to an independently pinned source in
+    # unpack_packet; extension repeats its own sealed-source pins before import.
+    p=stage/'production-shape-source'
+    p.mkdir(mode=0o700)
+    manifest=json.loads((stage/'production-shape-pins.json').read_bytes())
+    need(len(manifest)==16 and all(re.fullmatch(r'[A-Za-z0-9_.-]+',n) and
+         SOURCE_PINS.get('prodshape_'+n)==pin for n,pin in manifest.items()),"unexpected shape source set")
+    for n in manifest:
+        (p/n).write_bytes((stage/('prodshape_'+n)).read_bytes())
+        (p/n).chmod(0o400)
+    return p
+
+
+def read_fixture_python(root):
+    cfg=root/"python.json";st=cfg.lstat()
+    need(stat.S_ISREG(st.st_mode) and st.st_uid==0 and st.st_nlink==1 and not st.st_mode&0o022 and
+         0<st.st_size<=512,"unsealed fixture Python receipt")
+    data=json.loads(cfg.read_bytes())
+    need(set(data)=={"path","inventory"} and re.fullmatch("[a-f0-9]{64}",data["inventory"]),
+         "unknown fixture interpreter receipt")
+    python=P(data["path"])
+    need(python in (PROTECTED_PYTHON,root/"python/bin/python3.9"),"unknown direct Python path")
+    source=python.parent.parent
+    need(python_inventory(source)==data["inventory"],"fixture Python runtime changed")
+    check_python_signature(python)
+    return python,source,data["inventory"]
+
+
+def exercise_production_shape(root,stage,uid):
+    src=shape_source(stage)
+    python,py_source,py_pin=read_fixture_python(root)
+    # Fresh direct interpreter: first fixture imported modules under its
+    # different synthetic constants. The second fixture verifies the first
+    # exact Python inventory again, then copies/seals its own mapped runtime.
+    code="""import runpy,sys,pathlib
+P=pathlib.Path
+root,stage,src=map(P,sys.argv[1:4]);u=int(sys.argv[4]);py=P(sys.argv[5]);pin=sys.argv[6]
+gate=runpy.run_path(str(root/'admin/system_integration_port.py'))['vm_gate']
+shape=runpy.run_path(str(stage/'production_shape.py'))
+shape['rehearse'](root,root/'admin/runtime',root/'node',src,u,gate,py,pin)
+"""
+    p=subprocess.run([str(python),"-ISB","-c",code,str(root),str(stage),str(src),str(uid),str(py_source),py_pin],
+                     stdin=subprocess.DEVNULL,timeout=500,
+                     env={"PATH":"/usr/bin:/bin:/usr/sbin:/sbin","HOME":"/var/empty",
+                          "RUNNER_ENVIRONMENT":"github-hosted","RUNNER_ARCH":"ARM64"},
+                     cwd="/private/var/empty")
+    need(p.returncode==0,"production-shaped synthetic child failed")
+
+
+def destroy_all_fixtures(root,stage,uid):
+    import runpy
+    # This exact source was independently pinned before any root import.
+    # Checks both prodshape labels, original label and real/effective UID
+    # process absence; on unknown state leave scratch/account for VM disposal.
+    destroy=runpy.run_path(str(stage/'production_shape.py'))["destroy_fixture"]
+    destroy(root,uid,cmd,remove_account)
+
+
 def main():
     gate()
     need(len(sys.argv)==3,'usage: independently pinned root driver PACKET PACKET_SHA')
@@ -344,20 +407,18 @@ def main():
     with tempfile.TemporaryDirectory(prefix='fixture-sealed-',dir='/private/var/tmp') as stage:
         stage=P(stage);unpack_packet(P(sys.argv[1]),sys.argv[2],stage)
         uid=account()
-        cleaned=False
+        root=None
         try:
             root=P('/private/var/tmp/muffly-system-integration-'+secrets.token_hex(16));root.mkdir();seal(root,uid,0o750)
-            try:
-                python=prepare_direct_python(root,uid)
-                verify_actual_child(uid,root,python)
-                exercise(root,stage,uid)
-            finally:
-                label='local.muffly.vm-integration.'+root.name.rsplit('-',1)[1]
-                need(cmd('/bin/launchctl','print','system/'+label).returncode==113 and
-                     all(cmd('/usr/bin/pgrep',flag,str(uid),'.*').returncode==1 for flag in ('-U','-u')),
-                     'cleanup failed; leave sealed scratch and account, destroy guest')
-                shutil.rmtree(root);cleaned=True
+            python=prepare_direct_python(root,uid)
+            verify_actual_child(uid,root,python)
+            exercise(root,stage,uid)
+            exercise_production_shape(root,stage,uid)
         finally:
-            need(all(cmd('/usr/bin/pgrep',flag,str(uid),'.*').returncode==1 for flag in ('-U','-u')),'fixture process remains; destroy guest')
-            if cleaned:remove_account()
+            if root is not None:
+                destroy_all_fixtures(root,stage,uid)
+            else:
+                need(all(cmd('/usr/bin/pgrep',flag,str(uid),'.*').returncode==1 for flag in ('-U','-u')),
+                     'fixture process remains; destroy guest')
+                remove_account()
 if __name__=='__main__':main()

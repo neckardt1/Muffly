@@ -62,3 +62,28 @@ the actual UID/PGID/SID and still-owned process are confirmed; unknown
 cleanup preserves fixture and account for disposable guest destruction.
 Ordinary-user copied framework execution with empty HOME passed on a
 Mac; a guest run is required to confirm the actual restricted-UID fix.
+
+Hosted attempt #3 proved the direct protected Apple runtime, genuine
+restricted kernel UID/GID/groups and fake own-group read/wheel denial; the
+actual fresh synthetic directory account had the expected inherited Darwin
+groups. System launchd bootstrap returned success and a running PID, but the
+strict separate ps observation did not match before acknowledgment. This
+does not establish a working worker or rollback. The updated fixture matches
+the complete UID and argv with only normal column whitespace, rechecks
+launchd on a mismatched observation, and retries only if the PID was
+confirmed gone/changed. Stable unknown process identity still fails closed.
+On failures only, bounded same-synthetic-UID argv and fixed fake stderr are
+recorded; no arbitrary process environment or private files are read.
+
+The same disposable job now runs the exact independently pinned
+production-shaped fixture **only after** core commit/rollback/withdrawal
+passes. A fresh direct interpreter avoids the first fixture's synthetic
+module cache. It tests mapped actual manager/RootHost, separate root
+supervisor and restricted worker, inherited worker credentials, supervisor
+restart, durable pending recovery, accepted OPEN mutation positive control
+and queued-frame fencing, and explicit withdrawal. It still uses synthetic
+paths/UIDs and fake hardware; no production root installer, actual signer,
+or real-device authority. Cleanup invokes the exact pinned extension
+guard, checking the original label, both shape labels and all real/effective
+fixture UID processes before scratch/account deletion; unconfirmed cleanup
+leaves them for disposable VM destruction.
