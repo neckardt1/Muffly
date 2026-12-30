@@ -48,12 +48,13 @@ class CredentialFixture(unittest.TestCase):
     def test_actual_guard_call_path_with_fake_child_and_files(self):
         driver=self.driver; root=Path("/private/var/tmp/mock-credential-fixture"); python=root/"python/bin/python3.9"
         for result,accepted in [
-            ([445,445,445,445,[445],True,True,True,True],True),
-            ([445,445,445,445,[445,0],True,True,True,True],False),
-            ([445,445,445,445,[445],True,False,True,True],False),
-            ([445,445,445,445,[445],False,True,True,True],False),
-            ([445,445,445,445,[445],True,True,False,True],False),
-            ([445,445,445,445,[445],True,True,True,False],False),
+            ([445,445,445,445,[445],True,True,True,True,True],True),
+            ([445,445,445,445,[445,0],True,True,True,True,True],False),
+            ([445,445,445,445,[445],True,False,True,True,True],False),
+            ([445,445,445,445,[445],False,True,True,True,True],False),
+            ([445,445,445,445,[445],True,True,False,True,True],False),
+            ([445,445,445,445,[445],True,True,True,False,True],False),
+            ([445,445,445,445,[445],True,True,True,True,False],False),
         ]:
             fake=(0,json.dumps(result).encode())
             with patch.object(driver,"credential_dir",return_value=root/"credentials"), \
@@ -62,12 +63,14 @@ class CredentialFixture(unittest.TestCase):
                 if accepted:driver.verify_actual_child(445,root,python)
                 else:
                     with self.assertRaises(RuntimeError):driver.verify_actual_child(445,root,python)
-                self.assertEqual(install.call_count,2)
+                self.assertEqual(install.call_count,4)
                 self.assertEqual(link.call_count,2)
                 seal.assert_any_call(root/"credentials"/"own-link",445)
                 seal.assert_any_call(root/"credentials"/"root-only-link",445,0o700)
                 install.assert_any_call(root/"credentials"/"own-group",b"fixture",445,0o440)
                 install.assert_any_call(root/"credentials"/"wheel-only",b"fixture",0,0o440)
+                install.assert_any_call(root/"credentials"/"stderr-readable",b"",445,0o660)
+                install.assert_any_call(root/"credentials"/"stderr-write-only",b"",445,0o620)
                 self.assertEqual(run.call_args.args[0][0],str(python))
                 self.assertEqual(run.call_args.args[1],445)
 
@@ -98,6 +101,15 @@ class CredentialFixture(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(link.lstat().st_mode),0o550)
             self.assertEqual(stat.S_IMODE(target.stat().st_mode),0o640)
             self.assertEqual(target.read_bytes(),b"fake")
+    def test_actual_read_write_descriptor_permission(self):
+        with tempfile.TemporaryDirectory() as d:
+            f=Path(d)/"stderr";f.touch()
+            f.chmod(0o200)
+            try:
+                with self.assertRaises(PermissionError):os.open(f,os.O_RDWR|os.O_NOFOLLOW)
+                f.chmod(0o600)
+                fd=os.open(f,os.O_RDWR|os.O_NOFOLLOW);os.close(fd)
+            finally:f.chmod(0o600)
     def test_tracked_child_timeout_and_stale_identity(self):
         driver=self.driver
         for running in (True,False):

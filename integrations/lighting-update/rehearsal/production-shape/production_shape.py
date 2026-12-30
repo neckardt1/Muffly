@@ -179,7 +179,7 @@ def bounded_worker_diagnostic(path,uid):
         with os.fdopen(fd,"rb") as f:
             st=os.fstat(f.fileno())
             need(stat.S_ISREG(st.st_mode) and st.st_uid==0 and st.st_gid==uid and
-                 st.st_nlink==1 and stat.S_IMODE(st.st_mode)==0o620,"unsealed fixture log")
+                 st.st_nlink==1 and stat.S_IMODE(st.st_mode)==0o660,"unsealed fixture log")
             f.seek(max(0,st.st_size-4096))
             text=f.read(4096).decode("utf8","replace")
         # Only bounded error summaries, not stack traces, keys or arbitrary
@@ -194,6 +194,22 @@ def bounded_worker_diagnostic(path,uid):
         else:print("Synthetic worker stderr: no bounded error summary",flush=True)
     except (OSError,ValueError,RuntimeError):
         print("Synthetic worker stderr unavailable",flush=True)
+
+def bounded_launchd_log(label):
+    need(re.fullmatch(r"local\.muffly\.prodshape\.[a-f0-9]{32}(?:\.supervisor)?",label),
+         "unknown synthetic diagnostic label")
+    try:
+        r=subprocess.run(["/usr/bin/log","show","--last","3m","--style","compact","--predicate",
+                         'process == "launchd" AND eventMessage CONTAINS[c] "'+label+'"'],
+                         stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=20,
+                         env={"PATH":"/usr/bin:/bin","HOME":"/var/empty"})
+        for line in [x for x in r.stdout[-8192:].decode(errors="replace").splitlines()
+                     if label in x][-10:]:
+            line=re.sub(r"[A-Fa-f0-9]{32,}","[synthetic id]",line)
+            print("Synthetic shape launchd log:","".join(c if c.isprintable() else " " for c in line)[:320],flush=True)
+        print("Synthetic shape launchd log rc:",r.returncode,flush=True)
+    except (OSError,subprocess.SubprocessError):
+        print("Synthetic shape launchd log unavailable",flush=True)
 
 def rehearse(root, runtime_source, node_source, source, uid, vm_gate, python_source, python_inventory):
     # Must be called only by the independently sealed #239 hosted driver
@@ -245,7 +261,9 @@ def rehearse(root, runtime_source, node_source, source, uid, vm_gate, python_sou
     ident=root.name.rsplit("-",1)[1];label="local.muffly.prodshape."+ident;sup=label+".supervisor"
     job=jobs/(label+".plist");sj=jobs/(sup+".plist")
     worker_stderr=base/"worker.stderr"
-    put(worker_stderr,b"",uid,0o620)  # fixed root-owned, service group write-only
+    put(worker_stderr,b"",uid,0o660)  # launchd opens stderr O_RDWR; fixed root-owned, fixture group only
+    st=worker_stderr.lstat();need(stat.S_ISREG(st.st_mode) and st.st_uid==0 and st.st_gid==uid
+                                and st.st_nlink==1 and stat.S_IMODE(st.st_mode)==0o660,"unsealed synthetic stderr")
 
     for n in (label,sup):
         p=subprocess.run(["/bin/launchctl","print","system/"+n],capture_output=True)
@@ -303,6 +321,11 @@ await run({dir,handoff:dir,device,loopback:true,relay:false,port:47581,allowed:i
     locked,enabled=plist(False),plist(True)
     put(code/job.name,locked)
     supervisor_plist=plistlib.dumps(dict(Label=sup,ProgramArguments=[str(python),"-ISB",str(admin/"supervisor_job.py")],KeepAlive=True,RunAtLoad=True,ThrottleInterval=2,ExitTimeOut=5,WorkingDirectory="/private/var/empty",Umask=0o077,StandardOutPath="/dev/null",StandardErrorPath="/dev/null"))
+    for raw_plist in (locked,enabled,supervisor_plist):
+        lint=subprocess.run(["/usr/bin/plutil","-lint","-"],input=raw_plist,
+                            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10,
+                            env={"PATH":"/usr/bin:/bin","HOME":"/var/empty"})
+        need(lint.returncode==0,"invalid synthetic launchd plist")
     put(admin/"supervisor-job.plist",supervisor_plist,0,0o400)
     mapping={
         "/Library/Application Support/MufflyLightingUpdater":str(admin),
@@ -537,6 +560,7 @@ process.stdout.write(JSON.stringify(report));
         print("PASS actual mapped manager withdrawal with supervisor absent",flush=True)
     except BaseException:
         bounded_worker_diagnostic(worker_stderr,uid)
+        bounded_launchd_log(label);bounded_launchd_log(sup)
         raise
     finally:
         manager("stop")

@@ -170,6 +170,22 @@ def launch_summary(raw, returncode):
     return result
 
 
+def label_log(label):
+    # Only exact disposable label, on the already-gated VM; no arbitrary
+    # process, environment or production data. Limit both time and printed
+    # output; this is diagnostics only, never an authority decision.
+    require(re.fullmatch(r"local\.muffly\.vm-integration\.[a-f0-9]{32}",label),
+            "unknown synthetic diagnostic label")
+    pred='process == "launchd" AND eventMessage CONTAINS[c] "'+label+'"'
+    raw=command("/usr/bin/log","show","--last","3m","--style","compact",
+                "--predicate",pred,timeout=20)
+    tail=raw.stdout[-8192:].decode(errors="replace")
+    for line in [x for x in tail.splitlines() if label in x][-10:]:
+        line=re.sub(r"[A-Fa-f0-9]{32,}","[synthetic id]",line)
+        print("Synthetic launchd log:","".join(c if c.isprintable() else " " for c in line)[:320],flush=True)
+    print("Synthetic launchd log rc:",raw.returncode,flush=True)
+
+
 class SystemPort:
     """Actual launchd and separate-user probes; fixture-only Operator protocol."""
     def __init__(self,root,label,approval,fixed,change,verified_pins):
@@ -204,8 +220,13 @@ class SystemPort:
         argv=[str(self.node),str(self.worker),str(self.root)]
         require(p["Label"]==self.label and p["ProgramArguments"]==argv and
                 p["UserName"]==p["GroupName"]=="_mufflyrehearsal" and
-                p["KeepAlive"] is True and p["RunAtLoad"] is True,
+                p["KeepAlive"] is True and p["RunAtLoad"] is True and
+                p.get("StandardOutPath")=="/dev/null" and
+                p.get("StandardErrorPath")==str(self.root/"worker.stderr"),
                 "fixture descriptor drift")
+        log=(self.root/"worker.stderr").lstat()
+        require(stat.S_ISREG(log.st_mode) and log.st_uid==0 and log.st_gid==self.uid
+                and log.st_nlink==1 and stat.S_IMODE(log.st_mode)==0o660,"unsealed synthetic stderr")
         require(hash_bytes(raw)==self.approved.job and hash_bytes(sealed(self.worker))==self.approved.entry,
                 "fixture approval pins differ")
         self.argv=argv
@@ -265,11 +286,15 @@ class SystemPort:
             if row and int(row[1])==self.uid:
                 line=proc.stdout[:512].decode(errors="replace")
                 print("Synthetic argv:", "".join(c if c.isprintable() else " " for c in line),flush=True)
+        try:label_log(self.label)
+        except (OSError,RuntimeError,subprocess.SubprocessError):
+            print("Synthetic launchd log unavailable",flush=True)
         fd=None
         try:
             fd=os.open(self.root/"worker.stderr",os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
             st=os.fstat(fd)
-            require(stat.S_ISREG(st.st_mode) and st.st_uid==0 and st.st_nlink==1,"unknown synthetic log")
+            require(stat.S_ISREG(st.st_mode) and st.st_uid==0 and st.st_gid==self.uid
+                    and st.st_nlink==1 and stat.S_IMODE(st.st_mode)==0o660,"unknown synthetic log")
             print("Synthetic stderr bytes:",st.st_size,flush=True)
             os.lseek(fd,max(0,st.st_size-4096),os.SEEK_SET)
             raw=os.read(fd,4096).decode(errors="replace")
