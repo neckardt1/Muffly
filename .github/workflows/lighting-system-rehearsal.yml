@@ -1,0 +1,65 @@
+# Test-only workflow: initial reviewed main merge plus explicit controlled reruns.
+name: Synthetic updater system-domain rehearsal
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/lighting-system-rehearsal.yml']
+permissions:
+  contents: read
+jobs:
+  synthetic-system-domain:
+    if: github.repository_id == '1466945344' && github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Require fresh hosted arm64 macOS
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${{ runner.environment }}" = github-hosted
+          test "${{ runner.arch }}" = ARM64
+          test "${RUNNER_ENVIRONMENT}" = github-hosted
+          test "${RUNNER_ARCH}" = ARM64
+          /usr/sbin/sysctl -n hw.model | grep -Eq '^VirtualMac[0-9]+,[0-9]+$'
+      - name: Assemble disposable fixture (no production runtime archive)
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture="$GITHUB_WORKSPACE/integrations/lighting-update/rehearsal"
+          src="$GITHUB_WORKSPACE/integrations/lighting-mini"
+          runtime=node-v24.22.3-darwin-arm64
+          curl -fsSL "https://nodejs.org/dist/v24.22.3/$runtime.tar.gz" -o "$RUNNER_TEMP/node.tar.gz"
+          echo "ff6e17d4874b76d272212b908cc020d6e815fba5a6c7eaaa06add725840307fd  $RUNNER_TEMP/node.tar.gz" | /usr/bin/shasum -a 256 -c -
+          /usr/bin/tar -xzf "$RUNNER_TEMP/node.tar.gz" -C "$RUNNER_TEMP"
+          export PATH="$RUNNER_TEMP/$runtime/bin:$PATH"
+          cd "$src"
+          echo "f7ebabe5e627dc54841a0015113db426351019dee0d9feb3b7d525135783d753  pnpm-lock.yaml" | /usr/bin/shasum -a 256 -c -
+          npm exec --yes --package=pnpm@11.25.0 -- pnpm install --ignore-scripts --frozen-lockfile
+          echo "ca92e543a64b8743598857885f5b6691a91d8ab17c409c589c53de79a4560388  $fixture/assemble_ci.py" | /usr/bin/shasum -a 256 -c -
+          /usr/bin/python3 -ISB "$fixture/assemble_ci.py" "$src" "$RUNNER_TEMP/$runtime/bin/node" "$RUNNER_TEMP/FixturePacket.tar" > "$RUNNER_TEMP/packet-pin"
+      - name: Exercise exact fixture with real system launchd inside hosted VM
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture="$GITHUB_WORKSPACE/integrations/lighting-update/rehearsal"
+          DRIVER="$fixture/root_driver_ci.py"
+          DRIVER_SHA=c7bb0c27da994aed2003a0f7ba28dcec55527cc3274eb2e0baf0762b30ae0eec
+          PACKET="$RUNNER_TEMP/FixturePacket.tar"
+          PACKET_SHA="$(cat "$RUNNER_TEMP/packet-pin")"
+          # SHA on generated packet is transit integrity, not an independent
+          # signature. The independently pinned root driver verifies exact
+          # source modules, lockfile and Node binary before loading fixture code.
+          sudo -n /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME=/var/empty /bin/sh -c '
+            set -eu
+            umask 077
+            d=$(/usr/bin/mktemp -d /private/var/tmp/muffly-hosted-driver.XXXXXXXX)
+            trap "/bin/rm -rf \"$d\"" EXIT
+            /bin/cp "$1" "$d/driver.py"
+            /bin/chmod 0400 "$d/driver.py"
+            test "$(/usr/bin/shasum -a 256 "$d/driver.py" | /usr/bin/cut -d " " -f1)" = "$2"
+            RUNNER_ENVIRONMENT=github-hosted RUNNER_ARCH=ARM64 /usr/bin/python3 -ISB "$d/driver.py" "$3" "$4"
+          ' fixture-admin "$DRIVER" "$DRIVER_SHA" "$PACKET" "$PACKET_SHA"

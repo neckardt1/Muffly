@@ -1,0 +1,37 @@
+# Disposable hosted Lighting updater system-domain rehearsal
+
+This is a test-only workflow and synthetic fixture for reviewing the Lighting
+updater, not a product release or a privileged installer. Its initial reviewed merge triggers one hosted test via a main push restricted to this workflow file;
+explicit controlled reruns remain available. Both are restricted to Muffly's main branch and repository ID and a GitHub-hosted
+ARM64 Apple virtual Mac. It is not triggered by PRs, schedules, other branch pushes, or ordinary product/fixture-only updates. No
+private or production paths, Matter devices, credentials, release tokens,
+signing authority or uploaded runtime archive. It requests only contents-read
+permission. GitHub standard hosted runners are free on public repositories:
+https://docs.github.com/en/actions/reference/runners/github-hosted-runners.
+
+The workflow verifies exact Node distribution and lockfile, reconstructs a
+synthetic loopback-only fake renderer runtime under its ordinary runner user,
+and pins the exact driver before using root *only inside the disposable hosted
+VM*. The root driver refuses the real Mini and any guest with production
+sentinels; it verifies the immutable source pins, temporary package structure
+and exact Node binary, provisions a uniquely scoped disabled-login synthetic
+UID, executes the fixture system launchd job, and checks cleanup. It uses
+fixture-specific callbacks with shared fixed Supervisor/Publisher/guard/gate
+logic to test actual system-domain commit with fresh PID and stable identity,
+failed trial measured identity/rollback, and explicit withdrawal/bootout.
+No real service paths or controller inputs.
+
+The dynamic generated packet hash checks transit integrity, not independent
+approval of a generated package. The root driver's independently reviewed
+module fingerprints and exact Node/runtime source pins are authoritative, and
+all dynamic third-party dependency code executes only at the synthetic UID
+in the disposable guest. Fake renderer replaces the actual Matter adapter.
+
+**This is not yet evidence that system launchd has run successfully.** Review
+the exact workflow and fixture before merge or dispatch, and read the actual
+results. Even if green, this tests shared transitions with a synthetic port;
+it does not by itself prove the final production-shaped supervisor/manager,
+crash/reboot and queued RPC cases or authorize any actual Mini installation.
+The independent combined operator bootstrap remains separately reviewed and
+hard-disabled. No release-signing workflow or production settings are part of
+this PR.
