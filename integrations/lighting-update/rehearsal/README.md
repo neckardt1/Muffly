@@ -35,3 +35,13 @@ crash/reboot and queued RPC cases or authorize any actual Mini installation.
 The independent combined operator bootstrap remains separately reviewed and
 hard-disabled. No release-signing workflow or production settings are part of
 this PR.
+
+The first hosted run reached the root fixture but failed prior to worker
+bootstrap because Darwin supplies intrinsic groups even for a disabled
+account. The narrow policy now accepts only recognized inherited groups also
+present for the stock daemon, rejects admin/wheel/staff/Lighting or direct
+extra memberships, and proves the actual restricted child real/effective
+UID/GID and dropped kernel supplementary groups using Darwin's unversioned
+libc getgroups(2), not Python's directory-membership view. A synthetic root-owned
+fixture confirms own-group read succeeds and wheel-only read is denied. Any mismatch still fails
+closed. This tests only a disposable hosted identity, not a live Mini.

@@ -6,6 +6,7 @@ fixed root plus job file. Import *only* in an independently authenticated
 root-owned test packet inside a disposable guest.
 """
 import fcntl
+import grp
 import hashlib
 import json
 import os
@@ -33,6 +34,37 @@ def command(*args, timeout=35):
                           cwd="/private/var/empty")
 
 
+def restricted_group_set(uid, groups, daemon_groups, names, direct, excluded=None):
+    # macOS grants intrinsic groups even to a newly disabled local identity.
+    # Accept only the same known inherent groups as the stock daemon account,
+    # never direct extra memberships, admin/wheel/staff or the Lighting GID.
+    forbidden = {0, 20, 80}
+    if excluded is not None:
+        forbidden.add(excluded)
+    if uid not in groups or groups & forbidden or not direct <= {uid}:
+        return False
+    inherited = groups - {uid}
+    if not inherited <= daemon_groups:
+        return False
+    for gid in inherited:
+        name = names.get(gid, "")
+        if (gid, name) in {(12, "everyone"), (61, "localaccounts"), (100, "_lpoperator")}:
+            continue
+        if 700 <= gid < 800 and re.fullmatch(r"com\.apple\.sharepoint\.group\.[1-9][0-9]*", name):
+            continue
+        return False
+    return True
+
+
+def restricted_memberships(name, uid, excluded=None):
+    daemon = pwd.getpwnam("daemon")
+    groups = set(os.getgrouplist(name, uid))
+    common = set(os.getgrouplist(daemon.pw_name, daemon.pw_gid)) - {daemon.pw_gid}
+    names = {gid: grp.getgrgid(gid).gr_name for gid in groups}
+    direct = {g.gr_gid for g in grp.getgrall() if name in g.gr_mem}
+    return restricted_group_set(uid, groups, common, names, direct, excluded)
+
+
 def vm_gate():
     """One-way fixture guard. A developer host or production Mini is ineligible."""
     require(sys.platform == "darwin" and os.geteuid() == 0 and
@@ -51,9 +83,20 @@ def vm_gate():
         result=command("/bin/launchctl","print","system/"+label)
         require(result.returncode == 113,"production-label sentinel exists")
     account=pwd.getpwnam("_mufflyrehearsal")
-    require(400 <= account.pw_uid < 500 and account.pw_uid == account.pw_gid and
-            account.pw_shell == "/usr/bin/false" and
-            set(os.getgrouplist(account.pw_name,account.pw_gid)) == {account.pw_gid},
+    group=grp.getgrnam("_mufflyrehearsal")
+    # Log only disposable guest's synthetic account policy metadata.
+    groups = set(os.getgrouplist(account.pw_name, account.pw_gid))
+    print("Fixture account uid/gid", account.pw_uid, account.pw_gid,
+          "group IDs", sorted(groups), "disabled shell", account.pw_shell == "/usr/bin/false", flush=True)
+    try:
+        pwd.getpwnam("_mufflylighting")
+    except KeyError:
+        pass
+    else:
+        raise RuntimeError("production identity sentinel exists")
+    require(400 <= account.pw_uid < 500 and account.pw_uid == account.pw_gid == group.gr_gid and
+            account.pw_shell == "/usr/bin/false" and account.pw_dir == "/var/empty" and
+            not group.gr_mem and restricted_memberships(account.pw_name,account.pw_gid),
             "separate synthetic, non-login UID required")
     return account.pw_uid
 
