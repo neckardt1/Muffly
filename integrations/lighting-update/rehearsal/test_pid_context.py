@@ -38,6 +38,16 @@ class PidContext(unittest.TestCase):
             "last terminating signal":"9: SIGKILL"})
         self.assertEqual(port.launch_summary(b"state = running\nstate = waiting\nlast exit code = arbitrary secret",0),{"print_rc":0})
         self.assertEqual(port.launch_summary(b"",113),{"print_rc":113})
+    def test_label_log_does_not_include_unrelated_lines(self):
+        key="local.muffly.vm-integration."+"a"*32
+        raw=(key+" EACCES on synthetic stderr\nother process secret\n").encode()
+        with patch.object(port,"command",return_value=SimpleNamespace(stdout=raw,returncode=0)) as cmd, patch("builtins.print") as output:
+            port.label_log(key)
+            self.assertIn(key,cmd.call_args.args[-1])
+            self.assertNotIn("other process secret",str(output.call_args_list))
+            self.assertIn("EACCES on synthetic stderr",str(output.call_args_list))
+            with self.assertRaises(RuntimeError):port.label_log("wrong label")
+            cmd.assert_called_once()
     def test_direct_preflight_success_and_failed_readiness_cleanup(self):
         fixture=runpy.run_path(str(Path(__file__).parent/"root_driver_ci.py"))
         fn=fixture["direct_worker_preflight"]
