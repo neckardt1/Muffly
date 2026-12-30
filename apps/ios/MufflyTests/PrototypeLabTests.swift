@@ -65,3 +65,44 @@ struct PrototypeLabTests {
         #expect(try Data(contentsOf: journal.file) == unexpected)
     }
 }
+
+extension PrototypeLabTests {
+    @Test func separateDecisionsKeepTheOriginalReceiptAndIndependentOutcomes() throws {
+        let original = PilotReply(.pick, variant: .grid, note: "Sample", live: false)
+        let marks = PilotReply(.pick, variant: .compare, note: "", live: false, decision: .marks)
+        let neither = PilotReply(.neither, variant: nil, note: "", live: true, decision: .marks)
+        let replies = [original, marks, neither]
+        #expect(original.decisionID == "camera.review.second-round")
+        #expect(PilotReply.current(in: replies) == original)
+        #expect(PilotReply.current(in: replies, decision: .marks) == neither)
+        #expect(marks.receipt.contains("camera.review.selection-marks"))
+        #expect(marks.receipt.contains("Checks only"))
+        #expect(original.receipt.contains("Switch rounds"))
+        #expect(!marks.receipt.contains(original.decisionID))
+    }
+
+    @Test func promptsAreBoundToTheOwnerScreenDecisionAndRevision() throws {
+        let owner = UUID()
+        let text = "  Sample question\n**verbatim**  "
+        func data(id: String = PilotSource.screenID, decision: String = PilotReply.decision,
+                  revision: String = PilotReply.revision) throws -> Data {
+            let state: [String: Any] = [
+                "owner": owner.uuidString, "decision": decision, "revision": revision,
+                "prompts": [["sentAt": "2026-01-02T12:00:00Z", "text": text],
+                            ["sentAt": "2026-01-02T13:00:00Z", "text": "Second sample"]]]
+            return try JSONSerialization.data(withJSONObject: ["id": id, "state": state, "html": "Ignored"])
+        }
+        let payload = try data()
+        let prompts = try PilotSource.read(payload, for: owner)
+        #expect(prompts.map(\.text) == [text, "Second sample"])
+        #expect(try PilotSource.read(payload, for: UUID()).isEmpty)
+        #expect(try PilotSource.read(data(id: "another-screen"), for: owner).isEmpty)
+        #expect(try PilotSource.read(data(decision: "unrelated"), for: owner).isEmpty)
+        #expect(try PilotSource.read(data(revision: "stale"), for: owner).isEmpty)
+        #expect(try PilotSource.read(Data("null".utf8), for: owner).isEmpty)
+        #expect(try PilotSource.read(Data(), for: owner).isEmpty)
+        #expect(throws: DecodingError.self) { try PilotSource.read(Data("{}".utf8), for: owner) }
+        let reply = PilotReply(.pick, variant: .compare, note: "", live: true)
+        #expect(!reply.receipt.contains(text))
+    }
+}

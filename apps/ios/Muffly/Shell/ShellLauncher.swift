@@ -31,7 +31,8 @@ struct AppBadge: View {
 }
 
 struct ShellLauncher: View {
-    let owner: UUID?
+    let account: PhotoAccount
+    private var owner: UUID? { account.userID }
     @State private var showLab = false
     let catalog: ShellCatalog
     let now: Date
@@ -79,8 +80,10 @@ struct ShellLauncher: View {
         }
         .onAppear { Task { await refresh() } }
         .refreshable { await refresh() }
+        .onChange(of: owner) { showLab = false }
         .fullScreenCover(isPresented: $showLab) {
-            PrototypeLab(journal: PilotJournal(owner: owner)).id(owner)
+            PrototypeLab(journal: PilotJournal(owner: owner),
+                         api: owner.map { AccountAPI(account: account, owner: $0) }).id(owner)
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
