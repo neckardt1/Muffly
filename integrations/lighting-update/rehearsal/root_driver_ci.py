@@ -1,10 +1,10 @@
 """Disposable hosted Apple virtual Mac only. Independent packet and driver pins required."""
-import hashlib, io, json, os, pathlib, plistlib, pwd, grp, re, secrets, shutil, stat, subprocess, sys, tarfile, tempfile, time, posixpath
+import hashlib, io, json, os, pathlib, plistlib, pwd, grp, re, secrets, shutil, stat, subprocess, sys, signal, tarfile, tempfile, time, posixpath
 P=pathlib.Path
 def need(ok,msg):
     if not ok: raise RuntimeError(msg)
 def digest(b):return hashlib.sha256(b).hexdigest()
-SOURCE_PINS={'authority.mjs': 'a071b6d14ee59b98e5c07eb015da535217696ee8a06fc7a292195eceabd5987e', 'checkpoint.mjs': '60fbddd0c15da209768e7b06ba7d5c22bd687c3526c6182bebdc5a4ad083099a', 'fake.js': '37ba4e0011e7e94608d90c46f98b3352d04b8fca117efeb6129aaedc56408db3', 'fixture_selector.py': '7bacd7da4ea0bdcff8276957a8895b3ea17be505ba7870985159f95713deaec7', 'gate.py': '7d93281168582b6d37d9dc73a3e43be7c9e9b8f88a6f27ea14590752c408b94d', 'guarded.mjs': '066914ac780c5bedce956df5f9523ccd70dc0410f2d73b2994fb9c645b5b3fc6', 'release.py': '2dc4988ad50155f98fa9259b153439b695d655d4b6903a6ef5a46d824300e241', 'supervisor.py': '023046668113beae1254d695fd8fb78894e24f6fec35527d78eded5aedb8b113', 'system_fixture_probe.mjs': 'c7617a635acc400e2d0a8b65768ba56a99240149840b07922c7b8d1c5ce517da', 'system_fixture_worker.mjs': '8a9e0dcddfd841a476274fb1e0a0354e079979af7def6b037417773b0745f13d', 'system_integration_port.py': '687c572eaa0334531cbd513fbbe18b684fab0a665471752302bdc2298569b80e', 'update.py': 'dace8afe9e5d48ce995be947e0927297984fefe741703b8e7a36d1dcd8d3ba51'}
+SOURCE_PINS={'authority.mjs': 'a071b6d14ee59b98e5c07eb015da535217696ee8a06fc7a292195eceabd5987e', 'checkpoint.mjs': '60fbddd0c15da209768e7b06ba7d5c22bd687c3526c6182bebdc5a4ad083099a', 'fake.js': '37ba4e0011e7e94608d90c46f98b3352d04b8fca117efeb6129aaedc56408db3', 'fixture_selector.py': '7bacd7da4ea0bdcff8276957a8895b3ea17be505ba7870985159f95713deaec7', 'gate.py': '7d93281168582b6d37d9dc73a3e43be7c9e9b8f88a6f27ea14590752c408b94d', 'guarded.mjs': '066914ac780c5bedce956df5f9523ccd70dc0410f2d73b2994fb9c645b5b3fc6', 'release.py': '2dc4988ad50155f98fa9259b153439b695d655d4b6903a6ef5a46d824300e241', 'supervisor.py': '023046668113beae1254d695fd8fb78894e24f6fec35527d78eded5aedb8b113', 'system_fixture_probe.mjs': 'c7617a635acc400e2d0a8b65768ba56a99240149840b07922c7b8d1c5ce517da', 'system_fixture_worker.mjs': '2bda6cc2e5d431fde01835a903bc0c9486c1f1552b703c96e85c9c9641825df7', 'system_integration_port.py': '687c572eaa0334531cbd513fbbe18b684fab0a665471752302bdc2298569b80e', 'update.py': 'dace8afe9e5d48ce995be947e0927297984fefe741703b8e7a36d1dcd8d3ba51'}
 RUNTIME_PINS={'authorize.js': '36d0f07b8b946f8a3890f8841604f956b75c22e5ad2dc00662fece9b8534e974', 'botan.js': 'f8549f3f70ad9d11a03a3ecf566885abbe26610c8497092627f15f2bd3380d70', 'checkpoints.js': '1ebaa7a39a0164dd759338a44f2e8aec2a11cfcfc66369fe0a541ae46b6a18e6', 'code.js': '05ea0e2f60c0670f8030b89df7fac185db6fb53aaff18a2ee76db84216d33e5d', 'files.js': '6dd4270367cb5d0c5103f53884063dbf379a06e36f314228c9d5e5e84ca8f1e7', 'inspect.js': 'f17d405e650e988b18986aadaf64ac4228d96eed2e05826cc56960be4eba72f8', 'local-route.js': '0d4a24db9bf2e48b4219396e5d8762b380a7a9b58687bc2e8cc8ab73d9448f8b', 'matter.js': '03b71fd7f1dbeb4ab0964f8de360ca4f61d5d1f2d518029b7ab3fc4707cff7cb', 'operator.js': '1790efc9ddd7ddab30d6e8a0b733be1375114551e3542e343b876d5d91d0f91f', 'package.json': '3496541d7a5f1ac2ed177e095982495fa3ee325e538c75ff893f47697ca95cb7', 'pairing.js': '6dbb37189388964f6a9211e5087910303908b569b48b8e2418b1c6fcae8b094a', 'pnpm-lock.yaml': 'f7ebabe5e627dc54841a0015113db426351019dee0d9feb3b7d525135783d753', 'run.js': 'b1bcfd5f766fbb11a2c82d73f399277214d68317edb05763d09618adc85ae1e8', 'schedule.js': '5366dc01534768494dfa59aa5d4af01b976912ebe541aebfaeee729c506ab4a0', 'scheduler.js': '279fcc5e0309d4816d03c22a9c51d76c41e6140eaa76fdbd4f223b2d46f2bd4b', 'serve.js': '0deae63fda95ff085bb1dc2d9ca8528901be042cce4bc7785096819d089cc2f7', 'transport.js': '4c0835cf6850c3efc3d50c00902ee0cc59efba761888185b57c271da72fd82ff', 'actions.js': '87cdccfbb48cdf2ee67db0a6db5e3465f10e750255fff3ff99411f3c28de7d36', 'observations.js': '5b1fa0cda919eacc9a454869ebb30844002620388dd9650eebad45b941344334', 'known-key.js': '8ec20612f267539963b339a018fcbf4ee534a0ee77a7ac3e33dc572d241eebab'}
 NODE_PIN="ba7073582822078d8c90bca3facacc46690bc5366fab4b815aeef9148cd6e854"
 def canonical(o):return json.dumps(o,sort_keys=True,separators=(',',':')).encode()
@@ -30,7 +30,128 @@ def account():
         run(ds,'.','-create',path)
         for k,v in opts.items():run(ds,'.','-create',path,k,v)
     return uid
-def verify_actual_child(uid):
+PROTECTED_PYTHON=P("/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/bin/python3.9")
+
+
+def root_protected(path):
+    if path.resolve(strict=True)!=path:return False
+    for part in (path,*path.parents):
+        st=part.lstat()
+        if st.st_uid!=0 or st.st_mode&0o022:return False
+        r=cmd("/bin/ls","-lde",str(part))
+        if r.returncode!=0 or not r.stdout.split() or b"+" in r.stdout.split()[0]:return False
+    return True
+
+
+def python_inventory(root):
+    need(root.resolve(strict=True)==root,"indirect Python runtime root")
+    entries={};acl_paths=[]
+    for p in sorted([root,*root.rglob("*")]):
+        st=p.lstat()
+        need(st.st_uid==0,"non-root Python runtime entry")
+        if stat.S_ISLNK(st.st_mode):
+            need(not os.path.isabs(os.readlink(p)) and root in p.resolve(strict=True).parents,"external Python runtime link")
+            item="->"+os.readlink(p)
+        elif stat.S_ISDIR(st.st_mode):
+            acl_paths.append(p)
+            need(not st.st_mode&0o022,"writable Python runtime directory");item="/"
+        else:
+            acl_paths.append(p)
+            need(stat.S_ISREG(st.st_mode) and st.st_nlink==1 and not st.st_mode&0o022 and st.st_size<=64*1024*1024,
+                 "unsafe Python runtime file")
+            item=[digest(p.read_bytes()),bool(st.st_mode&0o111)]
+        entries[str(p.relative_to(root))]=item
+    for off in range(0,len(acl_paths),80):
+        batch=acl_paths[off:off+80]
+        r=cmd("/bin/ls","-lde",*map(str,batch))
+        lines=r.stdout.splitlines()
+        need(r.returncode==0 and len(lines)==len(batch) and all(b"+" not in line.split()[0] for line in lines),
+             "unexpected Python runtime ACL")
+    return digest(canonical(entries))
+
+
+def check_python_signature(path):
+    for item in (path,path.parent.parent/"Python3"):
+        need(cmd("/usr/bin/codesign","--verify","--strict","-R=anchor apple",str(item)).returncode==0,
+             "Python runtime Apple code signature not verified")
+
+
+def prepare_direct_python(root,uid):
+    # Prefer the already protected CLT framework on the disposable VM. If not
+    # present, use the root-started interpreter's real framework and seal its
+    # exact snapshot inside this root-private synthetic fixture (no upload).
+    if PROTECTED_PYTHON.exists() and root_protected(PROTECTED_PYTHON):
+        source=PROTECTED_PYTHON.parent.parent
+        check_python_signature(PROTECTED_PYTHON)
+        inventory=python_inventory(source)
+        path=PROTECTED_PYTHON
+    else:
+        actual=P(sys.executable).resolve(strict=True)
+        source=actual.parent.parent
+        need(actual.name=="python3.9" and actual.parent.name=="bin" and source.name=="3.9" and
+             source.parent.name=="Versions" and source.parent.parent.name=="Python3.framework",
+             "unexpected direct Apple Python layout")
+        # Copy fallback only if the actual root-started binary has a fully
+        # protected source ancestry too; never copy from an admin-writable
+        # application parent. Standard hosted macOS includes protected CLT.
+        need(root_protected(actual),"no fully protected direct Apple Python source")
+        check_python_signature(actual)
+        inventory=python_inventory(source)
+        dest=root/"python";shutil.copytree(source,dest,symlinks=True)
+        for p in [dest,*dest.rglob("*")]:
+            st=p.lstat()
+            if stat.S_ISLNK(st.st_mode):os.lchown(p,0,uid)
+            else:seal(p,uid,0o550 if stat.S_ISDIR(st.st_mode) or st.st_mode&0o111 else 0o440)
+        need(root_protected(actual) and python_inventory(dest)==inventory==python_inventory(source),
+             "Python runtime copy changed")
+        path=dest/"bin/python3.9"
+        check_python_signature(path)
+    install(root/"python.json",canonical({"path":str(path),"inventory":inventory}),uid,0o440)
+    print("Verified direct Apple Python runtime (protected CLT or sealed fixture copy)",inventory,flush=True)
+    return path
+
+
+def run_restricted_child(argv,uid,timeout):
+    # A new, tracked session prevents a timed-out developer shim/helper from
+    # lingering. Signal only the still-owned child group after actual UID,
+    # PGID and SID verification. Unknown cleanup is handled by the outer
+    # disposal guard; do not race a stale/reused PID.
+    p=subprocess.Popen(argv,user=uid,group=uid,extra_groups=[],start_new_session=True,
+                       umask=0o077,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                       env={"PATH":"/usr/bin:/bin","HOME":"/var/empty"},cwd="/private/var/empty")
+    try:
+        out,_=p.communicate(timeout=timeout)
+        return p.returncode,out
+    except subprocess.TimeoutExpired:
+        signaled=False
+        if p.poll() is None:
+            try:
+                actual=cmd("/bin/ps","-p",str(p.pid),"-o","uid=")
+                if (actual.returncode==0 and actual.stdout.strip()==str(uid).encode() and
+                        os.getpgid(p.pid)==p.pid and os.getsid(p.pid)==p.pid and p.poll() is None):
+                    os.killpg(p.pid,signal.SIGKILL);signaled=True
+            except (OSError,subprocess.SubprocessError):
+                pass
+        if signaled:
+            try:p.wait(timeout=5)
+            except subprocess.TimeoutExpired:pass
+        raise RuntimeError("Synthetic direct interpreter timed out; tracked group signal="+str(signaled)+
+                           "; preserve fixture unless absence confirmed")
+    finally:
+        # No context-manager implicit wait on a potentially unknown child group.
+        if p.stdout is not None:p.stdout.close()
+
+
+def credential_dir(fixture_root,uid):
+    root=fixture_root/"credentials"
+    root.mkdir(mode=0o700)
+    # umask 077 masks mkdir's group bits; seal explicitly after chown.
+    seal(root,uid,0o750)
+    need(stat.S_IMODE(root.stat().st_mode)==0o750,"fixture credential directory mode differs")
+    return root
+
+
+def verify_actual_child(uid,fixture_root,python):
     # macOS Python os.getgroups() uses DARWIN_EXTSN and reports the directory
     # user's access list, not the setgroups() process credential. The legacy,
     # unversioned libc symbol invokes the actual kernel getgroups(2).
@@ -57,21 +178,17 @@ sys.exit(not (ids==[u]*4 and set(groups)=={u} and own and denied))
 """
     # Disposable root-owned positive and negative permission controls. The
     # restricted child only reads these fake bytes, not any real filesystem data.
-    with tempfile.TemporaryDirectory(prefix="muffly-credential-fixture-",dir="/private/var/tmp") as d:
-        root=P(d);os.chown(root,0,uid);root.chmod(0o750)
-        install(root/"own-group",b"fixture",uid,0o440)
-        install(root/"wheel-only",b"fixture",0,0o440)
-        p=subprocess.run(["/usr/bin/python3","-ISB","-c",check,str(uid),str(root)],
-                         user=uid,group=uid,extra_groups=[],umask=0o077,stdin=subprocess.DEVNULL,
-                         stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=15,
-                         env={"PATH":"/usr/bin:/bin","HOME":"/var/empty"},cwd="/private/var/empty")
-    need(0<len(p.stdout)<=512,"actual synthetic child privilege-drop evidence absent")
-    result=json.loads(p.stdout)
+    root=credential_dir(fixture_root,uid)
+    install(root/"own-group",b"fixture",uid,0o440)
+    install(root/"wheel-only",b"fixture",0,0o440)
+    returncode,out=run_restricted_child([str(python),"-ISB","-c",check,str(uid),str(root)],uid,45)
+    need(0<len(out)<=512,"actual synthetic child privilege-drop evidence absent")
+    result=json.loads(out)
     need(type(result) is list and len(result)==7 and all(type(x) is int for x in result[:4]) and
          type(result[4]) is list and all(type(x) is int for x in result[4]) and
          type(result[5]) is bool and type(result[6]) is bool,"invalid synthetic child evidence")
     print("Synthetic child kernel UID/GID/groups and fixture read/denial",result,flush=True)
-    need(p.returncode==0 and result[:4]==[uid]*4 and set(result[4])=={uid} and result[5:] == [True,True],
+    need(returncode==0 and result[:4]==[uid]*4 and set(result[4])=={uid} and result[5:] == [True,True],
          "actual child credential drop or group boundary failed")
     print("PASS actual synthetic child UID/GID, kernel groups, own-group read and wheel denial",flush=True)
 
@@ -229,9 +346,11 @@ def main():
         uid=account()
         cleaned=False
         try:
-            verify_actual_child(uid)
             root=P('/private/var/tmp/muffly-system-integration-'+secrets.token_hex(16));root.mkdir();seal(root,uid,0o750)
-            try:exercise(root,stage,uid)
+            try:
+                python=prepare_direct_python(root,uid)
+                verify_actual_child(uid,root,python)
+                exercise(root,stage,uid)
             finally:
                 label='local.muffly.vm-integration.'+root.name.rsplit('-',1)[1]
                 need(cmd('/bin/launchctl','print','system/'+label).returncode==113 and

@@ -45,3 +45,20 @@ UID/GID and dropped kernel supplementary groups using Darwin's unversioned
 libc getgroups(2), not Python's directory-membership view. A synthetic root-owned
 fixture confirms own-group read succeeds and wheel-only read is denied. Any mismatch still fails
 closed. This tests only a disposable hosted identity, not a live Mini.
+
+The second hosted attempt passed VM and pinned fixture assembly but the
+restricted synthetic child invoking Apple's developer-tool shim
+/usr/bin/python3 timed out, with unconfirmed surviving UID process cleanup.
+The updated driver uses the exact root-protected direct CLT binary when
+available, otherwise snapshots the root-started Apple Python framework
+into the sealed disposable fixture **only if its own source ancestry is
+root-protected**. Both paths verify binary/core signatures against the
+explicit Apple anchor and source/copy inventory and ACLs. The hosted macOS
+26 ARM64 image includes Command Line Tools; unexpected absence or unsafe
+ancestry fails closed instead of copying from an admin-writable app parent. The credential and worker selector
+children invoke only this fixed direct binary, never xcrun. The timeout
+path uses a new tracked child session and signals its group only when
+the actual UID/PGID/SID and still-owned process are confirmed; unknown
+cleanup preserves fixture and account for disposable guest destruction.
+Ordinary-user copied framework execution with empty HOME passed on a
+Mac; a guest run is required to confirm the actual restricted-UID fix.
