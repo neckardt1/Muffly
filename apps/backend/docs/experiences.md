@@ -60,6 +60,22 @@ select muffly_private.reply($1, $2, '{"feedback":"Check the load"}'::jsonb);
 
 One transaction merges the supplied top-level keys into the latest state for the app and resolves only that work ID. The usual private refresh signal updates open screens. Omit draft fields to preserve them. A first reply returns true. An exact retry returns false without overwriting newer work. A conflicting or unrelated reply raises `PT409`. Both helpers are private to the operator.
 
+### Prototype Lab voice notes
+
+A signed-in **Send to Dot** can attach a 90-second M4A (up to 1 MiB) to a reviewed comment and screen timeline. The existing feedback RPC accepts an optional `voice` object containing `sha256` and base64 `m4a`. The request ID binds the exact reviewed feedback and digest. A digest alone checks an existing receipt. A retry cannot restore expired audio. The receipt reports whether the wake was accepted or resolved (`sent`) and whether audio was retrievable at that time (`available`). It cannot establish that anyone listened.
+
+For a `prototype-lab` / `prototype.feedback` outcome with `detail.audio_sha256`, the private SQL reader takes the same verified owner and work ID as `read_outcome`, plus a zero-based byte offset.
+
+```sql
+select muffly_private.read_prototype_audio($1, $2, $3);
+```
+
+The result contains `offset`, total `bytes`, `sha256`, `expires_at` and a base64 `m4a` slice. Each full slice covers 12,288 bytes. Concatenating the slices in order reconstructs the base64 clip. Null means unavailable. Check the offsets, total length and digest against the outcome before decoding untrusted media. Keep audio and encoded slices out of logs and replies. Only the digest stays in feedback history.
+
+The reader expires after 24 hours. The `muffly-purge-prototype-audio` pg_cron job removes expired rows every five minutes. New voice submissions fail atomically if the job is missing or disabled. Deployment requires an active job under the feedback function owner and verification of successful cleanup. The phone deletes the protected retry copy on acknowledgement, limits retries with local bytes to 24 hours and prunes stale files on Lab entry.
+
+### Open work
+
 To inspect the broader inbox or close an outcome without a reply, use the reference from the inbox.
 
 ```sql

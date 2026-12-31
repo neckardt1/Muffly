@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Record a voice note as you explore a prototype. Audio stays on this iPhone unless you share it. Review the text before sending it to Dot.</string>
+    <string>Record a voice note as you explore a prototype. Send to Dot shares the original recording with your reviewed note and screen timeline.</string>
     <key>NSBonjourServices</key>
     <array><string>_muffin-pair._udp</string></array>
     <key>NSLocalNetworkUsageDescription</key>
