@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Record a voice note as you explore a prototype. Audio stays on this iPhone unless you share it. Review the text before sending it to Dot.</string>
     <key>NSBonjourServices</key>
     <array><string>_muffin-pair._udp</string></array>
     <key>NSLocalNetworkUsageDescription</key>

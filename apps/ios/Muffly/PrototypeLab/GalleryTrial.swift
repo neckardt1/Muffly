@@ -36,6 +36,7 @@ struct GalleryTrial: View {
                 CoastLoupe(roll: roll, first: id) { focus = nil }
             }
         }.buttonStyle(.plain)
+            .labScreen(focus != nil ? .photo : roll.comparing != nil ? .compare : roll.byTime ? .time : .score)
             .sensoryFeedback(.selection, trigger: roll.selected.count)
             .alert("Simulated save", isPresented: $saved) {
                 Button("Back to Lab") { dismiss() }

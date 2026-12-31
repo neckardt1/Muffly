@@ -14,6 +14,8 @@ struct PilotReply: Codable, Identifiable, Equatable {
         case pick = "Pick"
         case neither = "Neither"
     }
+    // Revisions fingerprint trial designs. Exclude the single .labScreen(...) observer
+    // line in each instrumented source. Feedback already carries the app build separately.
     static let decision = CameraDecision.rounds.id
     // SHA-256 prefix of GalleryTrial.swift, CoastRoll.swift, CoastLoupe.swift and PilotCoast.png, in order.
     static let revision = "coast-9b0aeafa639b"
@@ -162,6 +164,8 @@ struct PrototypeLab: View {
     let api: AccountAPI?
     @Environment(\.dismiss) private var dismiss
     @State private var replies = [PilotReply]()
+    @State private var voices = Dictionary(uniqueKeysWithValues: CameraDecision.allCases.map { ($0, LabVoice()) })
+    @State private var confirmExit = false
     @State private var sending = Set<UUID>()
     @State private var failed = false
     @State private var unavailable = false
@@ -183,7 +187,7 @@ struct PrototypeLab: View {
                             OriginalPrompts(api: api)
                         }
                         DecisionCard(
-                            decision: decision, history: replies.filter(decision.contains),
+                            decision: decision, voice: voices[decision]!, history: replies.filter(decision.contains),
                             unavailable: unavailable, signedIn: api != nil, sending: sending, save: send)
                     }
                     if api != nil {
@@ -197,9 +201,22 @@ struct PrototypeLab: View {
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Prototype Lab").navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") {
+                        if voices.values.contains(where: { $0.phase != .idle }) { confirmExit = true }
+                        else { dismiss() }
+                    }
+                }
+            }
+            .confirmationDialog("Discard unsent voice notes?", isPresented: $confirmExit, titleVisibility: .visible) {
+                Button("Discard and leave", role: .destructive) {
+                    voices.values.forEach { $0.discard() }
+                    dismiss()
+                }
+                Button("Keep reviewing", role: .cancel) {}
             }
             .onAppear {
+                _ = LabVoiceClip.cleanAtFirstEntry
                 do {
                     replies = try journal.read()
                     unavailable = false
@@ -255,6 +272,7 @@ struct PrototypeLab: View {
 
 private struct DecisionCard: View {
     let decision: CameraDecision
+    let voice: LabVoice
     let history: [PilotReply]
     let unavailable: Bool
     let signedIn: Bool
@@ -289,6 +307,7 @@ private struct DecisionCard: View {
             } else {
                 heading
             }
+            if running == nil && voice.phase != .idle { voiceBar(nil) }
             if decision == .pair || optionalOpen {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(decision.question).font(.title2.bold()).accessibilityAddTraits(.isHeader)
@@ -329,12 +348,27 @@ private struct DecisionCard: View {
             if note.isEmpty, let picked = choice?.variant { target = picked }
         }
         .fullScreenCover(item: $running) { variant in
-            switch variant {
-            case .lightTable: LightTable()
-            case .cut: CutView()
-            case .compare, .grid: GalleryTrial(variant: variant)
+            VStack(spacing: 0) {
+                voiceBar(variant)
+                Group {
+                    switch variant {
+                    case .lightTable: LightTable()
+                    case .cut: CutView()
+                    case .compare, .grid: GalleryTrial(variant: variant)
+                    }
+                }
+                .onPreferenceChange(LabScreenKey.self) { voice.screen = $0 }
+            }
+            .onDisappear {
+                voice.interrupt()
+                if voice.phase == .idle { voice.message = nil; voice.receipt = nil }
             }
         }
+    }
+
+    private func voiceBar(_ variant: GalleryVariant?) -> some View {
+        LabVoiceBar(voice: voice, decision: decision, running: variant, signedIn: signedIn,
+                    history: history, sending: sending, save: save)
     }
 
     private var heading: some View {
