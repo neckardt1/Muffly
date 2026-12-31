@@ -144,4 +144,56 @@ with patch.object(runner, "uses_live_baseline", lambda config: config == cfg), \
           f"update {history} set statements=array['alter table public.fixture add column note text'] "
           "where name='fixture_note'", "migration ledger differs from Git at " + candidate)
 
+    # Reproduce the hosted order on this loopback source. Use the actual SQL files
+    # and substitute only the fixture's own base commit, like the fixture pins above.
+    shell("git", "switch", "-q", "--detach", head)
+    repo = Path(__file__).resolve().parents[1]
+    for name in (runner.FEEDBACK, runner.HEIC):
+        (migrations / name).write_bytes((repo / migrations / name).read_bytes())
+    shell("git", "add", str(migrations))
+    shell("git", "commit", "-qm", "reconcile recorded feedback and append HEIC")
+    args.release = shell("git", "rev-parse", "HEAD")
+    shell("git", "update-ref", "refs/remotes/origin/main", args.release)
+    rejected(deploy, "Cannot replay")
+    args.adopt_prototype_feedback = True
+    rejected(deploy, "exact reviewed")
+    with patch.object(runner, "FEEDBACK_BASE", head):
+        rejected(deploy, "ledger count")
+        feedback = (migrations / runner.FEEDBACK).read_text()
+        shell(*db, data=f"""create schema photos;
+            create table photos.jobs(edition int);
+            create table photos.batches(id int);
+            create function photos.prefix(photos.jobs) returns text language sql as $$select 'fixture/'::text$$;
+            insert into photos.jobs values(0);
+            insert into {history} values ('20261231004743','prototype_feedback',array[$sql${feedback}$sql$]);""")
+        row = "where name='prototype_feedback'"
+        drift(f"update {history} set statements=array[rtrim(statements[1],chr(10))] {row}",
+              f"update {history} set statements=array[$sql${feedback}$sql$] {row}", "byte-identical")
+        drift(f"update {history} set version='20261231003500' {row}",
+              f"update {history} set version='20261231004743' {row}", "ledger differs")
+        drift(f"insert into {history} values ('20261231004759','extra',array['select 1'])",
+              f"delete from {history} where name='extra'", "ledger count")
+        for name in (runner.FEEDBACK, runner.HEIC, "20261231004900_extra.sql"):
+            (migrations / name).write_bytes(b"select 1;")
+            shell("git", "add", str(migrations))
+            shell("git", "commit", "-qm", "unexpected release")
+            bad = shell("git", "rev-parse", "HEAD")
+            shell("git", "update-ref", "refs/remotes/origin/main", bad)
+            with patch.object(args, "release", bad):
+                rejected(deploy, "exact reviewed")
+            shell("git", "switch", "-q", "--detach", args.release)
+        shell("git", "update-ref", "refs/remotes/origin/main", args.release)
+        smoke = state / "checks" / (args.release + ".smoke.sql")
+        smoke.write_text("select not heic and not accepts_heic and photos.export_path(j,'result')"
+                         "='fixture/result.jpg' from photos.jobs j")
+        deploy()
+        assert shell(*db, data=f"select count(*) from {history}") == "4"
+        args.apply = True
+        deploy()
+        rejected(deploy, "ledger count")
+        assert shell(*db, data=f"select count(*) from {history}") == "5"
+        args.adopt_prototype_feedback = args.apply = False
+        args.base = args.release
+        deploy()  # Normal releases resume from the verified commit without adoption.
+
 print("Pinned baseline accepted the fixture and rejected historical and unexpected changes.")

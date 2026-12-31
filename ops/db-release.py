@@ -27,6 +27,15 @@ BASELINE_GIT_SHA256 = "1dac57618dc600dd174ffd296caf319ce3d2afa9426df87e9d5117f9e
 BASELINE_LEDGER_SHA256 = "bf85e7922e40a597fc70a0bad5af10a66a1f413061e11cf94c3faaadbc517b57"
 HISTORY_MARKER = b"do $$ begin raise exception 'Historical migration must never execute'; end $$;\n"
 
+# One already-recorded hosted migration, followed by the still-unapplied export.
+FEEDBACK_BASE = "fea9d9893d08520778c2a5941049e2b7c0351d5b"
+FEEDBACK = "20261231004743_prototype_feedback.sql"
+HEIC = "20261231004800_photo_heic_exports.sql"
+ADOPTION = [
+    (FEEDBACK, "98b72744f4f4c5075a5920946a5c72b977d948097dd41ebf1f40fab18d4ab4ff"),
+    (HEIC, "19f13c294065095b1fed990f521e01dae6d8b8f8bb4e128fda628c5d169f368f"),
+]
+
 LEDGER = """select json_build_array(version, name, statements)
 from supabase_migrations.schema_migrations order by version"""
 
@@ -158,6 +167,9 @@ def ledger(label, prefix, url, files, env=None, *, pinned=False):
     for (version, name, statements), (filename, blob) in zip(rows, files.items()):
         require(filename == f"{version}_{name}.sql" and matches_sql(blob.decode(), statements),
                 label + " migration ledger differs from Git at " + filename)
+        if pinned and filename == FEEDBACK:
+            # Preserve the hosted statement boundary and every byte, including the final LF.
+            require(statements == [blob.decode()], label + " prototype feedback is not byte-identical")
         filenames.append(filename)
     return filenames
 
@@ -372,6 +384,14 @@ def execute(args, state):
     before, after = migration_files(base), migration_files(head)
     require(list(after.items())[:len(before)] == list(before.items()), "Historical migrations changed")
     pending = list(after)[len(before):]
+    if getattr(args, "adopt_prototype_feedback", False):
+        require(base == FEEDBACK_BASE and
+                [(name, hashlib.sha256(after[name]).hexdigest()) for name in pending] == ADOPTION,
+                "Expected the exact reviewed feedback and HEIC release")
+        # Require this additional row at every ledger check. Never write or replay it.
+        before[FEEDBACK] = after[FEEDBACK]
+        pending = [HEIC]
+        print("Required on source: " + FEEDBACK, flush=True)
     if args.command == "preflight":
         require(pending, "No appended migration")
         verify_git_baseline(base)
@@ -381,6 +401,9 @@ def execute(args, state):
 
     cfg = json.loads((state / "config.json").read_text())
     pinned = uses_live_baseline(cfg)
+    if getattr(args, "adopt_prototype_feedback", False):
+        require(pinned, "Feedback adoption requires the pinned project")
+    require(not pinned or FEEDBACK not in pending, "Cannot replay hosted prototype feedback")
     supabase = cfg.get("supabase_rehearsal", False)
     require(type(supabase) is bool, "supabase_rehearsal must be a boolean")
     require(args.command == "backup" or not live_project_endpoint(cfg) or supabase,
@@ -462,6 +485,9 @@ def main():
         sub.add_argument("base", help="deployed Git commit")
         if command != "backup":
             sub.add_argument("release", help="exact candidate Git commit")
+        if command in ("preflight", "rehearse", "deploy"):
+            sub.add_argument("--adopt-prototype-feedback", action="store_true",
+                             help="require exact hosted feedback and plan only the reviewed HEIC export")
         if command == "deploy":
             sub.add_argument("--apply", action="store_true", help="apply after a fresh successful rehearsal")
     os.umask(0o077)
