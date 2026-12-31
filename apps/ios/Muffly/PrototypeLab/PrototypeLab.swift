@@ -1,6 +1,8 @@
 import SwiftUI
 
 enum GalleryVariant: String, Identifiable, Codable {
+    case originalCut = "Original Cut"
+    case closeLook = "Close Look"
     case lightTable = "Light Table"
     case cut = "The Cut"
     case compare = "Compare changes"
@@ -93,34 +95,47 @@ struct PilotJournal {
 }
 
 enum CameraDecision: String, CaseIterable, Identifiable {
+    case inspection
     case pair
     case rounds = "camera.review.second-round"
     case marks = "camera.review.selection-marks"
 
     var id: String { rawValue }
     // The new trials revisit the same question. The wire identity is (decision, revision).
-    var contractID: String { self == .pair ? Self.rounds.id : id }
+    var contractID: String { self == .marks ? id : Self.rounds.id }
     var revision: String {
+        // Exclude .labScreen observer lines. CloseLook, CutModel, CutPages, CutView, CoastRoll, CoastLoupe, then PilotCoast.png.
+        if self == .inspection { return "look-5bc458d092f1" }
         // SHA-256 prefix of LightTable, LightTableSession, CutModel, CutPages, CutView,
         // CoastRoll, CoastLoupe (Swift sources in order), then PilotCoast.png.
-        self == .pair ? "pair-6106d7b2bec3" : PilotReply.revision
+        return self == .pair ? "pair-6106d7b2bec3" : PilotReply.revision
     }
     func contains(_ reply: PilotReply) -> Bool {
         reply.decisionID == contractID && reply.revisionID == revision
     }
-    var variants: [GalleryVariant] { self == .pair ? [.lightTable, .cut] : [.compare, .grid] }
+    var variants: [GalleryVariant] {
+        switch self {
+        case .inspection: [.originalCut, .closeLook]
+        case .pair: [.lightTable, .cut]
+        case .marks, .rounds: [.compare, .grid]
+        }
+    }
+    var namedChoices: Bool { self == .inspection || self == .pair }
     var heading: String {
         switch self {
+        case .inspection: "Inspecting photos"
         case .pair: "Reviewing picks"
         case .rounds: "Earlier galleries"
         case .marks: "Selection marks"
         }
     }
     var question: String {
+        if self == .inspection { return "Which view helps you decide what to keep?" }
         if self == .pair { return "Which review feels more natural?" }
         return self == .rounds ? "Which view makes changes easier to spot?" : "Which style makes your picks easier to spot?"
     }
     var task: String {
+        if self == .inspection { return "In Time, compare the two cliff portraits at 6:21 and 6:22. Try 9.0+ in Close Look." }
         if self == .pair { return "Uncheck the first portrait in each gallery, then review the remaining 11 picks." }
         return self == .rounds ? "Tap “Pick top 3” in both galleries." : "Deselect a few photos, then scan the grid."
     }
@@ -130,6 +145,10 @@ enum CameraDecision: String, CaseIterable, Identifiable {
     }
     func detail(_ variant: GalleryVariant) -> String {
         switch (self, variant) {
+        case (.inspection, .originalCut):
+            "The Cut as before. Switch to Time and open a portrait to see its score."
+        case (.inspection, .closeLook):
+            "Try 9.0+ in Time, tap a score below a photo and pinch to inspect it. The filter only changes what you see. This trial uses the first cut."
         case (.pair, .lightTable):
             "Pi · Swipe through large previews. Tap New round to refine your picks, then step through changes one at a time."
         case (.pair, .cut):
@@ -148,9 +167,11 @@ enum CameraDecision: String, CaseIterable, Identifiable {
 }
 
 extension GalleryVariant {
-    var letter: String { self == .compare || self == .lightTable ? "A" : "B" }
+    var letter: String { self == .originalCut || self == .compare || self == .lightTable ? "A" : "B" }
     var key: String {
         switch self {
+        case .originalCut: "original-cut"
+        case .closeLook: "close-look"
         case .lightTable: "light-table"
         case .cut: "cut"
         case .compare: "compare"
@@ -177,12 +198,12 @@ struct PrototypeLab: View {
                     VStack(alignment: .leading, spacing: 7) {
                         Text("Photo review").font(.largeTitle.bold())
                         Text(
-                            "Compare two ways to narrow down a shoot. Both start with the same 24 photos and use checkmarks for picks."
+                            "Try a closer look at The Cut. Both views start with the same 24 photos and 12 picks."
                         )
                         .foregroundStyle(.primary.opacity(0.76)).fixedSize(horizontal: false, vertical: true)
                     }.padding(.horizontal, 4)
                     ForEach(CameraDecision.allCases) { decision in
-                        if decision == .rounds {
+                        if decision == .pair {
                             Text("Earlier trials").font(.title3.bold()).padding(.top, 8)
                             OriginalPrompts(api: api)
                         }
@@ -292,10 +313,17 @@ private struct DecisionCard: View {
     @Environment(\.dynamicTypeSize) private var size
 
     private var choice: PilotReply? { PilotReply.current(in: history, decision: decision) }
-    private var suffix: String { decision == .rounds ? "" : decision == .pair ? "-pair" : "-marks" }
+    private var suffix: String {
+        switch decision {
+        case .inspection: "-inspection"
+        case .pair: "-pair"
+        case .rounds: ""
+        case .marks: "-marks"
+        }
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if decision != .pair {
+            if decision != .inspection {
                 Button {
                     optionalOpen.toggle()
                 } label: {
@@ -303,12 +331,12 @@ private struct DecisionCard: View {
                         heading
                         Image(systemName: optionalOpen ? "chevron.up" : "chevron.down")
                     }.contentShape(Rectangle()).frame(minHeight: 44)
-                }.accessibilityIdentifier(decision == .marks ? "optional-marks" : "earlier-galleries")
+                }.accessibilityIdentifier(decision == .pair ? "earlier-pair" : decision == .marks ? "optional-marks" : "earlier-galleries")
             } else {
                 heading
             }
             if running == nil && voice.phase != .idle { voiceBar(nil) }
-            if decision == .pair || optionalOpen {
+            if decision == .inspection || optionalOpen {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(decision.question).font(.title2.bold()).accessibilityAddTraits(.isHeader)
                     Text(decision.task).foregroundStyle(.secondary)
@@ -324,7 +352,7 @@ private struct DecisionCard: View {
                         .padding(.leading, 12)
                         .overlay(alignment: .leading) { Rectangle().fill(Color.coastAccent).frame(width: 2) }
                 }
-                Text(decision == .pair ? "Offline sample · Edits and saves are simulated" : "Same 24 sample photos · Saves are simulated")
+                Text(decision.namedChoices ? "Offline sample · Edits and saves are simulated" : "Same 24 sample photos · Saves are simulated")
                     .font(.footnote).foregroundStyle(.secondary)
                 Divider()
                 feedback
@@ -342,7 +370,7 @@ private struct DecisionCard: View {
                 }
             }
         }
-        .padding(.horizontal, 16).padding(.vertical, decision != .pair && !optionalOpen ? 8 : 16)
+        .padding(.horizontal, 16).padding(.vertical, decision != .inspection && !optionalOpen ? 8 : 16)
         .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22))
         .onChange(of: choice?.id, initial: true) {
             if note.isEmpty, let picked = choice?.variant { target = picked }
@@ -353,7 +381,8 @@ private struct DecisionCard: View {
                 Group {
                     switch variant {
                     case .lightTable: LightTable()
-                    case .cut: CutView()
+                    case .originalCut, .cut: CutView()
+                    case .closeLook: CloseLook()
                     case .compare, .grid: GalleryTrial(variant: variant)
                     }
                 }
@@ -427,7 +456,7 @@ private struct DecisionCard: View {
             }
             HStack(spacing: 8) {
                 ForEach(decision.variants) { variant in
-                    vote(decision == .pair ? variant.rawValue : "Pick " + variant.letter, variant: variant)
+                    vote(decision.namedChoices ? variant.rawValue : "Pick " + variant.letter, variant: variant)
                 }
                 vote("Neither", variant: nil)
             }
@@ -570,7 +599,12 @@ private struct TrialPreview: View {
                         ForEach(0..<6) { PrintImage(id: $0) }
                     }.frame(height: 27)
                 }
-            } else if variant == .cut {
+            } else if variant == .closeLook {
+                PrintImage(id: 0).overlay(alignment: .bottomLeading) {
+                    Label("9.8", systemImage: "plus.magnifyingglass").font(.caption.bold())
+                        .padding(6).background(.black.opacity(0.7), in: Capsule()).foregroundStyle(.white).padding(7)
+                }
+            } else if variant == .cut || variant == .originalCut {
                 VStack(spacing: 2) {
                     HStack(spacing: 2) {
                         frame(0, selected: true)

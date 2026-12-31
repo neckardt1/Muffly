@@ -203,3 +203,46 @@ extension PrototypeLabTests {
         #expect(PilotReply.current(in: mixed + [correction]) == old)
     }
 }
+
+extension PrototypeLabTests {
+    @Test func closeLookFiltersWithoutChangingSortOrPicks() {
+        let model = CutModel()
+        let initial = model.selected
+        var filter = CloseLookFilter()
+        #expect(filter.photos(in: model.frames).map(\.id) == CutModel.moments.flatMap(\.ids))
+        filter.minimum = 90
+        let time = filter.photos(in: model.frames)
+        #expect(time.map(\.id) == [12, 0, 1, 2, 3, 6, 4, 5])
+        #expect(model.selected == initial)
+        #expect(!initial.contains(12))
+        model.toggle(12)
+        filter.chronological = false
+        #expect(filter.photos(in: model.frames).map(\.id) == [0, 1, 2, 3, 4, 12, 5, 6])
+        filter.minimum = 95
+        #expect(filter.photos(in: model.frames).map(\.id) == [0, 1, 2])
+        filter.minimum = 0
+        #expect(!filter.chronological)
+        #expect(filter.photos(in: model.frames).count == 24)
+        #expect(model.selected == initial.union([12]))
+        #expect(CutModel().selected == initial)
+        #expect(Set(model.frames.map(\.scoreNote)).count == 24)
+        #expect(model.frames.allSatisfy { $0.scoreNote.count > $0.reason.count })
+    }
+
+    @Test func inspectionKeepsEarlierVotesDistinct() throws {
+        let earlier = PilotReply(.pick, variant: .cut, note: "", live: false, decision: .pair)
+        let a = PilotReply(.pick, variant: .originalCut, note: "", live: false, decision: .inspection)
+        let b = PilotReply(.comment, variant: .closeLook, note: "Sample", live: false, decision: .inspection)
+        let replies = try JSONDecoder().decode([PilotReply].self, from: JSONEncoder().encode([earlier, a, b]))
+        #expect(CameraDecision.inspection.variants == [.originalCut, .closeLook])
+        #expect(CameraDecision.inspection.revision == "look-5bc458d092f1")
+        #expect(a.detail["decision"] as? String == "camera.review.second-round")
+        #expect(a.detail["variant"] as? String == "A")
+        #expect(b.detail["variant"] as? String == "B")
+        #expect(b.detail["comment_on"] as? String == "B")
+        #expect(b.title == "Comment · Close Look")
+        #expect(replies.filter(CameraDecision.inspection.contains) == [a, b])
+        #expect(PilotReply.current(in: replies, decision: .inspection) == a)
+        #expect(PilotReply.current(in: replies, decision: .pair) == earlier)
+    }
+}
