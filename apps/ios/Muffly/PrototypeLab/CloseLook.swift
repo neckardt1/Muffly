@@ -23,6 +23,7 @@ struct CloseLook: View {
     @State private var filter = CloseLookFilter()
     @State private var path = [CutRoute]()
     @State private var page = 0
+    @State private var onscreen = Set<Int>()
     @Namespace private var zoom
 
     var body: some View {
@@ -30,12 +31,31 @@ struct CloseLook: View {
         NavigationStack(path: $path) {
             VStack(spacing: 0) {
                 controls
-                ScrollView {
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 2), count: 2), spacing: 2) {
-                        ForEach(visible) { frame in tile(frame) }
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 2), count: 2), spacing: 2) {
+                            ForEach(visible) { frame in tile(frame) }
+                        }
+                        .scrollTargetLayout()
+                    }
+                    .onScrollTargetVisibilityChange(idType: Int.self) { onscreen = Set($0) }
+                    .id(filter)
+                    .onChange(of: filter.minimum) {
+                        // Stay at the end when clearing there, otherwise center a surviving photo.
+                        let survivors = visible.filter { onscreen.contains($0.id) }
+                        if let last = survivors.last {
+                            let target = last.id == visible.last?.id ? last : survivors[survivors.count / 2]
+                            proxy.scrollTo(target.id, anchor: .center)
+                        } else if filter.chronological {
+                            let minutes = model.frames.filter { onscreen.contains($0.id) }.map(\.minute).sorted()
+                            guard !minutes.isEmpty else { return }
+                            let time = minutes[minutes.count / 2]
+                            if let nearest = visible.min(by: { abs($0.minute - time) < abs($1.minute - time) }) {
+                                proxy.scrollTo(nearest.id, anchor: .center)
+                            }
+                        }
                     }
                 }
-                .id(filter)
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
