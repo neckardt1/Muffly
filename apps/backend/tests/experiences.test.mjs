@@ -286,3 +286,51 @@ test("launcher tiers keep private direct links and built-in positions independen
   assert.equal((await rpc(a,"screen","private-link")).revision,revision);
   await assert.rejects(sql("update muffly_private.apps set tier='bad' where owner_id=$1",a),{code:"23514"});
 });
+test("native Prototype Lab sends one private outcome per explicit request, including lost acknowledgements", async t => {
+  const {a,b,sql,asUser,rpc} = await fixture(t);
+  const detail = {decision:"camera.review.second-round",revision:"coast-123",build:"7",action:"pick",
+    variant:"B",comment_on:"A",comment:"Keep the side-by-side view",live:false};
+  const id=randomUUID();
+  const submit=(owner=a,request=id,body=detail)=>rpc(owner,"prototype_feedback",request,body);
+  const statement="select public.muffly_prototype_feedback($1,$2,$3)";
+  await assert.rejects(asUser(a,statement,[b,id,detail]),{code:"42501"});
+  for (const claims of [{is_anonymous:true},{client_id:randomUUID()}])
+    await assert.rejects(asUser(a,statement,[a,id,detail],claims),{code:"42501"});
+  for (const change of [{prompts:["private"]},{revision:3},{decision:"bad"},{variant:null},{comment:"x".repeat(16400)},
+                        {action:"comment",comment:""},{action:"neither",variant:"A"}])
+    await assert.rejects(submit(a,id,{...detail,...change}),{code:"22023"});
+  assert.equal((await sql("select * from muffly_private.work")).length,0);
+  assert.deepEqual(await submit(),{id,sent:false});
+  assert.deepEqual(await submit(),{id,sent:false});
+  await assert.rejects(submit(a,id,{...detail,live:true}),{code:"PT409"});
+  assert.equal((await sql("select * from net.requests")).length,0);
+
+  const client=randomUUID(),session=randomUUID();
+  await sql("insert into neckardt_mcp.clients(client_id,display_name,callback_url,subscriptions) values ($1,'test','https://test.invalid/ok',true)",client);
+  await sql("insert into auth.oauth_clients values ($1,null,'https://test.invalid/ok','manual','public','none')",client);
+  await sql("insert into auth.sessions(id,user_id,oauth_client_id) values ($1,$2,$3)",session,a,client);
+  await sql("insert into auth.oauth_consents(user_id,client_id) values ($1,$2)",a,client);
+  const notify=async(action,payload)=>(await sql("select public.muffly_notify($1,$2) v",action,payload))[0].v;
+  await notify("subscribe",{owner_id:a,client_id:client,session_id:session,id:"fixture",url:"https://test.invalid/hook",
+    secret:"synthetic",expires_at:new Date(Date.now()+3600000).toISOString()});
+  const [{body}] = await sql("select body from net.requests");
+  const ticket={delivery_id:body.work_delivery_id};
+  const claim=await notify("claim",ticket);
+  const {workSummary}=await import("../supabase/functions/neckardt-apps-mcp/apps/muffly/events.ts");
+  assert.deepEqual(workSummary(claim),{work_id:claim.work_id,kind:"experience.outcome",reference:id,created_at:claim.finished_at});
+  const read=async owner=>(await sql("select muffly_private.read_outcome($1,$2) v",owner,claim.work_id))[0].v;
+  assert.deepEqual(await read(a),{app:"prototype-lab",kind:"prototype.feedback",detail,reference:id,resolved_at:null,reply:null});
+  assert.equal(await read(b),null);
+  await notify("ack",{...ticket,http_status:204});
+  assert.deepEqual(await submit(),{id,sent:true});
+  await sql("select muffly_private.resolve($1,'experience.outcome',$2)",a,id);
+  assert.deepEqual(await submit(),{id,sent:true});
+  assert.deepEqual(await submit(b),{id,sent:false});
+  assert.equal((await sql("select * from net.requests")).length,1);
+  const second=randomUUID();
+  assert.deepEqual(await submit(a,second,{...detail,decision:"camera.review.selection-marks",variant:null,
+    comment_on:null,action:"neither",live:true}),{id:second,sent:false});
+  assert.equal((await sql("select * from net.requests")).length,2);
+  assert.equal((await sql("select * from muffly_private.outcomes where owner_id=$1",a)).length,2);
+  assert.deepEqual((await read(a)).detail,detail);
+});
