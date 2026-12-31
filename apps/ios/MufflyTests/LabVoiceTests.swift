@@ -72,3 +72,51 @@ extension LabVoiceTests {
         #expect(files.fileExists(atPath: other.path))
     }
 }
+
+@MainActor
+struct PilotAudioTests {
+    @Test func voiceNeedsAnExactAudioReceipt() throws {
+        var note = PilotReply(.comment, variant: .closeLook, note: "Edited", live: false, decision: .inspection)
+        let digest = PilotAudio.digest(Data("recording".utf8))
+        note.audioSHA256 = digest
+        let saved = try JSONDecoder().decode(PilotReply.self, from: JSONEncoder().encode(note.updating(.failed)))
+        func receipt(_ sha: String?, sent: Bool = true, available: Bool? = true) throws -> Data {
+            var body: [String: Any] = ["id": saved.id.uuidString, "sent": sent]
+            if let sha { body["audio_sha256"] = sha }
+            if let available { body["available"] = available }
+            return try JSONSerialization.data(withJSONObject: body)
+        }
+        #expect(saved.id == note.id)
+        #expect(saved.audioSHA256 == digest)
+        #expect(saved.detail["voice"] == nil)
+        #expect(try saved.acknowledgement(receipt(digest)) == .sent)
+        #expect(try saved.acknowledgement(receipt(digest, sent: false)) == .pending)
+        #expect(try saved.acknowledgement(receipt(digest, available: false)) == .sentExpired)
+        #expect(try saved.acknowledgement(receipt(digest, sent: false, available: false)) == .pendingExpired)
+        #expect(throws: URLError.self) { try saved.acknowledgement(receipt(nil)) }
+        #expect(throws: URLError.self) { try saved.acknowledgement(receipt("other")) }
+        #expect(throws: URLError.self) { try saved.acknowledgement(receipt(digest, available: nil)) }
+    }
+
+    @Test func retryCopyIsOwnerScopedAndExpires() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let owner = UUID(), id = UUID()
+        let clip = PilotAudio(owner: owner, request: id, root: root)
+        let data = Data(repeating: 9, count: 1024)
+        let digest = PilotAudio.digest(data)
+        try files.createDirectory(at: clip.folder, withIntermediateDirectories: true)
+        try data.write(to: clip.url)
+        let other = PilotAudio(owner: UUID(), request: id, root: root)
+        #expect(try other.bytes(for: digest, since: .now) == nil)
+        #expect(try clip.bytes(for: digest, since: .now) == data)
+        #expect(throws: URLError.self) { try clip.bytes(for: "wrong", since: .now) }
+        #expect(try clip.bytes(for: digest, since: Date(timeIntervalSinceNow: -86401)) == nil)
+        #expect(!files.fileExists(atPath: clip.url.path))
+        try data.write(to: clip.url)
+        try files.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -86500)], ofItemAtPath: clip.url.path)
+        PilotAudio.prune(root: root)
+        #expect(!files.fileExists(atPath: clip.url.path))
+    }
+}

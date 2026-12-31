@@ -334,3 +334,86 @@ test("native Prototype Lab sends one private outcome per explicit request, inclu
   assert.equal((await sql("select * from muffly_private.outcomes where owner_id=$1",a)).length,2);
   assert.deepEqual((await read(a)).detail,detail);
 });
+
+test("voice note and work commit together, retry stays private, expiration cannot be undone", async t => {
+  const {a,b,sql,asUser,rpc} = await fixture(t);
+  const {createHash} = await import("node:crypto");
+  const id = randomUUID();
+  const note = {decision:"camera.review.second-round",revision:"sample-1",build:"10",action:"comment",
+    variant:"B",comment_on:"B",comment:"Edited fixture\n\n0:00 Time → 0:03 Photo",live:false};
+  // Synthetic byte fixture exercises container checks and chunk edges. Playback
+  // is tested separately with an actual AAC recording in the simulator.
+  const clip = Buffer.alloc(28007);
+  clip.write("ftypM4A ",4);
+  clip.write("moov",32);
+  clip.write("mvhd",40);
+  clip.writeUInt32BE(44100,56);
+  clip.writeUInt32BE(44100*10,60);
+  clip.write("soun mp4a mdat",100);
+  const encode = bytes => ({sha256:createHash("sha256").update(bytes).digest("hex"),m4a:bytes.toString("base64")});
+  const voice = encode(clip);
+  const send = (audio=voice, change={}) => rpc(a,"prototype_feedback",id,{...note,voice:audio,...change});
+  const check = () => send({sha256:voice.sha256});
+  const statement = "select public.muffly_prototype_feedback($1,$2,$3)";
+  await assert.rejects(asUser(b,statement,[a,id,{...note,voice}]),{code:"42501"});
+  await assert.rejects(asUser(a,statement,[a,id,{...note,voice}],{client_id:randomUUID()}),{code:"42501"});
+  await assert.rejects(check(),{code:"PT404"});
+  const long = Buffer.from(clip);
+  long.writeUInt32BE(44100*91,60);
+  for (const bad of [null, {sha256:"a",m4a:"a"}, {...voice,url:"https://invalid.test"},
+    {...voice,m4a:"!"}, {...voice,sha256:"0".repeat(64)}, encode(Buffer.alloc(128)), encode(long),
+    encode(Buffer.alloc(1048577))]) {
+    await assert.rejects(send(bad),{code:"22023"});
+  }
+  await assert.rejects(send(voice,{action:"pick"}),{code:"22023"});
+  assert.equal((await sql("select * from muffly_private.work")).length,0);
+  await assert.rejects(send(),{code:"PT503"});
+  await sql("create schema cron");
+  await sql("create table cron.job(jobname text, active boolean, command text, schedule text, database text, username text)");
+  await sql(`insert into cron.job values ('muffly-purge-prototype-audio',false,
+    'select muffly_private.purge_prototype_audio()','*/5 * * * *',current_database(),current_user)`);
+  await assert.rejects(send(),{code:"PT503"});
+  assert.equal((await sql("select * from muffly_private.outcomes")).length,0);
+  await sql("update cron.job set active=true");
+  const receipt={id,sent:false,audio_sha256:voice.sha256,available:true};
+  assert.deepEqual(await send(),receipt);
+  await sql("update cron.job set active=false");
+  assert.deepEqual(await send(),receipt);
+  assert.deepEqual(await check(),receipt);
+  await assert.rejects(send(voice,{comment:"different"}),{code:"PT409"});
+  await assert.rejects(send(encode(Buffer.concat([clip,Buffer.from("x")]))),{code:"PT409"});
+  await assert.rejects(rpc(a,"prototype_feedback",id,note),{code:"PT409"});
+  const work=await sql("select id from muffly_private.work where owner_id=$1",a);
+  assert.equal(work.length,1);
+  const wid=work[0].id;
+  const read="select muffly_private.read_prototype_audio($1,$2,$3) r";
+  const audio=async(owner=a,offset=0,key=wid)=>(await sql(read,owner,key,offset))[0].r;
+  await assert.rejects(asUser(a,read,[a,wid,0]),{code:"42501"});
+  await assert.rejects(asUser(a,"select * from muffly_private.prototype_audio"),{code:"42501"});
+  assert.equal(await audio(b),null);
+  assert.equal(await audio(a,0,randomUUID()),null);
+  assert.equal(await audio(a,-1),null);
+  assert.equal(await audio(a,clip.length),null);
+  const [{r}] = await sql("select muffly_private.read_outcome($1,$2) r",a,wid);
+  assert.deepEqual(r.detail,{...note,audio_sha256:voice.sha256});
+  let recovered="";
+  for(let offset=0;offset<clip.length;offset+=12288) {
+    const part=await audio(a,offset);
+    assert.equal(part.offset,offset);
+    assert.equal(part.bytes,clip.length);
+    assert.equal(part.sha256,voice.sha256);
+    recovered+=part.m4a;
+  }
+  assert.deepEqual(Buffer.from(recovered,"base64"),clip);
+  await sql("update muffly_private.prototype_audio set expires_at=now()-interval '1 second'");
+  assert.equal(await audio(),null);
+  await sql("update cron.job set active=true");
+  await rpc(a,"prototype_feedback",randomUUID(),{...note,voice});
+  assert.equal((await sql("select * from muffly_private.prototype_audio where request_id=$1",id)).length,0);
+  await sql("update muffly_private.prototype_audio set expires_at=now()-interval '1 second'");
+  await sql("select muffly_private.purge_prototype_audio()");
+  assert.deepEqual(await send(),{...receipt,available:false});
+  assert.deepEqual(await check(),{...receipt,available:false});
+  assert.equal((await sql("select * from muffly_private.prototype_audio")).length,0);
+  assert.equal((await sql("select * from muffly_private.work where reference=$1",id)).length,1);
+});

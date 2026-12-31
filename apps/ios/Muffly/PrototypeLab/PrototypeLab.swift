@@ -32,6 +32,7 @@ struct PilotReply: Codable, Identifiable, Equatable {
     let live: Bool
     let commentOn: GalleryVariant?
     var delivery: Delivery?
+    var audioSHA256: String?
 
     init(_ action: Action, variant: GalleryVariant?, note: String, live: Bool, decision: CameraDecision = .rounds,
          commentOn: GalleryVariant? = nil) {
@@ -84,7 +85,7 @@ struct PilotJournal {
         if let index = history.firstIndex(where: { $0.id == reply.id }) {
             let saved = history[index]
             guard saved.updating(.pending) == reply.updating(.pending) else { throw URLError(.badServerResponse) }
-            if saved.delivery == .sent { return history }
+            if saved.delivery == .sent || saved.delivery == .sentExpired { return history }
             history[index] = reply
         } else {
             history.append(reply)
@@ -238,6 +239,7 @@ struct PrototypeLab: View {
             }
             .onAppear {
                 _ = LabVoiceClip.cleanAtFirstEntry
+                PilotAudio.prune()
                 do {
                     replies = try journal.read()
                     unavailable = false
@@ -254,16 +256,26 @@ struct PrototypeLab: View {
         }.tint(.coastAccent)
     }
 
-    private func send(_ submission: PilotReply) -> Bool {
+    private func send(_ submission: PilotReply, recording: URL?) -> Bool {
         guard let api else { return record(submission) }
         guard api.active, journal.owner == api.owner, !sending.contains(submission.id) else { return false }
         // Persist the exact request before the network call. A retry uses this snapshot, never the current draft.
-        let pending = submission.updating(.pending)
-        guard record(pending) else { return false }
+        var draft = submission
+        let cache = PilotAudio(owner: api.owner, request: submission.id)
+        if let recording {
+            guard submission.delivery == nil, submission.audioSHA256 == nil,
+                  let digest = try? cache.prepare(recording) else { return false }
+            draft.audioSHA256 = digest
+        }
+        let pending = draft.updating(draft.delivery == .pendingExpired ? .pendingExpired : .pending)
+        guard record(pending) else {
+            if recording != nil { cache.remove() }
+            return false
+        }
         sending.insert(pending.id)
         Task { @MainActor in
             defer { sending.remove(pending.id) }
-            var result = PilotReply.Delivery.failed
+            var result: PilotReply.Delivery = pending.delivery == .pendingExpired ? .pendingExpired : .failed
             do {
                 result = try await pending.submit(using: api)
                 if result == .pending {
@@ -298,7 +310,7 @@ private struct DecisionCard: View {
     let unavailable: Bool
     let signedIn: Bool
     let sending: Set<UUID>
-    let save: (PilotReply) -> Bool
+    let save: (PilotReply, URL?) -> Bool
     @State private var pick: GalleryVariant?
     @State private var neither = false
     @State private var noteTarget: GalleryVariant?
@@ -497,7 +509,7 @@ private struct DecisionCard: View {
                 let action: PilotReply.Action = neither ? .neither : pick == nil ? .comment : .pick
                 let reply = PilotReply(action, variant: pick ?? commentTarget, note: note, live: live,
                                        decision: decision, commentOn: noteTarget)
-                if save(reply) {
+                if save(reply, nil) {
                     pick = nil
                     neither = false
                     note = ""
@@ -544,7 +556,10 @@ private struct DecisionCard: View {
                         ProgressView("Sending…")
                     } else {
                         switch reply.delivery {
-                        case .sent: Label("Sent to Dot", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                        case .sentExpired: Text("Sent · Audio expired")
+                        case .pendingExpired: Text("Pending · Audio expired")
+                        case .missing: Text("Not sent · Record again")
+                        case .sent: Label(reply.audioSHA256 == nil ? "Sent to Dot" : "Sent with audio", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
                         case .pending: Label("Pending", systemImage: "clock")
                         case .failed: Text("Delivery unconfirmed")
                         case nil: Text("On this iPhone")
@@ -561,9 +576,9 @@ private struct DecisionCard: View {
             Text("\(reply.revisionID) · Build \(reply.build) · \(reply.date.formatted())")
                 .font(.caption).foregroundStyle(.secondary)
             if signedIn && !sending.contains(reply.id) {
-                if reply.delivery == .pending || reply.delivery == .failed {
-                    Button(reply.delivery == .pending ? "Check delivery" : "Retry send") {
-                        _ = save(reply)
+                if reply.delivery == .pending || reply.delivery == .pendingExpired || reply.delivery == .failed {
+                    Button(reply.delivery == .failed ? "Retry send" : "Check delivery") {
+                        _ = save(reply, nil)
                     }.frame(minHeight: 36).accessibilityIdentifier("retry" + suffix)
                 } else if reply.delivery == nil && reply.revisionID == decision.revision {
                     Button("Use as draft") {

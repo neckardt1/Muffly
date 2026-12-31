@@ -235,7 +235,7 @@ final class LabVoice {
                         draft = try await LabDictation.transcribe(url, download: download)
                     } catch LabDictation.Problem.missingModel {
                         missing = true
-                        warning = "Download English (US) for on-device transcription. Your audio stays here."
+                        warning = "Download English (US) for on-device transcription, or type your note."
                     } catch LabDictation.Problem.installFailed {
                         missing = true
                         warning = "Download failed. Check your connection or type a note."
@@ -320,7 +320,7 @@ struct LabVoiceBar: View {
     let signedIn: Bool
     let history: [PilotReply]
     let sending: Set<UUID>
-    let save: (PilotReply) -> Bool
+    let save: (PilotReply, URL?) -> Bool
     @Environment(\.scenePhase) private var scene
 
     var body: some View {
@@ -332,10 +332,17 @@ struct LabVoiceBar: View {
                         if sending.contains(id) {
                             ProgressView("Sending…")
                         } else if reply.delivery == .failed || reply.delivery == .pending {
-                            Button(reply.delivery == .pending ? "Check delivery" : "Retry send", systemImage: "arrow.clockwise") { _ = save(reply) }
+                            Button(reply.delivery == .pending ? "Check delivery" : "Retry send", systemImage: "arrow.clockwise") { _ = save(reply, nil) }
                                 .accessibilityIdentifier("voice-retry")
+                        } else if reply.delivery == .pendingExpired {
+                            Button("Pending · Audio expired", systemImage: "arrow.clockwise") { _ = save(reply, nil) }
+                                .accessibilityHint("Check delivery")
+                        } else if reply.delivery == .sentExpired {
+                            Text("Sent · Audio expired")
+                        } else if reply.delivery == .missing {
+                            Text("Not sent · Record again")
                         } else {
-                            Label(reply.delivery == .sent ? "Sent to Dot" : "Saved here", systemImage: "checkmark.circle.fill")
+                            Label(reply.delivery == .sent ? "Sent with audio" : "Saved here", systemImage: "checkmark.circle.fill")
                                 .foregroundStyle(.green)
                         }
                     } else if let running {
@@ -426,14 +433,14 @@ struct LabVoiceBar: View {
                         .lineLimit(3...10).padding(14).background(.quaternary, in: RoundedRectangle(cornerRadius: 14))
                         .privacySensitive().accessibilityIdentifier("voice-words")
                     Text(signedIn
-                        ? "Only text and trial context go to Dot. This recording is deleted when you send, discard or leave the Lab."
+                        ? "Dot gets your note, screen timeline and original audio, even if you edit the text. Audio expires after 24 hours."
                         : "This note saves on this iPhone. Audio is deleted when you save, discard or leave the Lab.")
-                        .font(.footnote).foregroundStyle(.secondary)
+                        .font(.footnote).foregroundStyle(.primary)
                     let count = voice.comment?.count ?? 0
                     if count > 2000 { Text("Trim \(count - 2000) characters to send.").font(.footnote) }
                     Button {
-                        guard let reply = voice.reply(for: decision) else { return }
-                        if save(reply) {
+                        guard let reply = voice.reply(for: decision), let audio = voice.localAudio else { return }
+                        if save(reply, signedIn ? audio : nil) {
                             voice.receipt = reply.id
                             voice.discard()
                         } else {
@@ -445,7 +452,7 @@ struct LabVoiceBar: View {
                     }
                     .buttonStyle(.borderedProminent).foregroundStyle(.black).tint(.coastAmber)
                     .disabled(count == 0 || count > 2000).accessibilityIdentifier("voice-send")
-                    if let url = voice.localAudio {
+                    if !signedIn, let url = voice.localAudio {
                         ShareLink(item: url) {
                             Label("Share audio separately…", systemImage: "square.and.arrow.up")
                                 .font(.footnote.weight(.medium))
