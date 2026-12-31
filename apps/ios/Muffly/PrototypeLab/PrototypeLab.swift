@@ -1,6 +1,8 @@
 import SwiftUI
 
-enum GalleryVariant: String, CaseIterable, Identifiable, Codable {
+enum GalleryVariant: String, Identifiable, Codable {
+    case lightTable = "Light Table"
+    case cut = "The Cut"
     case compare = "Compare changes"
     case grid = "Switch rounds"
     var id: String { rawValue }
@@ -31,8 +33,8 @@ struct PilotReply: Codable, Identifiable, Equatable {
          commentOn: GalleryVariant? = nil) {
         id = UUID()
         date = .now
-        decisionID = decision.id
-        revisionID = Self.revision
+        decisionID = decision.contractID
+        revisionID = decision.revision
         build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "local"
         self.action = action
         self.variant = action == .neither ? nil : variant
@@ -51,7 +53,7 @@ struct PilotReply: Codable, Identifiable, Equatable {
     }
 
     static func current(in replies: [Self], decision: CameraDecision = .rounds) -> Self? {
-        replies.last { $0.decisionID == decision.id && $0.revisionID == revision && $0.action != .comment }
+        replies.last { decision.contains($0) && $0.action != .comment }
     }
 }
 
@@ -89,23 +91,47 @@ struct PilotJournal {
 }
 
 enum CameraDecision: String, CaseIterable, Identifiable {
+    case pair
     case rounds = "camera.review.second-round"
     case marks = "camera.review.selection-marks"
 
     var id: String { rawValue }
-    var heading: String { self == .rounds ? "01   Reviewing picks" : "02   Selection marks" }
+    // The new trials revisit the same question. The wire identity is (decision, revision).
+    var contractID: String { self == .pair ? Self.rounds.id : id }
+    var revision: String {
+        // SHA-256 prefix of LightTable, LightTableSession, CutModel, CutPages, CutView,
+        // CoastRoll, CoastLoupe (Swift sources in order), then PilotCoast.png.
+        self == .pair ? "pair-6106d7b2bec3" : PilotReply.revision
+    }
+    func contains(_ reply: PilotReply) -> Bool {
+        reply.decisionID == contractID && reply.revisionID == revision
+    }
+    var variants: [GalleryVariant] { self == .pair ? [.lightTable, .cut] : [.compare, .grid] }
+    var heading: String {
+        switch self {
+        case .pair: "Reviewing picks"
+        case .rounds: "Earlier galleries"
+        case .marks: "Selection marks"
+        }
+    }
     var question: String {
-        self == .rounds ? "Which view makes changes easier to spot?" : "Which style makes your picks easier to spot?"
+        if self == .pair { return "Which review feels more natural?" }
+        return self == .rounds ? "Which view makes changes easier to spot?" : "Which style makes your picks easier to spot?"
     }
     var task: String {
-        self == .rounds ? "Tap “Pick top 3” in both galleries." : "Deselect a few photos, then scan the grid."
+        if self == .pair { return "Uncheck the first portrait in each gallery, then review the remaining 11 picks." }
+        return self == .rounds ? "Tap “Pick top 3” in both galleries." : "Deselect a few photos, then scan the grid."
     }
     func title(_ variant: GalleryVariant) -> String {
-        if self == .rounds { return variant.rawValue }
+        if self != .marks { return variant.rawValue }
         return variant == .compare ? "Checks only" : "Checks + border"
     }
     func detail(_ variant: GalleryVariant) -> String {
         switch (self, variant) {
+        case (.pair, .lightTable):
+            "Pi · Swipe through large previews. Tap New round to refine your picks, then step through changes one at a time."
+        case (.pair, .cut):
+            "Claude · Scan the grid by confidence. Ask for a new cut, then switch rounds to compare your picks."
         case (.rounds, .compare):
             "See which photos joined or left the selection. Tap a changed photo, then keep the first round or use the new one."
         case (.rounds, .grid):
@@ -114,13 +140,21 @@ enum CameraDecision: String, CaseIterable, Identifiable {
             "A check in the corner marks each pick. The rest of the photo stays clear."
         case (.marks, .grid):
             "A gold edge surrounds every checked photo, so you can follow the selection across the grid."
+        default: variant.rawValue
         }
     }
 }
 
 extension GalleryVariant {
-    var letter: String { self == .compare ? "A" : "B" }
-    var key: String { self == .compare ? "compare" : "grid" }
+    var letter: String { self == .compare || self == .lightTable ? "A" : "B" }
+    var key: String {
+        switch self {
+        case .lightTable: "light-table"
+        case .cut: "cut"
+        case .compare: "compare"
+        case .grid: "grid"
+        }
+    }
 }
 
 struct PrototypeLab: View {
@@ -137,16 +171,19 @@ struct PrototypeLab: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     VStack(alignment: .leading, spacing: 7) {
-                        Text("Camera import").font(.largeTitle.bold())
+                        Text("Photo review").font(.largeTitle.bold())
                         Text(
-                            "Simplify photo import. Make it clear what’s running, when to unplug and what needs attention. Combine the best ideas in a working trial."
+                            "Compare two ways to narrow down a shoot. Both start with the same 24 photos and use checkmarks for picks."
                         )
                         .foregroundStyle(.primary.opacity(0.76)).fixedSize(horizontal: false, vertical: true)
-                        OriginalPrompts(api: api)
                     }.padding(.horizontal, 4)
                     ForEach(CameraDecision.allCases) { decision in
+                        if decision == .rounds {
+                            Text("Earlier trials").font(.title3.bold()).padding(.top, 8)
+                            OriginalPrompts(api: api)
+                        }
                         DecisionCard(
-                            decision: decision, history: replies.filter { $0.decisionID == decision.id },
+                            decision: decision, history: replies.filter(decision.contains),
                             unavailable: unavailable, signedIn: api != nil, sending: sending, save: send)
                     }
                     if api != nil {
@@ -229,17 +266,18 @@ private struct DecisionCard: View {
     @State private var optionalOpen = false
     @State private var running: GalleryVariant?
     @State private var detail: GalleryVariant?
-    @State private var target: GalleryVariant = .compare
+    @State private var target: GalleryVariant?
+    private var commentTarget: GalleryVariant { noteTarget ?? target ?? decision.variants[0] }
     @State private var note = ""
     @State private var live = false
     @FocusState private var typing: Bool
     @Environment(\.dynamicTypeSize) private var size
 
     private var choice: PilotReply? { PilotReply.current(in: history, decision: decision) }
-    private var suffix: String { decision == .rounds ? "" : "-marks" }
+    private var suffix: String { decision == .rounds ? "" : decision == .pair ? "-pair" : "-marks" }
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if decision == .marks {
+            if decision != .pair {
                 Button {
                     optionalOpen.toggle()
                 } label: {
@@ -247,11 +285,11 @@ private struct DecisionCard: View {
                         heading
                         Image(systemName: optionalOpen ? "chevron.up" : "chevron.down")
                     }.contentShape(Rectangle()).frame(minHeight: 44)
-                }.accessibilityIdentifier("optional-marks")
+                }.accessibilityIdentifier(decision == .marks ? "optional-marks" : "earlier-galleries")
             } else {
                 heading
             }
-            if decision == .rounds || optionalOpen {
+            if decision == .pair || optionalOpen {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(decision.question).font(.title2.bold()).accessibilityAddTraits(.isHeader)
                     Text(decision.task).foregroundStyle(.secondary)
@@ -260,14 +298,14 @@ private struct DecisionCard: View {
                     size.isAccessibilitySize
                     ? AnyLayout(VStackLayout(spacing: 10)) : AnyLayout(HStackLayout(alignment: .top, spacing: 10))
                 layout {
-                    ForEach(GalleryVariant.allCases) { variant in trial(variant) }
+                    ForEach(decision.variants) { variant in trial(variant) }
                 }
                 if let detail {
                     Text(decision.detail(detail)).font(.subheadline)
                         .padding(.leading, 12)
                         .overlay(alignment: .leading) { Rectangle().fill(Color.coastAccent).frame(width: 2) }
                 }
-                Text("Same 24 sample photos · Saves are simulated")
+                Text(decision == .pair ? "Offline sample · Edits and saves are simulated" : "Same 24 sample photos · Saves are simulated")
                     .font(.footnote).foregroundStyle(.secondary)
                 Divider()
                 feedback
@@ -285,12 +323,18 @@ private struct DecisionCard: View {
                 }
             }
         }
-        .padding(.horizontal, 16).padding(.vertical, decision == .marks && !optionalOpen ? 8 : 16)
+        .padding(.horizontal, 16).padding(.vertical, decision != .pair && !optionalOpen ? 8 : 16)
         .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22))
         .onChange(of: choice?.id, initial: true) {
             if note.isEmpty, let picked = choice?.variant { target = picked }
         }
-        .fullScreenCover(item: $running) { variant in GalleryTrial(variant: variant) }
+        .fullScreenCover(item: $running) { variant in
+            switch variant {
+            case .lightTable: LightTable()
+            case .cut: CutView()
+            case .compare, .grid: GalleryTrial(variant: variant)
+            }
+        }
     }
 
     private var heading: some View {
@@ -348,15 +392,15 @@ private struct DecisionCard: View {
                     .accessibilityLabel("Decided live at the Mini")
             }
             HStack(spacing: 8) {
-                ForEach(GalleryVariant.allCases) { variant in
-                    vote("Pick " + variant.letter, variant: variant)
+                ForEach(decision.variants) { variant in
+                    vote(decision == .pair ? variant.rawValue : "Pick " + variant.letter, variant: variant)
                 }
                 vote("Neither", variant: nil)
             }
             HStack(spacing: 8) {
                 if !neither || !trimmed.isEmpty && noteTarget != nil {
                     Menu {
-                        ForEach(GalleryVariant.allCases) { variant in
+                        ForEach(decision.variants) { variant in
                             Button(variant.letter + " · " + decision.title(variant)) {
                                 target = variant
                                 noteTarget = variant
@@ -364,17 +408,17 @@ private struct DecisionCard: View {
                         }
                     } label: {
                         HStack(spacing: 4) {
-                            Text((noteTarget ?? target).letter).bold()
+                            Text(commentTarget.letter).bold()
                             Image(systemName: "chevron.down").font(.caption2)
                         }.frame(width: 44, height: 44)
-                    }.accessibilityLabel("Comment on " + (noteTarget ?? target).letter)
+                    }.accessibilityLabel("Comment on " + commentTarget.letter)
                 }
                 TextField("Add a comment", text: $note, axis: .vertical)
                     .lineLimit(1...5).focused($typing).accessibilityIdentifier("note" + suffix)
                     .frame(minHeight: 44)
                     .onChange(of: note) {
                         if note.isEmpty { noteTarget = nil }
-                        else if noteTarget == nil && !neither { noteTarget = target }
+                        else if noteTarget == nil && !neither { noteTarget = commentTarget }
                     }
                 if typing {
                     Button { typing = false } label: {
@@ -388,7 +432,7 @@ private struct DecisionCard: View {
             }
             Button {
                 let action: PilotReply.Action = neither ? .neither : pick == nil ? .comment : .pick
-                let reply = PilotReply(action, variant: pick ?? noteTarget ?? target, note: note, live: live,
+                let reply = PilotReply(action, variant: pick ?? commentTarget, note: note, live: live,
                                        decision: decision, commentOn: noteTarget)
                 if save(reply) {
                     pick = nil
@@ -458,11 +502,11 @@ private struct DecisionCard: View {
                     Button(reply.delivery == .pending ? "Check delivery" : "Retry send") {
                         _ = save(reply)
                     }.frame(minHeight: 36).accessibilityIdentifier("retry" + suffix)
-                } else if reply.delivery == nil && reply.revisionID == PilotReply.revision {
+                } else if reply.delivery == nil && reply.revisionID == decision.revision {
                     Button("Use as draft") {
                         pick = reply.action == .pick ? reply.variant : nil
                         neither = reply.action == .neither
-                        target = reply.variant ?? .compare
+                        target = reply.variant
                         noteTarget = reply.commentOn ?? reply.variant
                         note = reply.note
                         live = reply.live
@@ -479,7 +523,30 @@ private struct TrialPreview: View {
     let marks: Bool
     var body: some View {
         ZStack {
-            if marks {
+            if variant == .lightTable {
+                VStack(spacing: 2) {
+                    GeometryReader { proxy in
+                        if let portrait = CoastAtlas.images.first {
+                            Image(uiImage: portrait).resizable().scaledToFill()
+                                .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
+                                .clipped()
+                        }
+                    }
+                    HStack(spacing: 2) {
+                        ForEach(0..<6) { PrintImage(id: $0) }
+                    }.frame(height: 27)
+                }
+            } else if variant == .cut {
+                VStack(spacing: 2) {
+                    HStack(spacing: 2) {
+                        frame(0, selected: true)
+                        frame(1, selected: true)
+                    }
+                    HStack(spacing: 2) {
+                        ForEach(12..<16) { PrintImage(id: $0) }
+                    }.frame(height: 36)
+                }
+            } else if marks {
                 HStack(spacing: 2) {
                     frame(4, selected: true)
                     frame(1, selected: false)

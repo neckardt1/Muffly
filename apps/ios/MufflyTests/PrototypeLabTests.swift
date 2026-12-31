@@ -152,3 +152,54 @@ extension PrototypeLabTests {
         #expect(try PilotJournal(owner: nil, root: root).read().isEmpty)
     }
 }
+
+extension PrototypeLabTests {
+
+    @Test func pairUsesTheSameStartingRollAndChanges() throws {
+        var table = LightTableSession()
+        let cut = CutModel()
+        #expect(table.frames == cut.frames)
+        #expect(table.current.picks == cut.selected)
+        #expect(cut.selected == Set(0..<12))
+        table.toggle(0)
+        cut.toggle(0)
+        #expect(Set(table.review.map(\.id)) == cut.selected)
+        #expect(cut.selected == Set(1..<12))
+        table.toggle(0)
+        cut.toggle(0)
+        table.apply(try #require(table.proposal("Pick top 3")))
+        cut.recut("Pick top 3")
+        #expect(table.current.picks == cut.selected)
+        #expect(cut.selected == Set(0..<3))
+        #expect(Set(table.changes.map(\.id)) == cut.removed)
+        #expect(cut.removed == Set(3..<12))
+    }
+
+    @Test func cameraFeedbackIsScopedToTheExactComparison() throws {
+        let old = PilotReply(.pick, variant: .grid, note: "", live: false)
+        let marks = PilotReply(.pick, variant: .compare, note: "", live: false, decision: .marks)
+        let a = PilotReply(.pick, variant: .lightTable, note: "", live: false, decision: .pair)
+        let b = PilotReply(.comment, variant: .cut, note: "Compare", live: false, decision: .pair)
+        let mixed = try JSONDecoder().decode([PilotReply].self, from: JSONEncoder().encode([old, marks, a, b]))
+        #expect(CameraDecision.pair.variants == [.lightTable, .cut])
+        #expect(PilotReply.current(in: mixed, decision: .pair) == a)
+        #expect(PilotReply.current(in: mixed, decision: .marks) == marks)
+        #expect(PilotReply.current(in: mixed) == old)
+        #expect(mixed.filter(CameraDecision.pair.contains) == [a, b])
+        #expect(mixed.filter(CameraDecision.rounds.contains) == [old])
+        #expect(marks.title == "Pick · Checks only")
+        #expect(old.title == "Pick · Switch rounds")
+        #expect(a.title == "Pick · Light Table")
+        #expect(b.title == "Comment · The Cut")
+        #expect(a.detail["decision"] as? String == "camera.review.second-round")
+        #expect(a.detail["revision"] as? String == "pair-6106d7b2bec3")
+        #expect(b.revisionID == a.revisionID && b.revisionID != old.revisionID)
+        #expect(a.detail["variant"] as? String == "A")
+        #expect(b.detail["variant"] as? String == "B")
+        #expect(b.detail["comment_on"] as? String == "B")
+        #expect(b.detail["action"] as? String == "comment")
+        let correction = PilotReply(.neither, variant: nil, note: "", live: true, decision: .pair)
+        #expect(PilotReply.current(in: mixed + [correction], decision: .pair) == correction)
+        #expect(PilotReply.current(in: mixed + [correction]) == old)
+    }
+}
