@@ -131,6 +131,7 @@ struct PrototypeLab: View {
     @State private var sending = Set<UUID>()
     @State private var failed = false
     @State private var unavailable = false
+    @State private var cutting = false
 
     var body: some View {
         NavigationStack {
@@ -144,6 +145,7 @@ struct PrototypeLab: View {
                         .foregroundStyle(.primary.opacity(0.76)).fixedSize(horizontal: false, vertical: true)
                         OriginalPrompts(api: api)
                     }.padding(.horizontal, 4)
+                    CutEntry { cutting = true }
                     ForEach(CameraDecision.allCases) { decision in
                         DecisionCard(
                             decision: decision, history: replies.filter { $0.decisionID == decision.id },
@@ -177,6 +179,7 @@ struct PrototypeLab: View {
                 Text("Couldn’t access this device’s history. No feedback was changed.")
             }
         }.tint(.coastAccent)
+            .fullScreenCover(isPresented: $cutting) { CutView() }
     }
 
     private func send(_ submission: PilotReply) -> Bool {
@@ -213,6 +216,33 @@ struct PrototypeLab: View {
             failed = true
             return false
         }
+    }
+}
+
+// A separate end-to-end concept to compare against. It takes no vote and writes no history.
+private struct CutEntry: View {
+    let open: () -> Void
+    var body: some View {
+        Button(action: open) {
+            HStack(spacing: 14) {
+                Color.clear.frame(width: 64, height: 64)
+                    .overlay { PrintImage(id: 0) }
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("The Cut").font(.headline)
+                    Text("Separate concept: review, re-cut and save")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right").font(.subheadline.bold()).foregroundStyle(.secondary)
+            }
+            .padding(14)
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("cut-open")
     }
 }
 
