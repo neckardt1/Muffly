@@ -131,6 +131,7 @@ struct PrototypeLab: View {
     @State private var sending = Set<UUID>()
     @State private var failed = false
     @State private var unavailable = false
+    @State private var lightTable = false
 
     var body: some View {
         NavigationStack {
@@ -144,6 +145,19 @@ struct PrototypeLab: View {
                         .foregroundStyle(.primary.opacity(0.76)).fixedSize(horizontal: false, vertical: true)
                         OriginalPrompts(api: api)
                     }.padding(.horizontal, 4)
+                    Button { lightTable = true } label: {
+                        HStack(spacing: 12) {
+                            PrintImage(id: 0).frame(width: 56, height: 56).clipShape(.rect(cornerRadius: 10))
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Light Table").font(.headline)
+                                Text("Independent study · 24 sample photos").font(.footnote).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "play.circle.fill").font(.title).foregroundStyle(Color.coastAccent)
+                        }.padding(12).background(.background, in: .rect(cornerRadius: 20))
+                    }
+                    .buttonStyle(.plain)
+                    .fullScreenCover(isPresented: $lightTable) { LightTable() }
                     ForEach(CameraDecision.allCases) { decision in
                         DecisionCard(
                             decision: decision, history: replies.filter { $0.decisionID == decision.id },
