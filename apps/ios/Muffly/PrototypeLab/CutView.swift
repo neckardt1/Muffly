@@ -42,6 +42,7 @@ struct CutView: View {
                     }
                 }
         }
+        .labScreen(path.last == .review ? .review : !path.isEmpty ? .photo : model.sort == .time ? .time : model.sort == .score ? .score : .changes)
         .tint(.coastAccent)
         .sensoryFeedback(.selection, trigger: model.selected)
         .sensoryFeedback(.success, trigger: model.rounds.count)

@@ -56,6 +56,7 @@ struct LightTable: View {
         .tint(.blue)
         .environment(\.colorScheme, .dark)
         .buttonStyle(.plain)
+        .labScreen(enlarged ? .photo : mode == .finished ? .done : reviewing ? .review : mode == .compose ? .compose : comparing ? .compare : .gallery)
         .onChange(of: session.focus) { showingPrevious = false }
         .onChange(of: mode) { showingPrevious = false }
     }
