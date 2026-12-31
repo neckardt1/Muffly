@@ -24,8 +24,11 @@ struct PilotReply: Codable, Identifiable, Equatable {
     let action: Action
     let note: String
     let live: Bool
+    let commentOn: GalleryVariant?
+    var delivery: Delivery?
 
-    init(_ action: Action, variant: GalleryVariant?, note: String, live: Bool, decision: CameraDecision = .rounds) {
+    init(_ action: Action, variant: GalleryVariant?, note: String, live: Bool, decision: CameraDecision = .rounds,
+         commentOn: GalleryVariant? = nil) {
         id = UUID()
         date = .now
         decisionID = decision.id
@@ -35,6 +38,7 @@ struct PilotReply: Codable, Identifiable, Equatable {
         self.variant = action == .neither ? nil : variant
         self.note = note.trimmingCharacters(in: .whitespacesAndNewlines)
         self.live = live
+        self.commentOn = self.note.isEmpty ? nil : commentOn ?? self.variant
     }
 
     var title: String {
@@ -54,7 +58,9 @@ struct PilotReply: Codable, Identifiable, Equatable {
 // Each account and the local signed-out device have separate, non-roaming histories.
 struct PilotJournal {
     let file: URL
+    let owner: UUID?
     init(owner: UUID?, root: URL = .applicationSupportDirectory) {
+        self.owner = owner
         file = root.appending(path: "PrototypeLab", directoryHint: .isDirectory)
             .appending(path: (owner?.uuidString ?? "device") + ".json")
     }
@@ -69,7 +75,14 @@ struct PilotJournal {
         protection.isExcludedFromBackup = true
         try folder.setResourceValues(protection)
         var history = try read()
-        history.append(reply)
+        if let index = history.firstIndex(where: { $0.id == reply.id }) {
+            let saved = history[index]
+            guard saved.updating(.pending) == reply.updating(.pending) else { throw URLError(.badServerResponse) }
+            if saved.delivery == .sent { return history }
+            history[index] = reply
+        } else {
+            history.append(reply)
+        }
         try JSONEncoder().encode(history).write(to: file, options: [.atomic, .completeFileProtection])
         return history
     }
@@ -115,6 +128,7 @@ struct PrototypeLab: View {
     let api: AccountAPI?
     @Environment(\.dismiss) private var dismiss
     @State private var replies = [PilotReply]()
+    @State private var sending = Set<UUID>()
     @State private var failed = false
     @State private var unavailable = false
 
@@ -133,12 +147,12 @@ struct PrototypeLab: View {
                     ForEach(CameraDecision.allCases) { decision in
                         DecisionCard(
                             decision: decision, history: replies.filter { $0.decisionID == decision.id },
-                            unavailable: unavailable, save: record)
+                            unavailable: unavailable, signedIn: api != nil, sending: sending, save: send)
                     }
-                    Text(
-                        "Feedback stays on this iPhone. Share a receipt with Dot when you’re ready. A new pick replaces only that decision."
-                    )
-                    .font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 5)
+                    if api != nil {
+                        Text("Each decision is sent separately. Your original prompts stay out of feedback.")
+                            .font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 5)
+                    }
                 }
                 .padding(.horizontal, 16).padding(.top, 6).padding(.bottom, 20)
             }
@@ -165,6 +179,31 @@ struct PrototypeLab: View {
         }.tint(.coastAccent)
     }
 
+    private func send(_ submission: PilotReply) -> Bool {
+        guard let api else { return record(submission) }
+        guard api.active, journal.owner == api.owner, !sending.contains(submission.id) else { return false }
+        // Persist the exact request before the network call. A retry uses this snapshot, never the current draft.
+        let pending = submission.updating(.pending)
+        guard record(pending) else { return false }
+        sending.insert(pending.id)
+        Task { @MainActor in
+            defer { sending.remove(pending.id) }
+            var result = PilotReply.Delivery.failed
+            do {
+                result = try await pending.submit(using: api)
+                if result == .pending {
+                    try await Task.sleep(for: .seconds(2))
+                    result = try await pending.submit(using: api)
+                }
+            } catch {
+                // A lost response may already have committed. Keep its id for a safe retry.
+            }
+            guard api.active else { return }
+            _ = record(pending.updating(result))
+        }
+        return true
+    }
+
     private func record(_ reply: PilotReply) -> Bool {
         do {
             replies = try journal.record(reply)
@@ -181,7 +220,12 @@ private struct DecisionCard: View {
     let decision: CameraDecision
     let history: [PilotReply]
     let unavailable: Bool
+    let signedIn: Bool
+    let sending: Set<UUID>
     let save: (PilotReply) -> Bool
+    @State private var pick: GalleryVariant?
+    @State private var neither = false
+    @State private var noteTarget: GalleryVariant?
     @State private var optionalOpen = false
     @State private var running: GalleryVariant?
     @State private var detail: GalleryVariant?
@@ -190,7 +234,6 @@ private struct DecisionCard: View {
     @State private var live = false
     @FocusState private var typing: Bool
     @Environment(\.dynamicTypeSize) private var size
-    @Environment(\.colorScheme) private var scheme
 
     private var choice: PilotReply? { PilotReply.current(in: history, decision: decision) }
     private var suffix: String { decision == .rounds ? "" : "-marks" }
@@ -254,9 +297,11 @@ private struct DecisionCard: View {
         HStack {
             Text(decision.heading.uppercased()).tracking(0.9).foregroundStyle(Color.coastAccent)
             Spacer()
-            if let choice {
+            if pick != nil || neither || !note.isEmpty {
+                Text("Draft").foregroundStyle(.secondary)
+            } else if let choice {
                 Label(choice.variant.map { "Picked " + $0.letter } ?? "Neither", systemImage: "checkmark.circle.fill")
-                    .foregroundStyle(scheme == .dark ? Color.green : Color(red: 0.03, green: 0.43, blue: 0.18))
+                    .foregroundStyle(Color.secondary)
             } else {
                 Text(unavailable ? "History unavailable" : decision == .marks ? "Optional" : "Open")
                     .foregroundStyle(.secondary)
@@ -293,7 +338,9 @@ private struct DecisionCard: View {
     }
 
     private var feedback: some View {
-        VStack(spacing: 10) {
+        let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canSave = pick != nil || neither || !trimmed.isEmpty
+        return VStack(spacing: 10) {
             HStack {
                 Text("Your pick").font(.headline)
                 Spacer()
@@ -307,35 +354,71 @@ private struct DecisionCard: View {
                 vote("Neither", variant: nil)
             }
             HStack(spacing: 8) {
-                Menu {
-                    ForEach(GalleryVariant.allCases) { variant in
-                        Button(variant.letter + " · " + decision.title(variant)) { target = variant }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(target.letter).bold()
-                        Image(systemName: "chevron.down").font(.caption2)
-                    }.frame(width: 44, height: 44)
-                }.accessibilityLabel("Comment on \(target.letter)")
+                if !neither || !trimmed.isEmpty && noteTarget != nil {
+                    Menu {
+                        ForEach(GalleryVariant.allCases) { variant in
+                            Button(variant.letter + " · " + decision.title(variant)) {
+                                target = variant
+                                noteTarget = variant
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text((noteTarget ?? target).letter).bold()
+                            Image(systemName: "chevron.down").font(.caption2)
+                        }.frame(width: 44, height: 44)
+                    }.accessibilityLabel("Comment on " + (noteTarget ?? target).letter)
+                }
                 TextField("Add a comment", text: $note, axis: .vertical)
                     .lineLimit(1...5).focused($typing).accessibilityIdentifier("note" + suffix)
-                Button {
-                    record(.comment, variant: target)
-                } label: {
-                    Image(systemName: "arrow.up.circle.fill").font(.title2).frame(width: 44, height: 44)
-                }.accessibilityLabel("Comment")
-                    .disabled(note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }.background(.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 13))
-            if typing {
-                Button("Hide keyboard") { typing = false }.font(.subheadline)
+                    .frame(minHeight: 44)
+                    .onChange(of: note) {
+                        if note.isEmpty { noteTarget = nil }
+                        else if noteTarget == nil && !neither { noteTarget = target }
+                    }
+                if typing {
+                    Button { typing = false } label: {
+                        Image(systemName: "keyboard.chevron.compact.down").frame(width: 44, height: 44)
+                    }.accessibilityLabel("Hide keyboard")
+                }
+            }.padding(.horizontal, 8)
+                .background(.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 13))
+            if trimmed.count > 2000 {
+                Text("Use 2,000 characters or fewer.").font(.footnote).foregroundStyle(.secondary)
+            }
+            Button {
+                let action: PilotReply.Action = neither ? .neither : pick == nil ? .comment : .pick
+                let reply = PilotReply(action, variant: pick ?? noteTarget ?? target, note: note, live: live,
+                                       decision: decision, commentOn: noteTarget)
+                if save(reply) {
+                    pick = nil
+                    neither = false
+                    note = ""
+                    noteTarget = nil
+                    live = false
+                    typing = false
+                }
+            } label: {
+                Label(signedIn ? "Send to Dot" : "Save on iPhone",
+                      systemImage: signedIn ? "paperplane.fill" : "square.and.arrow.down")
+                    .font(.subheadline.bold()).frame(maxWidth: .infinity, minHeight: 44)
+            }
+            .buttonStyle(.borderedProminent).tint(.coastAmber).foregroundStyle(.black)
+            .disabled(!canSave || unavailable || trimmed.count > 2000 || history.contains { sending.contains($0.id) })
+            .accessibilityIdentifier("send" + suffix)
+            if !signedIn {
+                Text("Sign in to send feedback to Dot. Local saves stay on this iPhone.")
+                    .font(.footnote).foregroundStyle(.secondary)
             }
         }
     }
 
     private func vote(_ label: String, variant: GalleryVariant?) -> some View {
-        let chosen = choice != nil && choice?.variant == variant
+        let chosen = variant == nil ? neither : pick == variant
         return Button {
-            record(variant == nil ? .neither : .pick, variant: variant)
+            neither = !chosen && variant == nil
+            pick = chosen ? nil : variant
+            if let pick, note.isEmpty { target = pick }
         } label: {
             Text(label).font(.subheadline.bold()).frame(maxWidth: .infinity, minHeight: 44)
                 .foregroundStyle(chosen ? Color.black : Color.primary)
@@ -346,25 +429,47 @@ private struct DecisionCard: View {
 
     private func entry(_ reply: PilotReply) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(reply.title).font(.headline)
-            if !reply.note.isEmpty { Text(verbatim: reply.note).privacySensitive() }
+            HStack {
+                Text(reply.title).font(.subheadline.bold())
+                Spacer()
+                Group {
+                    if sending.contains(reply.id) {
+                        ProgressView("Sending…")
+                    } else {
+                        switch reply.delivery {
+                        case .sent: Label("Sent to Dot", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                        case .pending: Label("Pending", systemImage: "clock")
+                        case .failed: Text("Delivery unconfirmed")
+                        case nil: Text("On this iPhone")
+                        }
+                    }
+                }.font(.caption.weight(.medium))
+            }
+            if !reply.note.isEmpty {
+                if let on = reply.commentOn, on != reply.variant {
+                    Text("Comment on " + on.letter).font(.caption.bold())
+                }
+                Text(verbatim: reply.note).privacySensitive()
+            }
             Text("\(reply.revisionID) · Build \(reply.build) · \(reply.date.formatted())")
                 .font(.caption).foregroundStyle(.secondary)
-            ShareLink(item: reply.receipt) { Label("Share receipt", systemImage: "square.and.arrow.up") }
-                .font(.subheadline).frame(minHeight: 36)
+            if signedIn && !sending.contains(reply.id) {
+                if reply.delivery == .pending || reply.delivery == .failed {
+                    Button(reply.delivery == .pending ? "Check delivery" : "Retry send") {
+                        _ = save(reply)
+                    }.frame(minHeight: 36).accessibilityIdentifier("retry" + suffix)
+                } else if reply.delivery == nil && reply.revisionID == PilotReply.revision {
+                    Button("Use as draft") {
+                        pick = reply.action == .pick ? reply.variant : nil
+                        neither = reply.action == .neither
+                        target = reply.variant ?? .compare
+                        noteTarget = reply.commentOn ?? reply.variant
+                        note = reply.note
+                        live = reply.live
+                    }.disabled(pick != nil || neither || !note.isEmpty)
+                }
+            }
         }.frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func record(_ action: PilotReply.Action, variant: GalleryVariant?) {
-        // Never silently attach an A comment to a B vote.
-        let includeNote = variant == target || variant == nil
-        let reply = PilotReply(action, variant: variant, note: includeNote ? note : "", live: live, decision: decision)
-        if save(reply) {
-            if includeNote { note = "" }
-            if note.isEmpty, let variant { target = variant }
-            typing = false
-            live = false
-        }
     }
 }
 

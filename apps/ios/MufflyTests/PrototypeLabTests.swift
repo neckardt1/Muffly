@@ -106,3 +106,49 @@ extension PrototypeLabTests {
         #expect(!reply.receipt.contains(text))
     }
 }
+
+extension PrototypeLabTests {
+    @Test func privateSnapshotKeepsCommentTargetSeparateFromPick() throws {
+        let reply = PilotReply(.pick, variant: .grid, note: "  Keep highlights  ", live: true,
+                               decision: .marks, commentOn: .compare)
+        let detail = reply.detail
+        #expect(Set(detail.keys) == ["action", "decision", "revision", "build", "variant", "live", "comment", "comment_on"])
+        #expect(detail["decision"] as? String == CameraDecision.marks.id)
+        #expect(detail["revision"] as? String == PilotReply.revision)
+        #expect(detail["variant"] as? String == "B")
+        #expect(detail["comment_on"] as? String == "A")
+        #expect(detail["comment"] as? String == "Keep highlights")
+        #expect(detail["live"] as? Bool == true)
+        let neither = PilotReply(.neither, variant: .grid, note: "", live: false)
+        #expect(neither.detail["variant"] is NSNull)
+        #expect(neither.detail["comment_on"] is NSNull)
+        let comment = PilotReply(.comment, variant: .compare, note: "Smaller", live: false)
+        #expect(comment.detail["action"] as? String == "comment")
+        #expect(comment.detail["comment_on"] as? String == "A")
+    }
+
+    @Test func lostReplyRetriesTheSameReceiptAcrossLaunchesAndDoesNotRegress() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let owner = UUID()
+        let journal = PilotJournal(owner: owner, root: root)
+        let original = PilotReply(.pick, variant: .grid, note: "Looks good", live: false)
+        _ = try journal.record(original.updating(.pending))
+        let other = PilotReply(.neither, variant: nil, note: "Again", live: true, decision: .marks)
+        _ = try journal.record(other)
+        _ = try journal.record(original.updating(.failed))
+        let saved = try #require(try PilotJournal(owner: owner, root: root).read().first)
+        #expect(saved.id == original.id)
+        #expect(saved.delivery == .failed)
+        func response(_ id: UUID, sent: Bool) throws -> Data {
+            try JSONSerialization.data(withJSONObject: ["id": id.uuidString, "sent": sent])
+        }
+        #expect(try saved.acknowledgement(response(saved.id, sent: false)) == .pending)
+        #expect(throws: URLError.self) { try saved.acknowledgement(response(UUID(), sent: true)) }
+        let sent = try saved.updating(saved.acknowledgement(response(saved.id, sent: true)))
+        _ = try journal.record(sent)
+        #expect(try journal.record(saved) == [sent, other])
+        #expect(try PilotJournal(owner: UUID(), root: root).read().isEmpty)
+        #expect(try PilotJournal(owner: nil, root: root).read().isEmpty)
+    }
+}
