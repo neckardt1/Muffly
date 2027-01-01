@@ -1,6 +1,7 @@
 """Photo worker timings. A random per-attempt tag links events within one process."""
 from collections import Counter
 from contextlib import contextmanager, nullcontext
+from hashlib import sha256
 import json
 from threading import Lock, local
 import time
@@ -24,11 +25,16 @@ def failure(error):
     return type(error).__name__
 
 
+def batch_tag(owner, batch):
+    # Opaque correlation within one import. Neither input is a storage ticket.
+    return sha256(f'photo:{owner}:{batch}'.encode()).hexdigest()[:32]
+
+
 def emit(phase, **fields):
     if not getattr(current, 'attempt', None):
         return
     # Only caller-supplied counts and fixed labels. Never include paths, tickets or exception text.
-    event = dict(at=round(time.time(), 3), attempt=current.attempt, phase=phase, **fields)
+    event = dict(at=round(time.time(), 3), attempt=current.attempt, phase=phase, **current.scope, **fields)
     try:
         with output:
             print('photo ' + json.dumps(event, separators=(',', ':')), flush=True)
@@ -59,7 +65,15 @@ def timed(phase, slot=None, **fields):
 
 
 @contextmanager
-def attempt(kind, age, retry):
+def attempt(kind, age, retry, job=None):
+    current.scope = {}
+    if job and job.get('owner') and job.get('batch'):
+        current.scope['trace'] = batch_tag(job['owner'],job['batch'])
+        if kind=='edit' and job.get('result'):
+            current.scope['codec'] = 'HEIC' if job['result'].endswith('.heic') else 'JPEG'
+        for key in ('frame','part'):
+            if type(job.get(key)) is int:
+                current.scope[key] = job[key]
     current.attempt = uuid4().hex[:12]
     try:
         emit('start', kind=kind, age_s=age, retry=retry)
@@ -67,3 +81,4 @@ def attempt(kind, age, retry):
             yield fields
     finally:
         current.attempt = None
+        current.scope = {}
