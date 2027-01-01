@@ -19,7 +19,7 @@ test("private bursts require previews, restrict RAWs to the pick and isolate wor
     $$;
     create schema storage;
     create table storage.buckets(id text primary key,name text,public boolean,file_size_limit bigint);
-    create table storage.objects(bucket_id text,name text);
+    create table storage.objects(bucket_id text,name text,created_at timestamptz default now());
     alter table storage.objects enable row level security;
     grant usage on schema auth,storage to authenticated;
     grant usage on schema storage to anon;
@@ -507,6 +507,12 @@ curate.apply(owner,UUID(job['batch']),UUID(job['ticket']),action,picks)
         "Include everyone 🌻");
       assert.ok(!JSON.stringify((await db.query("select * from muffly_private.work where reference=$1",[card])).rows).includes("Include everyone"));
     };
+    const diagnostics=async (owner,batch=card)=>(await db.query(python(`
+import report,sys,json
+print(report.batch_sql(*json.load(sys.stdin)))
+`,[owner,batch]))).rows[0]?.json_build_object;
+    assert.equal(await diagnostics(b),undefined);
+    assert.equal((await diagnostics(a)).waiting,"previews_ready");
     await checkNote();
     await assert.rejects(run(b,"select focus_note from photos.batches where id=$1",[card]),/permission/);
     assert.deepEqual(await open(),["photo.previews.ready"]);
@@ -618,13 +624,38 @@ with tempfile.TemporaryDirectory() as tmp:
         assert.equal(child.original_copy,false);
         id=choice.job;
         frames.push(id);
+        // A client-side rejection before upload leaves no server evidence of the cause.
+        const snapshot=async()=> (await diagnostics(a)).jobs.find(j=>j.frame===selected[frames.length-1].frame);
+        const missing=await snapshot();
+        assert.equal(missing.stage,'need_raw');
+        assert.equal(missing.raw_received,null);
+        assert.equal(missing.rendered,false);
+        assert.equal(missing.codec,null);
+        assert.equal((await snapshot()).row_marker,missing.row_marker);
         await put(a,child.raw.split(id+"/")[1]);
         // Already in storage but still need_raw until the worker claims it.
         assert.equal((await pendingUploads()).length,frames.length===3?0:1);
         assert.equal((await directory(a)).notifications.some(n=>n.id===notice.id),frames.length<3);
-        const claimed=await claim();
+        let claimed=await claim();
+        if(frames.length===1){
+          await db.query("update photos.jobs set stage='failed',ticket=null,until_at=null where ticket=$1",[claimed.ticket]);
+          const failed=await snapshot();
+          assert.equal(failed.codec,'HEIC');
+          assert.ok(failed.raw_received);
+          const retry=await rpc(a,"action","retry");
+          assert.equal(retry.raw,null);
+          const queued=await snapshot();
+          assert.equal(queued.stage,'need_raw');
+          assert.equal(queued.codec,'HEIC');
+          assert.notEqual(queued.row_marker,failed.row_marker);
+          assert.equal(queued.raw_received,failed.raw_received);
+          claimed=await claim();
+          assert.equal(claimed.retry,false,"owner Retry differs from a lease reclaim");
+          assert.equal(claimed.result,claimed.prefix+"result.heic");
+        }
         assert.equal(claimed.owner,a);
         assert.equal(claimed.batch,card);
+        assert.equal(claimed.frame,selected[frames.length-1].frame);
         assert.ok(claimed.directed_since>0 && claimed.large_batch===false);
         assert.ok(!JSON.stringify(claimed).includes("Include everyone"));
         await render(claimed);
@@ -634,6 +665,11 @@ with tempfile.TemporaryDirectory() as tmp:
     }
     const edits=await next();
     await handoff(edits);
+    const trace=await diagnostics(a);
+    assert.equal(trace.waiting,"edits_ready");
+    assert.equal(trace.jobs.filter(j=>j.frame && j.raw_received && j.result_uploaded && j.rendered).length,3);
+    for(const value of [a,card,left,frames[0],notice.id,"Include everyone","evening","/raw/"])
+      assert.ok(!JSON.stringify(trace).includes(value));
     assert.deepEqual(await open(),["photo.edits.ready"]);
     await checkNote();
     assert.equal(await next(),undefined);
@@ -692,6 +728,12 @@ with tempfile.TemporaryDirectory() as tmp:
     await assert.rejects(rpc(a,"action","dismissed"),/match/);
     assert.equal((await reviews(a))[0].status,"pending");
     assert.deepEqual(await open(),[],"caching or queuing is not a final receipt");
+    const pendingSave=(await diagnostics(a)).jobs.find(j=>j.frame===4);
+    assert.equal(pendingSave.stage,'ready');
+    assert.ok(pendingSave.available_on_phone && pendingSave.result_uploaded);
+    assert.equal(pendingSave.choice,'keep');
+    assert.equal(pendingSave.confirmed,null);
+    assert.equal(pendingSave.receipt,null);
     const pending=async user=>(await run(user,"select public.photo_pending($1) result",[[id]]))[0].result;
     assert.deepEqual(await pending(a),{[id]:"keep"});
     assert.deepEqual(await pending(b),{});
@@ -775,6 +817,8 @@ with tempfile.TemporaryDirectory() as tmp:
       await handoff(first);
       await direct(first,"reedit",[{frame:2,ev:0},{frame:3}]);
       for(let i=0;i<2;i++) await render(await claim(),1);
+      const formatsAfterReedit=(await diagnostics(a,phone)).jobs.filter(j=>j.frame).map(j=>j.codec);
+      assert.deepEqual(formatsAfterReedit,["JPEG","HEIC","JPEG","HEIC"]);
       const comparison=await next();
       await handoff(comparison);
       await direct(comparison,"final",[

@@ -156,7 +156,7 @@ def run_job(row):
     if 'phase' in job:
         if renderer and job['phase']=='edits' and job['owner']==renderer.owner:
             renderer.tick(finished=job['batch'])
-        with attempt('batch_'+job['phase'],job.get('age_s'),job['retry']) as event:
+        with attempt('batch_'+job['phase'],job.get('age_s'),job['retry'],job) as event:
             try:
                 with TemporaryDirectory(prefix='batch-') as folder:
                     error = editorial.process(job,Path(folder),storage,db)
@@ -166,7 +166,7 @@ def run_job(row):
                 event['error'] = failure(error)
         return
     kind = {'selecting':'shortlist', 'developing':'edit'}.get(job['stage'], 'cleanup')
-    with attempt(kind, job.get('age_s'), job.get('retry',False)) as event:
+    with attempt(kind, job.get('age_s'), job.get('retry',False),job) as event:
         with TemporaryDirectory(prefix='photo-') as folder:
             error = process(job,Path(folder))
             if error:

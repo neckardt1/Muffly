@@ -246,3 +246,22 @@ decoder errors appear as `RawDecodeError` or `UnsupportedCameraError`. An
 unclassified darktable failure stays `DarktableError`. Later failures distinguish
 `PngExportError` (16-bit intermediate), `HeicEncodeError`, `HeicMetadataError`,
 `HeicProfileError` and `HeicValidationError`. Subprocess output stays private.
+
+For one private import, run `python3 -B apps/backend/photos/report.py --owner EMAIL --batch UUID --minutes 60`.
+Both selectors are required in this mode. The first line shows current server state,
+including curation waits, missing previews, stored originals and results, and phone
+receipts. Missing objects after cleanup do not imply missing uploads. A pending
+original with no object gives no evidence of file size or a particular phone error.
+
+`accepts_heic` is frozen at batch creation. A frame's `codec` describes the
+worker's result target, not successful encoding. It can be null before the
+first claim. A stored original survives a processing retry. A changed
+`row_marker` between snapshots shows a row rewrite, which can have other
+causes than Retry. The journal's boolean `retry` marks an expired lease
+reclaim only. Neither marker proves a tap on the phone.
+
+Remaining lines show attempts in the requested journal window (up to 24 hours),
+using Unix seconds and a random attempt tag. Match frame or part within the import.
+A per-import digest of the owner and batch UUIDs scopes worker events without
+writing either UUID into the journal. Rotation and older untagged attempts can
+leave gaps. No attempt is inferred from similar file sizes or timing.
