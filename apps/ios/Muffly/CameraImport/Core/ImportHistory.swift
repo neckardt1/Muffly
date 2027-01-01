@@ -31,6 +31,8 @@ struct ReviewRequest: Codable, Sendable {
     var state: State
     var synced = false
     var verified: Bool?
+    var selectionBatch: UUID?
+    var manualHold: Bool { selectionBatch != nil && state == .writing && verified == true }
     var confirmed: Bool { state == .saved || state == .dismissed }
     // An offline dismissal retains the edit in case a web Keep is in flight.
     var receipt: String { state == .saved || (state == .dismissed && synced) ? state.rawValue : "pending" }
@@ -115,6 +117,7 @@ struct ImportWorkload: Sendable {
 }
 
 struct ImportReceipt: Sendable {
+    let batch: UUID
     var focusNote: String?
     let source: String
     let date: Date
@@ -246,6 +249,9 @@ actor ImportHistory {
                 edit TEXT, edition INTEGER, exported REAL, PRIMARY KEY(parent,slot)
             );
             CREATE INDEX IF NOT EXISTS frame_batch ON camera_frames(batch);
+            CREATE TABLE IF NOT EXISTS camera_selections (
+                batch TEXT PRIMARY KEY, owner TEXT NOT NULL, plan BLOB
+            );
             CREATE TABLE IF NOT EXISTS pending (id TEXT PRIMARY KEY, manifest BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS suggestions (id TEXT PRIMARY KEY, captured REAL NOT NULL, manifest BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS review_choices (id TEXT PRIMARY KEY, request BLOB NOT NULL);
@@ -578,7 +584,8 @@ actor ImportHistory {
         let items = try jobs("""
             SELECT manifest FROM suggestions LEFT JOIN review_choices USING(id)
             WHERE request IS NULL OR json_extract(CAST(request AS TEXT),'$.state')<>'dismissed'
-            """).map { job in
+            """).compactMap { job -> PhotoSuggestion? in
+            if try requiresSelection(job.batch), try reviewRequest(job.id)?.selectionBatch != job.batch { return nil }
             guard let frame = job.selection, let shot = job.shots.first else { throw HistoryError() }
             let edit = frame.verdict == nil ? nil : editURL(job)
             return PhotoSuggestion(frame: frame, shot: shot, preview: previewURL(job.id), edit: edit,
@@ -823,9 +830,18 @@ actor ImportHistory {
         try query("UPDATE current_import SET received=1 WHERE id=? AND received=0", [id.uuidString.lowercased()])
     }
 
-    func enqueue(_ jobs: [PhotoJob], source: String? = nil, copied: Bool = false, phone: UUID? = nil) throws {
+    func enqueue(_ jobs: [PhotoJob], source: String? = nil, copied: Bool = false, phone: UUID? = nil,
+                 reviewBatch: UUID? = nil) throws {
         guard !jobs.isEmpty else { return }
         try transaction {
+            if let reviewBatch {
+                let group = jobs.filter { $0.batch == reviewBatch }
+                guard source != nil, phone == nil, !group.isEmpty, group.allSatisfy({
+                    $0.copying == true && $0.part?.autoSaveTenths == 0 && $0.selection == nil &&
+                    $0.shots.allSatisfy { $0.original.isRAW }
+                }) else { throw HistoryError() }
+                try query("INSERT INTO camera_selections VALUES (?,?,NULL)", [reviewBatch.uuidString, owner.uuidString])
+            }
             if let phone {
                 try query("UPDATE phone_inbox SET queued=1 WHERE id=? AND queued=0 AND muted=0", [phone.uuidString])
                 guard sqlite3_changes(database) == 1 else { throw InboxError.incomplete }
@@ -952,8 +968,10 @@ actor ImportHistory {
             !completedCopies.contains(job.id.uuidString) {
             copied += job.shots.indices.count(where: { staged(job, $0) != nil })
         }
-        let suggestions = try jobs("SELECT manifest FROM suggestions").filter { $0.batch == batch }
-        return ImportReceipt(focusNote: note, source: source, date: date, planned: facts["planned", default: 0],
+        var locked = false
+        try query("SELECT 1 FROM camera_selections WHERE batch=? AND plan IS NOT NULL", [batch.uuidString]) { _ in locked = true }
+        let suggestions = locked ? [] : try jobs("SELECT manifest FROM suggestions").filter { $0.batch == batch }
+        return ImportReceipt(batch: batch, focusNote: note, source: source, date: date, planned: facts["planned", default: 0],
                              copied: copied,
                              saved: facts["saved", default: 0] + pending.count(where: \.saved),
                              suggestions: suggestions.count, issues: pending.count(where: { $0.issue != nil }),
@@ -1062,8 +1080,10 @@ actor ImportHistory {
 
     // Cache a validated server result before awaiting permission to save to Photos.
     // The pending job retains ownership until it is acknowledged or skipped.
-    nonisolated func deliveryURL(_ id: UUID, format: PhotoResultFormat = .jpeg) -> URL {
-        directory.appendingPathComponent(id.uuidString.lowercased() + "-delivery." + format.rawValue)
+    // Never infer an edition for a pre-upgrade unversioned cache. Leave it
+    // intact and fetch the requested version, including edition zero.
+    nonisolated func deliveryURL(_ id: UUID, format: PhotoResultFormat = .jpeg, edition: Int = 0) -> URL {
+        directory.appendingPathComponent(id.uuidString.lowercased() + "-delivery-\(edition)." + format.rawValue)
     }
 
     /// Replace a burst atomically. Only legacy rankings can create unedited options.
@@ -1237,7 +1257,7 @@ actor ImportHistory {
     }
 
     func pendingReviews() throws -> [ReviewRequest] {
-        try requests("WHERE json_extract(CAST(request AS TEXT),'$.synced')=0 ORDER BY rowid")
+        try requests("WHERE json_extract(CAST(request AS TEXT),'$.synced')=0 ORDER BY rowid").filter { !$0.manualHold }
     }
 
     private func requests(_ clause: String, _ params: [String] = []) throws -> [ReviewRequest] {
@@ -1276,17 +1296,23 @@ actor ImportHistory {
         let request = ReviewRequest(id: id, batch: local?.directed == true ? local?.batch : batch,
                                     choice: choice, state: local == nil ? .remote : .queued)
         try transaction {
+            guard try !requiresSelection(local?.batch ?? batch), try !protectedEdit(id),
+                  try reviewRequest(id) == nil else { throw CameraSelection.Failure.protected }
             try storeReview(request)
             try query("DELETE FROM review_alerts WHERE id=?", key)
         }
         return request
     }
 
-    func markWriting(_ id: UUID, writing: Bool) throws {
-        guard var request = try reviewRequest(id), request.state == (writing ? .queued : .writing),
-              request.choice == .keep else { throw HistoryError() }
-        request.state = writing ? .writing : .queued
-        try storeReview(request)
+    func markWriting(_ id: UUID, writing: Bool, snapshot: URL? = nil) throws {
+        try transaction {
+            guard var request = try reviewRequest(id), request.state == (writing ? .queued : .writing),
+                  request.choice == .keep else { throw HistoryError() }
+            if writing { try authorizeWriting(request, snapshot: snapshot) }
+            request.verified = nil
+            request.state = writing ? .writing : .queued
+            try storeReview(request)
+        }
     }
 
     func acknowledge(_ request: ReviewRequest) throws {
@@ -1314,6 +1340,7 @@ actor ImportHistory {
     /// dismissal in either direction, never a confirmed dismissal.
     @discardableResult
     func receiveRemoteChoice(_ id: UUID, choice: ReviewChoice) throws -> Bool {
+        if try protectedEdit(id) { return false }
         guard let current = try reviewRequest(id) else {
             try request(id, choice: choice)
             return true
@@ -1329,9 +1356,26 @@ actor ImportHistory {
     func decide(_ id: UUID, keep: Bool, verified: Bool = false, exported: Bool = false) throws {
         let key = [id.uuidString.lowercased()]
         var dismissed: PhotoJob?
+        var retainThumbnail = false
         try transaction {
             guard let job = try jobs("SELECT manifest FROM suggestions WHERE id=?", key).first else { return }
             let pending = try reviewRequest(id)
+            if try requiresSelection(job.batch) {
+                guard keep, exported != verified, pending?.state == .writing, let batch = job.batch,
+                      pending?.selectionBatch == batch,
+                      let selected = try selection(batch)?.entries.first(where: { $0.edit == id }),
+                      selected.choice == .save, selected.edition == job.resultEdition else {
+                    throw CameraSelection.Failure.protected
+                }
+                retainThumbnail = exported
+                if verified, var request = pending {
+                    // Add-only Photos cannot verify the interrupted write.
+                    // Hold the edit and never synthesize a terminal receipt.
+                    request.verified = true
+                    try storeReview(request)
+                    return
+                }
+            }
             if verified && (!keep || pending?.state != .writing) { throw HistoryError() }
             if exported {
                 guard keep, job.delivered, !verified, pending?.state == .writing else { throw HistoryError() }
@@ -1360,12 +1404,12 @@ actor ImportHistory {
             try query("DELETE FROM suggestions WHERE id=?", key)
             try query("DELETE FROM review_alerts WHERE id=?", key)
         }
-        if dismissed == nil && !keep { return }
+        if dismissed == nil && (!keep || verified) { return }
         if let dismissed {
             releasePhoneInputs(dismissed)
             try? pruneBurstReference(dismissed)
         }
-        try? FileManager.default.removeItem(at: previewURL(id))
+        if !retainThumbnail { try? FileManager.default.removeItem(at: previewURL(id)) }
         if let dismissed { try? FileManager.default.removeItem(at: editURL(dismissed)) }
     }
 
@@ -1438,8 +1482,8 @@ actor ImportHistory {
             }
         }
         releasePhoneInputs(job)
-        for format in PhotoResultFormat.allCases {
-            try? FileManager.default.removeItem(at: deliveryURL(job.id, format: format))
+        if let edition = job.resultEdition, let format = job.resultFormat {
+            try? FileManager.default.removeItem(at: deliveryURL(job.id, format: format, edition: edition))
         }
         try? pruneBurstReference(job)
     }
@@ -1497,5 +1541,203 @@ actor ImportHistory {
         var errorDescription: String? {
             "Muffly couldn’t update its queue or history. Check available storage before retrying."
         }
+    }
+}
+
+// MARK: - Final camera selection
+
+extension ImportHistory {
+    /// Presence protects a review-first batch from direct choices, including
+    /// remote choices that arrive before the importing phone has the edit.
+    func requiresSelection(_ batch: UUID?) throws -> Bool {
+        guard let batch else { return false }
+        var found = false
+        try query("SELECT owner FROM camera_selections WHERE batch=?", [batch.uuidString]) { row in
+            guard UUID(uuidString: String(cString: sqlite3_column_text(row, 0))) == owner else { throw HistoryError() }
+            found = true
+        }
+        return found
+    }
+
+    private func protectedEdit(_ edit: UUID) throws -> Bool {
+        var found = false
+        try query("""
+            SELECT 1 FROM camera_frames JOIN camera_selections USING(batch) WHERE edit=?
+            """, [edit.uuidString]) { _ in found = true }
+        return found
+    }
+
+    func selection(_ batch: UUID) throws -> CameraSelection? {
+        var result: CameraSelection?
+        try query("SELECT plan,owner FROM camera_selections WHERE batch=? AND plan IS NOT NULL", [batch.uuidString]) { row in
+            guard let bytes = sqlite3_column_blob(row, 0) else { throw HistoryError() }
+            let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(row, 0)))
+            let plan = try JSONDecoder().decode(CameraSelection.self, from: data)
+            guard plan.owner == owner, plan.batch == batch,
+                  UUID(uuidString: String(cString: sqlite3_column_text(row, 1))) == owner else { throw HistoryError() }
+            result = plan
+        }
+        return result
+    }
+
+    // A declined edit is still part of the owner's final selection.
+    func markUnedited(_ job: PhotoJob) throws {
+        guard let frame = job.selection, try requiresSelection(job.batch) else { return }
+        try query("""
+            UPDATE camera_frames SET curation='omitted'
+            WHERE parent=? AND slot=? AND edit=? AND exported IS NULL AND edition IS NULL
+            """, [frame.parent.uuidString, String(frame.choice.pick), job.id.uuidString])
+    }
+
+    func selectionBatches() throws -> [CameraReview.Batch] {
+        var rows = [CameraReview.Batch]()
+        try query("""
+            SELECT b.id,b.source,b.started,s.batch IS NOT NULL,s.plan IS NOT NULL
+            FROM import_batches b LEFT JOIN camera_selections s ON b.id=s.batch
+            WHERE EXISTS (SELECT 1 FROM camera_frames f WHERE f.batch=b.id)
+            ORDER BY (s.batch IS NOT NULL AND s.plan IS NULL) DESC,b.started DESC
+            """) { row in
+            guard let id = UUID(uuidString: String(cString: sqlite3_column_text(row, 0))) else { throw HistoryError() }
+            rows.append(.init(owner: owner, id: id, name: String(cString: sqlite3_column_text(row, 1)),
+                              date: Date(timeIntervalSince1970: sqlite3_column_double(row, 2)),
+                              protected: sqlite3_column_int(row, 3) == 1, locked: sqlite3_column_int(row, 4) == 1))
+        }
+        return rows
+    }
+
+    private func editHash(_ job: PhotoJob) throws -> String {
+        let url = editURL(job)
+        let file = CameraFile(id: job.id.uuidString, name: url.lastPathComponent, folder: "", byteCount: 0, capturedAt: nil)
+        return try RAWFingerprint.read(url, file: file).sha256
+    }
+
+    func cameraReview(_ batch: UUID) throws -> CameraReview {
+        let inventory = try cameraInventory(batch)
+        let plan = try selection(batch)
+        let busy = try pending().contains { $0.batch == batch }
+        if let plan, plan.entries.count != inventory.frames.count || plan.entries.count != inventory.expected {
+            throw CameraSelection.Failure.stale
+        }
+        let items = try inventory.frames.enumerated().map { index, frame -> CameraReview.Item in
+            try Task.checkCancellation()
+            let entry = plan?.entries[index]
+            guard entry?.matches(frame) != false else { throw CameraSelection.Failure.stale }
+            let request = try frame.edit.flatMap { try reviewRequest($0) }
+            let job = try frame.edit.flatMap { try jobs("SELECT manifest FROM suggestions WHERE id=?", [$0.uuidString.lowercased()]).first }
+            let digest = job.flatMap { try? editHash($0) }
+            let state: CameraReview.State
+            if frame.local == nil || frame.sha256 == nil { state = .recover }
+            else if busy || frame.curation == .pending { state = .unavailable }
+            else if request?.verified == true { state = .manualCheck }
+            else if request?.state == .writing { state = .checkPhotos }
+            else if entry?.choice == .reject {
+                state = request == nil && frame.exported == nil ? .rejected : .unavailable
+            }
+            else if frame.exported != nil && frame.edit != nil && frame.edition != nil {
+                // A new lock-created save must have both checkpoints. A
+                // historical automatic save can precede the review outbox.
+                let matches = request?.choice == .keep && request?.state == .saved &&
+                    (entry?.editDigest == nil || request?.selectionBatch == batch)
+                let prior = request == nil && entry?.editDigest == nil
+                state = matches || prior ? (entry == nil ? .alreadySaved : .saved) : .unavailable
+            } else if frame.curation == .omitted || frame.curation == .skipped {
+                state = request == nil && frame.exported == nil && entry == nil && job == nil &&
+                    frame.edition == nil ? .originalOnly : .unavailable
+            } else if let job, job.id == frame.edit, job.batch == batch, job.selection?.parent == frame.parent,
+                      job.selection?.choice.pick == frame.slot, job.shots.first?.original.historyID == frame.source,
+                      job.selection?.verdict?.decision == .review, job.resultEdition == frame.edition,
+                      frame.edition != nil, let digest, frame.exported == nil {
+                if let entry {
+                    state = entry.editDigest == digest && request?.choice == .keep &&
+                        request?.selectionBatch == batch && request?.state == .queued ?
+                        .waiting : .unavailable
+                } else { state = request == nil ? .choose : .unavailable }
+            } else { state = .unavailable }
+            let cached = directory.appendingPathComponent(frame.parent.uuidString.lowercased())
+                .appendingPathComponent("\(frame.slot).jpg")
+            let original = FileManager.default.fileExists(atPath: cached.path) ? cached : frame.local
+            let saved = frame.exported == nil ? nil : frame.edit.map(previewURL)
+            let preview = saved.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
+            return .init(frame: frame, editURL: job.map(editURL), previewURL: preview ?? original,
+                         editDigest: digest, state: state, choice: entry?.choice,
+                         needsSync: request?.confirmed == true && request?.synced == false,
+                         originalPreview: frame.exported != nil && preview == nil)
+        }
+        return CameraReview(owner: owner, batch: batch, expected: inventory.expected, locked: plan != nil, items: items)
+    }
+
+    /// Publish the whole plan and its save outbox together. An exact replay
+    /// never requeues a keep, even if Photos or the server has since replied.
+    func lockSelection(_ plan: CameraSelection) throws {
+        guard owner == plan.owner else { throw CameraSelection.Failure.stale }
+        try transaction {
+            try Task.checkCancellation()
+            if let previous = try selection(plan.batch) {
+                guard previous == plan else { throw CameraSelection.Failure.conflict }
+                return
+            }
+            let current = try cameraReview(plan.batch)
+            let choices = Dictionary(plan.entries.map { ($0.source, $0.choice) }, uniquingKeysWith: { a, _ in a })
+            guard try current.proposal(choices) == plan else { throw CameraSelection.Failure.stale }
+            try query("""
+                INSERT INTO camera_selections VALUES (?,?,?)
+                ON CONFLICT(batch) DO UPDATE SET plan=excluded.plan WHERE owner=excluded.owner AND plan IS NULL
+                """, [plan.batch.uuidString, owner.uuidString], JSONEncoder().encode(plan))
+            guard sqlite3_changes(database) == 1 else { throw HistoryError() }
+            for (item, entry) in zip(current.items, plan.entries) {
+                guard let edit = entry.edit else { continue }
+                let id = edit.uuidString.lowercased()
+                try query("DELETE FROM review_alerts WHERE id=?", [id])
+                guard entry.choice == .save, item.frame.exported == nil else { continue }
+                guard let job = try jobs("SELECT manifest FROM suggestions WHERE id=?", [id]).first,
+                      try reviewRequest(edit) == nil else { throw CameraSelection.Failure.stale }
+                try storeReview(ReviewRequest(id: edit, batch: job.directed == true ? plan.batch : nil,
+                                              choice: .keep, state: .queued, selectionBatch: plan.batch))
+            }
+            try Task.checkCancellation()
+        }
+    }
+
+    /// Never dispatch an unapproved edition, even after restoring the outbox
+    /// in a new process. An interrupted write must first be checked by hand.
+    private func authorizeWriting(_ request: ReviewRequest, snapshot: URL?) throws {
+        let id = request.id
+        guard let protected = request.selectionBatch else {
+            guard snapshot == nil, try !protectedEdit(id) else { throw CameraSelection.Failure.protected }
+            return
+        }
+        guard let job = try jobs("SELECT manifest FROM suggestions WHERE id=?", [id.uuidString.lowercased()]).first,
+              let batch = job.batch, protected == batch, let plan = try selection(batch),
+              let entry = plan.entries.first(where: { $0.edit == id }), entry.choice == .save,
+              job.selection?.parent == entry.parent, job.selection?.choice.pick == entry.slot,
+              job.id == id, job.shots.count == 1, let file = job.shots.first?.original, file.isRAW,
+              file.historyID == entry.source, file.byteCount <= 0 || file.byteCount == entry.bytes,
+              job.resultEdition == entry.edition, job.selection?.verdict?.decision == .review,
+              let snapshot, let expected = entry.editDigest else { throw CameraSelection.Failure.stale }
+        var valid = false
+        try query("""
+            SELECT 1 FROM camera_frames f JOIN raw_content r ON r.id=f.source
+            WHERE f.batch=? AND f.parent=? AND f.slot=? AND f.source=? AND f.edit=?
+              AND f.edition=? AND f.curation=? AND f.exported IS NULL AND r.sha256=? AND r.bytes=?
+              AND f.format=? AND (f.bytes<=0 OR f.bytes=r.bytes)
+            """, [batch.uuidString, entry.parent.uuidString, String(entry.slot), entry.source, id.uuidString,
+                  entry.edition.map(String.init) ?? "", entry.curation, entry.digest, String(entry.bytes),
+                  file.fileExtension]) { _ in valid = true }
+        guard valid else { throw CameraSelection.Failure.stale }
+
+        // Check actual custody at dispatch, including append-only repairs.
+        // A fresh verifier deliberately ignores any earlier mount cache.
+        var proof = RAWVerification()
+        guard proof.verified(original(job, 0), file, entry.digest) != nil else {
+            throw CameraSelection.Failure.recover
+        }
+        // Only PhotoKit receives this private copy. Hash the exact snapshot
+        // after copying, so a replacement of the cached edit cannot race it.
+        let source = editURL(job)
+        guard snapshot.lastPathComponent == source.lastPathComponent else { throw CameraSelection.Failure.stale }
+        try FileManager.default.copyItem(at: source, to: snapshot)
+        let image = CameraFile(id: id.uuidString, name: source.lastPathComponent, folder: "", byteCount: 0, capturedAt: nil)
+        guard proof.matches(snapshot, image, expected) else { throw CameraSelection.Failure.stale }
+        try Task.checkCancellation()
     }
 }

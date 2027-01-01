@@ -138,12 +138,22 @@ struct RankHistoryTests {
             let children = try await db.rank(job, choices: [choice], shortlist: true)
             var edit = try #require(children.first)
             edit.selection?.verdict = EditVerdict(decision: .review, score: score, scoreTenths: tenths)
-            edit.resultFormat = format
-            let file = db.deliveryURL(id, format: format ?? .jpeg)
+            // Mirror CameraImport's offer, including the explicit zero
+            // edition. Only this exact delivery scratch file can be retired.
+            let codec = format ?? .jpeg
+            edit.resultFormat = codec
+            edit.resultEdition = 0
+            let file = db.deliveryURL(id, format: codec, edition: 0)
+            let other = db.deliveryURL(id, format: codec, edition: 1)
+            let legacy = db.directory.appendingPathComponent(id.uuidString.lowercased() + "-delivery." + codec.rawValue)
+            try Data([91]).write(to: other)
+            try Data([92]).write(to: legacy)
             try Data([UInt8(score)]).write(to: file)
             try await db.offer(edit, image: file, preview: Data([0]))
             try await db.remove(edit)
             #expect(!FileManager.default.fileExists(atPath: file.path))
+            #expect(try Data(contentsOf: other) == Data([91]))
+            #expect(try Data(contentsOf: legacy) == Data([92]))
             return id
         }
         let low = try await offer(5, captured: 600)
