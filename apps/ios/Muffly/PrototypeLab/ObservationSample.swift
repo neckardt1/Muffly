@@ -1,31 +1,36 @@
 import Foundation
 
-/// This sample lives only in the presented view. No account, persistence or notification APIs.
-struct ObservationSample {
-    enum Medicine: String, CaseIterable {
+/// Separate instances for the resettable demo and the opt-in local journal.
+struct ObservationSample: Codable {
+    enum Medicine: String, CaseIterable, Codable {
         case a = "Sample A", b = "Sample B", c = "Sample C"
     }
-    enum Symptom: String, CaseIterable {
+    enum Symptom: String, CaseIterable, Codable {
         case drowsy = "Drowsiness", restless = "Restlessness", foggy = "Brain fog"
     }
-    struct Prompt: Identifiable {
-        let id = UUID()
+    struct Prompt: Identifiable, Codable {
+        private(set) var id = UUID()
         let title: String
         let time: Date
     }
-    enum Kind {
+    enum Kind: Codable {
         case dose(Medicine, Int, [Prompt])
+        case favorite(DoseFavorite)
+        case entryNote
         case feeling(Symptom, Int, Prompt?)
     }
-    struct Event: Identifiable {
-        let id = UUID()
-        let time: Date
-        let kind: Kind
+    struct Event: Identifiable, Codable {
+        private(set) var id = UUID()
+        var time: Date
+        var kind: Kind
+        var recordedAt: Date?
         var context: [String] = []
         var note = ""
 
         var title: String {
             switch kind {
+            case .favorite(let favorite): favorite.label
+            case .entryNote: "Journal note"
             case .dose(let medicine, let count, _):
                 "\(medicine.rawValue) · \(count) \(count == 1 ? "unit" : "units")"
             case .feeling(let symptom, let rating, _):
@@ -35,6 +40,21 @@ struct ObservationSample {
     }
 
     var events: [Event] = []
+    var favorites: [DoseFavorite] = []
+
+    @discardableResult
+    mutating func log(_ favorite: DoseFavorite, now: Date = .now) -> UUID {
+        let event = Event(time: now, kind: .favorite(favorite), recordedAt: now)
+        events.append(event)
+        return event.id
+    }
+
+    mutating func correct(_ id: UUID, to favorite: DoseFavorite, time: Date, now: Date = .now) {
+        guard time <= now, let i = events.firstIndex(where: { $0.id == id }),
+              case .favorite = events[i].kind else { return }
+        events[i].time = time
+        events[i].kind = .favorite(favorite)
+    }
 
     static func prompts(at dose: Date, hours: Set<Int>, morning: Date?, calendar: Calendar = .current) -> [Prompt] {
         var result = hours.sorted().map {
@@ -64,6 +84,9 @@ struct ObservationSample {
             Event(time: at(20, 20), kind: .dose(.b, 1, b)),
             Event(time: b[0].time.addingTimeInterval(720), kind: .feeling(.drowsy, 2, b[0]),
                   context: ["Short sleep"], note: "Still groggy this morning.")
+        ], favorites: [
+            DoseFavorite(name: "Sample A", amount: "1", unit: "unit", form: "Tablet", route: "Oral"),
+            DoseFavorite(name: "Sample A", amount: "2", unit: "units", form: "Tablet", route: "Oral")
         ])
     }
 
@@ -84,15 +107,21 @@ struct ObservationSample {
     }
 
     func context(at event: Event) -> String {
-        guard case .feeling = event.kind else { return "" }
-        return Medicine.allCases.compactMap { medicine -> String? in
-            let latest = events.filter {
-                guard $0.time <= event.time, case .dose(let m, _, _) = $0.kind else { return false }
-                return m == medicine
-            }.map(\.time).max()
-            guard let latest else { return nil }
-            return "\(medicine.rawValue) \(Self.elapsed(event.time.timeIntervalSince(latest))) ago"
-        }.joined(separator: "  ·  ")
+        switch event.kind {
+        case .dose, .favorite: return ""
+        case .entryNote, .feeling: break
+        }
+        var latest: [String: Date] = [:]
+        for entry in events where entry.time <= event.time {
+            switch entry.kind {
+            case .dose, .favorite:
+                latest[entry.title] = max(latest[entry.title] ?? .distantPast, entry.time)
+            default: continue
+            }
+        }
+        return latest.keys.sorted().compactMap { name in
+            latest[name].map { "\(name) \(Self.elapsed(event.time.timeIntervalSince($0))) ago" }
+        }.joined(separator: "\n")
     }
 
     static func promptStatus(_ prompt: Prompt, now: Date) -> String {
@@ -106,13 +135,16 @@ struct ObservationSample {
         return "\(prompt.title) · " + (delay < 60 ? "on time" : "\(elapsed(delay)) late")
     }
 
-    func report(includeNotes: Bool, now: Date) -> String {
+    func report(includeNotes: Bool, now: Date, demo: Bool = true) -> String {
         let stamp = DateFormatter()
         stamp.locale = Locale(identifier: "en_US_POSIX")
         stamp.timeZone = .current
         stamp.dateFormat = "yyyy-MM-dd HH:mm:ss ZZZZZ"
         func line(_ event: Event) -> String {
             var parts = [stamp.string(from: event.time), event.title]
+            if let recorded = event.recordedAt, recorded != event.time {
+                parts.append("recorded \(stamp.string(from: recorded))")
+            }
             parts += event.context
             if includeNotes && !event.note.isEmpty { parts.append(event.note) }
             var lines = [parts.joined(separator: " · ")]
@@ -128,7 +160,7 @@ struct ObservationSample {
             "\(Self.promptStatus(prompt, now: now)) · \(stamp.string(from: prompt.time)) · \(prompt.title) for \(source.title) at \(stamp.string(from: source.time))"
         }
         return ([
-            "FICTIONAL SAMPLE · Appointment observations",
+            demo ? "FICTIONAL SAMPLE · Appointment observations" : "Personal journal · Recorded observations",
             "As of \(stamp.string(from: now)) · \(TimeZone.current.identifier)",
             "Severity 0 (none) to 4 (very strong). Times show sequence only. No cause inferred.",
             includeNotes ? "Notes included." : "Free notes omitted."

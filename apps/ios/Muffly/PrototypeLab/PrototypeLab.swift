@@ -197,13 +197,16 @@ struct PrototypeLab: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     NavigationLink {
-                        ObservationTrial()
+                        let activeOwner = api?.active == true && api?.owner == journal.owner ? journal.owner : nil
+                        ObservationTrial(owner: activeOwner, email: api?.account.email) {
+                            api?.active == true ? api?.owner : nil
+                        }.id(activeOwner)
                     } label: {
                         HStack(spacing: 14) {
                             Image(systemName: "waveform.path.ecg").font(.title2).foregroundStyle(Color(uiColor: .systemTeal))
                             VStack(alignment: .leading, spacing: 3) {
                                 Text("Dose journal").font(.headline)
-                                Text("Fictional check-ins · Resets on exit").font(.subheadline).foregroundStyle(.secondary)
+                                Text("Private on this iPhone or try a demo").font(.subheadline).foregroundStyle(.secondary)
                             }
                             Spacer()
                             Image(systemName: "chevron.right").foregroundStyle(.secondary)

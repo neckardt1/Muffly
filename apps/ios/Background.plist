@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Record a voice note as you explore a prototype. Send to Dot shares the original recording with your reviewed note and screen timeline.</string>
+    <string>Record a prototype note for review on this device. Journal audio is discarded. Sending camera feedback to Dot includes the recording and screen timeline.</string>
     <key>NSBonjourServices</key>
     <array><string>_muffin-pair._udp</string></array>
     <key>NSLocalNetworkUsageDescription</key>
