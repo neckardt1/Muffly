@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+umask 077
+cd "$(dirname "$0")/../.."
+dir=${1:?Specify an empty output directory}
+mkdir "$dir"
+xcrun swiftc -D DEBUG -O -target "$(uname -m)-apple-macos15.0" \
+    apps/ios/Muffly/CameraImport/Imaging/BurstEvidence.swift \
+    apps/ios/MufflyTests/BurstFixtures.swift tests/photo-quality/Experiment.swift \
+    -o "$dir/experiment"
+"$dir/experiment" "$@"
