@@ -158,6 +158,8 @@ struct CameraImportView: View {
             VideoInboxView(model: model).id(model.account.userID)
         }
         .onChange(of: model.account.userID) {
+            cancelPresented = false
+            skipIssue = nil
             reviewPresented = false
             phonePresented = false
             reprocessPresented = false
@@ -171,7 +173,7 @@ struct CameraImportView: View {
         .confirmationDialog(state.selected == nil ? "Cancel this burst?" : "Cancel this edit?", isPresented: $cancelPresented, titleVisibility: .visible) {
             Button(state.selected == nil ? "Cancel burst" : "Cancel edit", role: .destructive) { model.start(.camera, recovery: .cancel) }
         } message: {
-            Text("The server will discard this work. Your camera originals stay untouched.")
+            Text("Muffly pauses work with copied RAWs. Retry to resume or Skip to reject them. If no RAW was copied, the server discards this work. Files on the camera stay untouched.")
         }
         .confirmationDialog("Skip this work?", isPresented: Binding(
             get: { skipIssue != nil }, set: { if !$0 { skipIssue = nil } }), titleVisibility: .visible, presenting: skipIssue) { issue in
@@ -180,7 +182,7 @@ struct CameraImportView: View {
                     skipIssue = nil
                 }
             } message: { issue in
-                Text("Skip " + issue.name + " from this import? Your camera originals are untouched. Muffly won’t import these same shots again.")
+                Text("Reject " + issue.name + " from this import? Muffly removes its copies and skips these shots on reconnect. Files on the camera stay untouched.")
             }
         .sheet(isPresented: $setupPresented) { CameraSetupView(model: model) }
         .sheet(isPresented: $activityPresented) { ActivityView(model: model) }
@@ -330,7 +332,7 @@ struct CameraImportView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("Camera connection details")
             }
-            expandable("Originals", detail: copy.timing.breakdown + "\n\(copy.knownShots) previously imported. Copied originals stay on this iPhone until processing.") {
+            expandable("Originals", detail: copy.timing.breakdown + "\n\(copy.knownShots) previously imported. Copied RAWs stay on this iPhone until saved or rejected.") {
                 meter("Originals", copy.copied, copy.total, "tray.and.arrow.down", "photos",
                       empty: reading ? "Counting" : (copy.stage == .checking ? "No new RAWs" : "Waiting"),
                       rate: dataRate(copy.liveRates(running: reading && !model.stopped).copy), color: copy.safeToUnplug ? doneColor : .secondary)

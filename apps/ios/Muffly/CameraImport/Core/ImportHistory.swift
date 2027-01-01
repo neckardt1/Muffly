@@ -130,12 +130,13 @@ struct PreviousRAW: Identifiable, Sendable {
     let id: String
     let name: String
     let date: Date?
-    var usesFiles: Bool { id.hasPrefix("folder|") }
+    var usesFiles: Bool { RAWFingerprint.sourceID(id).hasPrefix("folder|") }
 
     // Older installs retained these opaque source identities without batch membership.
     init?(_ id: String) {
-        let fields = id.components(separatedBy: "|")
-        guard (id.hasPrefix("usb|") && fields.count >= 6) || (id.hasPrefix("folder|") && fields.count >= 4)
+        let source = RAWFingerprint.sourceID(id)
+        let fields = source.components(separatedBy: "|")
+        guard (source.hasPrefix("usb|") && fields.count >= 6) || (source.hasPrefix("folder|") && fields.count >= 4)
         else { return nil }
         let name = (fields[fields.count - 3] as NSString).lastPathComponent
         guard CameraFile.rawExtensions.contains((name as NSString).pathExtension.lowercased()) else { return nil }
@@ -236,6 +237,7 @@ actor ImportHistory {
                 delivery TEXT NOT NULL DEFAULT 'pending', event BLOB);
             CREATE INDEX IF NOT EXISTS diagnostic_attempt ON photo_diagnostics(job,stage,attempt);
             CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS raw_content (id TEXT PRIMARY KEY, bytes INTEGER NOT NULL, sha256 TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS pending (id TEXT PRIMARY KEY, manifest BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS suggestions (id TEXT PRIMARY KEY, captured REAL NOT NULL, manifest BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS review_choices (id TEXT PRIMARY KEY, request BLOB NOT NULL);
@@ -363,6 +365,58 @@ actor ImportHistory {
         }
     }
 
+    func rawIndex(known: Set<String>) throws -> RAWIndex {
+        var index = RAWIndex()
+        var proven = try processed()
+        var missing = [CameraFile]()
+        for job in try pending() {
+            for (i, shot) in job.shots.enumerated() where shot.original.isRAW {
+                let file = shot.original
+                if staged(job, i) != nil { proven.insert(file.historyID) }
+                else if job.copying == true { missing.append(file) }
+            }
+        }
+        try query("SELECT id,bytes,sha256 FROM raw_content") { row in
+            let id = String(cString: sqlite3_column_text(row, 0))
+            let digest = String(cString: sqlite3_column_text(row, 2))
+            index.byID[id] = digest
+            index.sources.insert(RAWFingerprint.sourceID(id))
+            if known.contains(id), proven.contains(id) {
+                index.digests.insert(digest)
+                index.sizes.insert(sqlite3_column_int64(row, 1))
+            }
+        }
+        // A verified scratch read can precede a crash or failed move. Match
+        // those bytes to the original slot, even under a different source ID.
+        for file in missing {
+            guard let digest = index.byID[file.historyID] ?? file.fingerprint?.sha256 else { continue }
+            index.waiting.insert(file.historyID)
+            index.sources.insert(file.id)
+            index.sizes.insert(max(0, file.byteCount))
+            index.resume[digest, default: []].insert(file.historyID)
+        }
+        return index
+    }
+
+    private func indexRAW(_ copy: URL, file: CameraFile) throws {
+        let result = try RAWFingerprint.read(copy, file: file)
+        guard file.fingerprint == nil || file.fingerprint?.sha256 == result.sha256 else {
+            throw USBError.incomplete(file.name)
+        }
+        // An old pending rerun can predate fingerprints. Never bind its
+        // previously seen metadata to bytes from a later card.
+        var legacy = false
+        try query("SELECT 1 FROM seen WHERE id=? AND NOT EXISTS (SELECT 1 FROM raw_content WHERE id=seen.id)",
+                  [file.historyID]) { _ in legacy = true }
+        if legacy { return }
+        // This is a reservation until rawIndex sees a valid slot or a receipt.
+        try query("""
+            INSERT INTO raw_content VALUES (?,?,?)
+            ON CONFLICT(id) DO UPDATE SET bytes=excluded.bytes WHERE sha256=excluded.sha256
+            """, [file.historyID, String(result.bytes), result.sha256])
+        guard sqlite3_changes(database) == 1 else { throw USBError.incomplete(file.name) }
+    }
+
     func processed() throws -> Set<String> {
         var ids = Set<String>()
         try query("SELECT id FROM seen") { row in
@@ -376,7 +430,9 @@ actor ImportHistory {
     }
 
     private func completedIDs() throws -> Set<String> {
-        try processed().subtracting(pending().flatMap(\.ids))
+        let active = try pending()
+        return try processed().subtracting(active.flatMap(\.ids))
+            .subtracting(active.flatMap { $0.shots.map(\.original.id) })
     }
 
     func validateReprocess(_ ids: Set<String>) throws {
@@ -420,6 +476,16 @@ actor ImportHistory {
         return archive
     }
 
+    // A recycled name, size and timestamp can still contain a new photo.
+    // Fetch its capture date for grouping if we can compare its contents.
+    func skippableMetadata() throws -> Set<String> {
+        var cached = try catalogState().known
+        try query("SELECT id FROM raw_content") { row in
+            cached.remove(String(cString: sqlite3_column_text(row, 0)))
+        }
+        return cached
+    }
+
     // Take one snapshot after catalog discovery. A pending job may have
     // become seen (or split into edit jobs) while the camera was connecting.
     func catalogState() throws -> (known: Set<String>, interrupted: [PhotoJob]) {
@@ -459,6 +525,16 @@ actor ImportHistory {
         return directory.appendingPathComponent("\(id)-\(slot).\(ext)")
     }
 
+    func hasLocalRAW(_ job: PhotoJob) throws -> Bool {
+        for i in job.shots.indices where job.shots[i].original.isRAW {
+            do {
+                _ = try original(job, i).resourceValues(forKeys: [.isRegularFileKey])
+                return true
+            } catch CocoaError.fileReadNoSuchFile { continue }
+        }
+        return false
+    }
+
     func staged(_ job: PhotoJob, _ index: Int) -> URL? {
         let url = original(job, index)
         return validCopy(url, of: job.shots[index].original) ? url : nil
@@ -479,9 +555,11 @@ actor ImportHistory {
               copy.deletingLastPathComponent().standardizedFileURL.path == scratch.standardizedFileURL.path,
               validCopy(copy, of: file) else { throw USBError.incomplete(file.name) }
         let url = original(job, index)
-        let files = FileManager.default
-        if files.fileExists(atPath: url.path) { try files.removeItem(at: url) }
-        try files.moveItem(at: copy, to: url)
+        guard staged(job, index) == nil else { throw USBError.incomplete(file.name) }
+        if PreviousRAW(file.id) != nil { try indexRAW(copy, file: file) }
+        // A racing reader or temporarily inaccessible file is never permission
+        // to replace an existing original. moveItem fails if the slot is taken.
+        try FileManager.default.moveItem(at: copy, to: url)
         guard let verified = staged(job, index) else { throw USBError.incomplete(file.name) }
         return verified
     }
@@ -579,7 +657,7 @@ actor ImportHistory {
                     try fact(job, kind: "planned", count: job.shots.count)
                     for shot in job.shots {
                         try query("INSERT OR IGNORE INTO import_files(batch,id,name,captured) VALUES (?,?,?,nullif(?,''))",
-                                  [batch.uuidString, shot.original.id, shot.original.name,
+                                  [batch.uuidString, shot.original.historyID, shot.original.name,
                                    shot.date.map { String($0.timeIntervalSince1970) } ?? ""])
                     }
                 }
@@ -733,7 +811,7 @@ actor ImportHistory {
         else if job.originalCopy == true { try fact(job, kind: "unchanged", count: 1) }
         if !verified, let batch = job.batch, let shot = job.shots.first {
             try query("UPDATE import_files SET saved=coalesce(saved,?) WHERE batch=? AND id=?",
-                      [String((job.savedAt ?? Date()).timeIntervalSince1970), batch.uuidString, shot.original.id])
+                      [String((job.savedAt ?? Date()).timeIntervalSince1970), batch.uuidString, shot.original.historyID])
         }
     }
 
@@ -1032,7 +1110,10 @@ actor ImportHistory {
         }
         if current.state == .dismissed {
             try? FileManager.default.removeItem(at: previewURL(current.id))
-            if let item { try? FileManager.default.removeItem(at: editURL(item)) }
+            if let item {
+                release(item)
+                try? FileManager.default.removeItem(at: editURL(item))
+            }
         }
     }
 
@@ -1123,6 +1204,7 @@ actor ImportHistory {
     }
 
     func remove(_ job: PhotoJob, discarded: Bool = false) throws {
+        var retainedForReview = false
         try transaction {
             if discarded {
                 try fact(job, kind: "skipped", count: job.shots.count)
@@ -1135,8 +1217,17 @@ actor ImportHistory {
                 }
             }
             try deletePending(job)
+            // A stale parent must never release slots already handed to children.
+            guard sqlite3_changes(database) == 1 else { throw HistoryError() }
+            // Check durable ownership even if the caller predates offer().
+            // Only decide() or an acknowledged dismissal releases a review RAW.
+            if job.shots.first?.original.isRAW == true {
+                try query("SELECT 1 FROM suggestions WHERE id=?", [job.id.uuidString.lowercased()]) { _ in
+                    retainedForReview = true
+                }
+            }
         }
-        release(job)
+        if !retainedForReview { release(job) }
         for format in PhotoResultFormat.allCases {
             try? FileManager.default.removeItem(at: deliveryURL(job.id, format: format))
         }

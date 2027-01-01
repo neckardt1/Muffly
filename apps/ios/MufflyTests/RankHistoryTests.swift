@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import Testing
 @testable import Muffly
 
@@ -22,6 +23,38 @@ struct RankHistoryTests {
             try Data([UInt8(pick)]).write(to: folder.appendingPathComponent("\(pick).jpg"))
         }
         return folder
+    }
+
+    @Test func additiveIndexPreservesThePreviousQueueAndNeverInventsOldHashes() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent(owner.uuidString.lowercased())
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let old = "folder|DCIM/DSC01234.ARW|1|100"
+        let job = burst(100)
+        let raw = folder.appendingPathComponent(job.id.uuidString.lowercased() + "-0.arw")
+        try Data([42]).write(to: raw)
+        var handle: OpaquePointer?
+        let database = folder.appendingPathComponent("imports.sqlite")
+        try #require(sqlite3_open(database.path, &handle) == SQLITE_OK)
+        let manifest = try JSONEncoder().encode(job).map { String(format: "%02x", $0) }.joined()
+        let schema = """
+            CREATE TABLE seen(id TEXT PRIMARY KEY);
+            INSERT INTO seen VALUES ('\(old)');
+            CREATE TABLE pending(id TEXT PRIMARY KEY, manifest BLOB NOT NULL);
+            INSERT INTO pending VALUES ('\(job.id.uuidString.lowercased())', X'\(manifest)');
+            """
+        let status = sqlite3_exec(handle, schema, nil, nil, nil)
+        sqlite3_close(handle)
+        try #require(status == SQLITE_OK)
+        for _ in 0..<2 {
+            let db = try ImportHistory(root: root, owner: owner)
+            #expect(try await db.pending().map(\.id) == [job.id])
+            #expect(try await db.processed() == [old])
+            #expect(try await db.rawIndex(known: [old]).digests.isEmpty)
+            #expect(try await db.archive().raws.first?.id == old)
+            let staged = try #require(await db.staged(job, 0))
+            #expect(try Data(contentsOf: staged) == Data([42]))
+        }
     }
 
     @Test func oldManifestsResumeAndAutoChoicesStayAheadOfFreshBursts() async throws {

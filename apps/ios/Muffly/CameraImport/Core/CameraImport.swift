@@ -187,6 +187,7 @@ final class CameraImport {
     private var update: (ImportProgress) -> Void = { _ in }
     private var source: CameraSource?
     private var available = Set<String>()
+    private var resumedSources = [String: Shot]()
 
     init(service: PhotoService, destination: (any PhotoDestination)?, history: ImportHistory,
          pollInterval: Duration = .seconds(3), retryDelay: Duration? = .seconds(8),
@@ -252,6 +253,7 @@ final class CameraImport {
             service.onUsage = nil
             self.update = { _ in }
             available.removeAll()
+            resumedSources.removeAll()
         }
 
         var jobs = copyOnly ? [] : try await history.pending()
@@ -287,7 +289,7 @@ final class CameraImport {
             }
         }
         if let source {
-            let known = try await history.catalogState().known
+            let known = try await history.skippableMetadata()
             try Task.checkCancellation()
             let batch = UUID()
             let scan = PhotoTrace(history, UUID(), batch, .source, local: true)
@@ -300,16 +302,27 @@ final class CameraImport {
             if let reprocess {
                 try await history.validateReprocess(reprocess)
             }
-            let files = await Self.prepare(catalog.files, known: snapshot.known, reprocess: reprocess)
+            let index = try await history.rawIndex(known: snapshot.known)
+            let files = try await Self.prepare(catalog, source: source, known: snapshot.known,
+                                              index: index, reprocess: reprocess) { [self] file in
+                announce(.preparing, file)
+            }
             if let reprocess {
                 let found = files.jobs.flatMap { $0.shots.map(\.original.id) }
-                guard found.count == reprocess.count, Set(found) == reprocess else {
+                guard found.count == reprocess.count, Set(found) == Set(reprocess.map(RAWFingerprint.sourceID)) else {
                     await scan.log(.missing)
                     throw ImportFailure.worker("Couldn’t match every selected RAW. Reconnect the original card using the same USB or Files method, or choose fewer shots. No new batch started.")
                 }
             } else if copyOnly {
-                jobs = snapshot.interrupted.filter { !files.ids.isDisjoint(with: $0.ids) }
+                jobs = snapshot.interrupted.filter { job in
+                    // A staged sibling cannot authorize a different generation
+                    // of a missing file. Leave that burst waiting for its bytes.
+                    let waiting = job.shots.map(\.original.historyID).filter(index.waiting.contains)
+                    if !waiting.isEmpty { return waiting.allSatisfy { files.resume[$0] != nil } }
+                    return job.shots.contains { files.ids.contains($0.original.id) }
+                }
             }
+            resumedSources = files.resume
             available = files.ids
             state.knownShots = files.known
             try Task.checkCancellation()
@@ -799,11 +812,55 @@ final class CameraImport {
         }
     }
 
-    private nonisolated static func prepare(_ files: [CameraFile], known: Set<String>, reprocess: Set<String>?) async
-        -> (jobs: [PhotoJob], known: Int, ids: Set<String>) {
-        let selection = Shot.selection(files, excluding: reprocess == nil ? known : [])
-        let shots = reprocess.map { ids in selection.shots.filter { ids.contains($0.original.id) } } ?? selection.shots
-        return (Shot.bursts(shots).map { PhotoJob(shots: $0) }, selection.known, Set(files.map(\.id)))
+    private nonisolated static func prepare(_ catalog: CameraCatalog, source: CameraSource, known: Set<String>,
+                                            index: RAWIndex, reprocess: Set<String>?,
+                                            checking: @MainActor (CameraFile) -> Void) async throws
+        -> (jobs: [PhotoJob], known: Int, ids: Set<String>, resume: [String: Shot]) {
+        let paired = Shot.selection(catalog.files, excluding: []).shots
+        let counts = Dictionary(grouping: paired, by: \.original.byteCount)
+        var digests = index.digests
+        var resume = [String: Shot]()
+        var shots = [Shot]()
+        let requested = Dictionary(grouping: reprocess ?? [], by: RAWFingerprint.sourceID)
+        for shot in paired {
+            try Task.checkCancellation()
+            var file = shot.original
+            if reprocess != nil && requested[file.id] == nil { continue }
+            if PreviousRAW(file.id) == nil {
+                // Non-card sources (including the scripted sample) own their identities.
+                if reprocess != nil || known.isDisjoint(with: shot.ids) { shots.append(shot) }
+                continue
+            }
+            if let targets = requested[file.id] {
+                guard targets.count == 1, let id = targets.first else { continue }
+                await checking(file)
+                let digest = try await source.rawDigest(file)
+                if let expected = index.byID[id], digest != expected { continue }
+                // A legacy rerun identifies today's bytes only. Leave the
+                // original metadata-only archive entry untouched.
+                let version = index.byID[id] == nil ? "sha256:\(digest)|\(file.id)" : id
+                file.fingerprint = RAWFingerprint(id: version, sha256: digest)
+            } else {
+                let legacy = known.contains(file.id) && !index.sources.contains(file.id)
+                if legacy && index.resume.isEmpty { continue }
+                if file.byteCount <= 0 || counts[0] != nil || index.sizes.contains(0) ||
+                    index.sizes.contains(file.byteCount) || (counts[file.byteCount]?.count ?? 0) > 1 ||
+                    index.sources.contains(file.id) {
+                    await checking(file)
+                    let digest = try await source.rawDigest(file)
+                    if let pending = index.resume[digest] {
+                        for id in pending { resume[id] = shot }
+                        continue
+                    }
+                    guard !legacy, digests.insert(digest).inserted else { continue }
+                    let version = index.sources.contains(file.id) ? "sha256:\(digest)|\(file.id)" : file.id
+                    file.fingerprint = RAWFingerprint(id: version, sha256: digest)
+                } else if legacy { continue }
+            }
+            shots.append(Shot(original: file, companion: shot.companion))
+        }
+        return (Shot.bursts(shots).map { PhotoJob(shots: $0) }, reprocess == nil ? paired.count - shots.count : 0,
+                Set(catalog.files.map(\.id)), resume)
     }
 
     private func checkSpace(_ jobs: [PhotoJob]) async throws {
@@ -945,10 +1002,16 @@ final class CameraImport {
             return .submitted
         }
         announce(.checking, job.selection == nil ? nil : job.shots.first?.original, detail: job.selection?.label)
+        if recovery == .cancel, !job.delivered, try await history.hasLocalRAW(job) {
+            // Cancel is reversible for a copied RAW. A later explicit Skip
+            // rejects it. Pausing must leave the server job resumable too.
+            throw ImportFailure.worker("Paused with originals on this iPhone. Retry to continue or Skip to reject this work.")
+        }
         if recovery?.discards == true, job.copying == true, !job.started, job.part == nil {
             state.skipped += job.shots.count
             return .finished
         }
+        let discardRequested = recovery?.discards == true
         var status: PhotoStatus
         if let initial { status = initial }
         else { status = try await open(&job) }
@@ -962,7 +1025,7 @@ final class CameraImport {
                 state.skipped += job.shots.count
                 return .finished
             }
-            status = try await service.action(job: job.id, action: .cancelled)
+            if status.stage != .cancelled { status = try await service.action(job: job.id, action: .cancelled) }
         } else if recovery == .retry, status.stage == .failed {
             if let detail = status.detail, PhotoJobIssue(kind: .processing, message: detail).damagedParts {
                 throw ImportFailure.worker(detail)
@@ -1182,7 +1245,7 @@ final class CameraImport {
                 }
                 return .finished
             case .rejected, .saved:
-                if status.stage == .saved, job.shots.first?.original.isPhoneStill == true, !job.delivered {
+                if status.stage == .saved, !job.delivered {
                     await PhotoTrace(history, job, .checkpoint).log(.missing)
                     // A remote terminal flag alone does not prove a local Photos write.
                     throw ImportFailure.photoSave("Missing local save receipt. Check Photos and keep the originals.")
@@ -1195,6 +1258,9 @@ final class CameraImport {
                 announce(.failed, picked?.original ?? job.shots.first?.original)
                 throw ImportFailure.worker(status.detail ?? "Photo processing failed. Retry or cancel this burst.")
             case .cancelled:
+                guard discardRequested || job.delivered || job.shots.first?.original.isRAW != true else {
+                    throw ImportFailure.worker("The server canceled this work. The original is still on this iPhone. Check the card before skipping.")
+                }
                 state.skipped += job.shots.count
                 return .cancelled
             }
@@ -1276,6 +1342,8 @@ final class CameraImport {
                 if recoverJobFailures { throw ImportFailure.photoSave(error.localizedDescription) }
                 throw error
             }
+        } else if !(service is SimulatedPhotoService) {
+            throw ImportFailure.photoSave("Missing Photos destination. The original is still on this iPhone.")
         }
         // Checkpoint immediately, even if Stop was tapped while PhotoKit was writing.
         delivered.saved = true
@@ -1362,6 +1430,7 @@ final class CameraImport {
                     state.jobID = job.id
                     state.selected = job.selection
                     let shot = job.shots[i]
+                    let sourceShot = resumedSources[shot.original.historyID] ?? shot
                     let original: URL
                     if let saved = await history.staged(job, i) {
                         original = saved
@@ -1373,7 +1442,7 @@ final class CameraImport {
                         let scratch = try temporaryDirectory()
                         defer { try? FileManager.default.removeItem(at: scratch) }
                         original = try await PhotoTrace(history, job, .copy, bytes: shot.original.byteCount).run {
-                            let copy = try await read(shot.original, to: scratch)
+                            let copy = try await read(sourceShot.original, to: scratch)
                             try Task.checkCancellation()
                             let start = ProcessInfo.processInfo.systemUptime
                             let staged = try await history.stage(copy, from: scratch, job: job, index: i)
@@ -1387,8 +1456,8 @@ final class CameraImport {
                     let output = previewURL(job, i)
                     guard job.selection == nil, stageIssues[job.id] == nil,
                           !FileManager.default.fileExists(atPath: output.path) else { continue }
-                    let companion = shot.companion.flatMap { available.contains($0.id) ? $0 : nil }
-                    let work = Preview(job: job.id, shot: shot, original: original, output: output, companion: companion)
+                    let companion = sourceShot.companion.flatMap { available.contains($0.id) ? $0 : nil }
+                    let work = Preview(job: job.id, shot: sourceShot, original: original, output: output, companion: companion)
                     group.addTask { [self] in await encodeAndRelease(work, input: original, lastChance: shot.original.isPhoneStill) }
                 }
                 if releaseDuringCopy {

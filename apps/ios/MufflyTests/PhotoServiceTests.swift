@@ -260,10 +260,12 @@ struct PhotoServiceTests {
     }
 
     @Test func selectedRawResumesOnlyMissingPartsAndConfirmsTheSeal() async throws {
-        let file = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: file) }
-        try Data(repeating: 1, count: RawParts.chunk).write(to: file)
-        let writer = try FileHandle(forWritingTo: file)
+        let scratch = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let input = scratch.appendingPathComponent("test.arw")
+        try Data(repeating: 1, count: RawParts.chunk).write(to: input)
+        let writer = try FileHandle(forWritingTo: input)
         try writer.seekToEnd()
         try writer.write(contentsOf: Data(repeating: 2, count: 18 * 1024 * 1024 + 1))
         try writer.close()
@@ -274,6 +276,12 @@ struct PhotoServiceTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let db = try ImportHistory(root: root, owner: UUID(uuidString: owner)!)
         let batch = UUID()
+        let source = CameraFile(id: "folder|DCIM/test.arw|52428801|1", name: "test.arw", folder: "DCIM",
+                                byteCount: 52_428_801, capturedAt: nil)
+        let selected = PhotoJob(id: UUID(uuidString: keeper)!, shots: [Shot(original: source, companion: nil)], batch: batch)
+        try await db.enqueue([selected])
+        let file = try await db.stage(input, from: scratch, job: selected, index: 0)
+        let digest = try RAWFingerprint.read(file, file: source).sha256
         func upload(_ client: SupabasePhotoService) async throws {
             let trace = PhotoTrace(db, UUID(uuidString: keeper)!, batch, .original, bytes: PhotoTrace.size(file))
             try await trace.run { try await client.uploadRAW(file, path: path) }
@@ -284,6 +292,9 @@ struct PhotoServiceTests {
             Issue.record("First response should have been lost")
         } catch PhotoServiceError.http(503) {}
         #expect(calls == 2)
+        let reopened = try ImportHistory(root: root, owner: db.owner)
+        #expect(await reopened.staged(selected, 0) == file)
+        #expect(try RAWFingerprint.read(file, file: source).sha256 == digest)
         let resumed = service(token: { _ in calls += 1; return "parts-\(calls)" })
         try await upload(resumed)
         #expect(calls == 5)
@@ -325,10 +336,11 @@ struct PhotoServiceTests {
         let attrs = try FileManager.default.attributesOfItem(atPath: temp.path)
         #expect(attrs[.protectionKey] as? FileProtectionType == .completeUntilFirstUserAuthentication)
         #endif
-        try Data([0]).write(to: file)
-        let scratch = file.appendingPathExtension("part")
-        await #expect(throws: PhotoServiceError.self) { try await plan.stage(0, from: file, to: scratch) }
-        #expect(!FileManager.default.fileExists(atPath: scratch.path))
+        #expect(try RAWFingerprint.read(file, file: source).sha256 == digest)
+        try Data([0]).write(to: input)
+        let part = input.appendingPathExtension("part")
+        await #expect(throws: PhotoServiceError.self) { try await plan.stage(0, from: input, to: part) }
+        #expect(!FileManager.default.fileExists(atPath: part.path))
         await #expect(throws: PhotoServiceError.self) { _ = try await RawParts.inspect(file, size: RawParts.maximum + 1) }
     }
 

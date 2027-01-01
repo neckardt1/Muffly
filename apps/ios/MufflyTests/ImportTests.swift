@@ -93,13 +93,15 @@ struct ImportTests {
         model.read(.camera, source: card, rerun: rerun)
         model.finishChoosingReprocess()
         try await until { !model.isRunning && model.suggestions.count == 1 }
-        #expect(model.copy.safeToUnplug && card.downloads == ["first.ARW"])
-        #expect(try await db.processed() == old)
+        #expect(model.copy.safeToUnplug && card.downloads == ["first.ARW", "first.ARW"])
+        let version = try #require(try await db.archive().batches.first?.rawIDs.first)
+        #expect(version != input && RAWFingerprint.sourceID(version) == input)
+        #expect(try await db.processed() == old.union([version]))
         let first = try #require(service.parts.values.first)
         #expect(first.part.autoSaveTenths == 0 && model.savePolicy.cutoff == 94)
         #expect(first.part.focusNote == "One candid" && !model.nextFocus.isEmpty)
         #expect(library.saved.isEmpty && service.receipts.isEmpty)
-        #expect(try await db.archive().batches.first?.rawIDs == [input])
+        #expect(try await db.archive().batches.first?.rawIDs == [version])
         _ = try await model.photoChoice(owner: owner, job: pick.job, choice: "keep", batch: first.batch)
         try await until { !model.reviewsPending && library.saved.count == 1 }
         let receipt = try #require(try await db.archive().batches.first)
@@ -113,7 +115,9 @@ struct ImportTests {
         service.onStatus = { _ in PhotoStatus(stage: .rejected) }
         next.read(.camera, source: card)
         try await until { !next.isRunning && service.parts.count == 2 }
-        #expect(card.downloads == ["first.ARW", "new.ARW"])
+        // Image Capture must read the indexed candidate to verify its bytes.
+        #expect(card.downloads == ["first.ARW", "first.ARW", "first.ARW", "new.ARW"])
+        #expect(next.copy.copied == 1 && next.copy.knownShots == 2)
         let regular = try #require(service.parts.values.first { $0.batch != first.batch })
         #expect(regular.part.autoSaveTenths == 94)
         #expect(regular.part.focusNote == "Include the whole team" && next.nextFocus.isEmpty)
@@ -124,7 +128,7 @@ struct ImportTests {
         next.setNextFocus("")
         next.read(.camera, source: card, rerun: .init(owner: owner, ids: receipt.rawIDs))
         try await until { !next.isRunning && service.parts.count == 3 }
-        #expect(card.downloads == ["first.ARW", "new.ARW", "first.ARW"])
+        #expect(next.copy.copied == 1 && card.downloads.last == "first.ARW")
         #expect(Set(service.parts.values.map(\.batch)).count == 3)
         #expect(library.saved.count == 1 && service.receipts == [pick.job])
         #expect(try await db.archive().batches.last?.outputs.count == 1)
@@ -153,6 +157,19 @@ struct ImportTests {
         #expect(reopened.part?.autoSaveTenths == 0 && card.downloads.count(where: { $0 == "first.ARW" }) == 1)
     }
 
+    // The scripted sample intentionally reuses one bundled DNG for three
+    // different scenes. Model distinct card originals for folder tests.
+    private func mount(_ file: CameraFile, from camera: SimulatedCameraSource, in folder: URL) async throws -> URL {
+        let url = try await camera.download(file, to: folder)
+        if file.isRAW {
+            let handle = try FileHandle(forWritingTo: url)
+            defer { try? handle.close() }
+            try handle.seekToEnd()
+            try handle.write(contentsOf: Data(file.name.utf8))
+        }
+        return url
+    }
+
     @Test func folderRerunSkipsNewFilesWithoutChangingAutomaticImportOnReplug() async throws {
         defer { clean() }
         let suite = "Rerun.\(UUID())"
@@ -165,14 +182,14 @@ struct ImportTests {
         try FileManager.default.createDirectory(at: dcim, withIntermediateDirectories: true)
         let camera = SimulatedCameraSource()
         let files = try await camera.connect().files
-        for file in files.prefix(2) { _ = try await camera.download(file, to: dcim) }
+        for file in files.prefix(2) { _ = try await mount(file, from: camera, in: dcim) }
         service.onStatus = { _ in PhotoStatus(stage: .rejected) }
         model.start(.folder(dcim))
         try await until { !model.isRunning && service.parts.count == 1 }
         let archive = try await model.importArchive(owner: service.userID)
         let id = try #require(archive.raws.first?.id)
         #expect(archive.raws.first?.usesFiles == true)
-        for file in files.dropFirst(2).prefix(2) { _ = try await camera.download(file, to: dcim) }
+        for file in files.dropFirst(2).prefix(2) { _ = try await mount(file, from: camera, in: dcim) }
         folder.rearm()
         model.read(.folder(dcim), rerun: .init(owner: service.userID, ids: [id]))
         model.finishChoosingReprocess()
@@ -186,6 +203,285 @@ struct ImportTests {
         try await until { !model.isRunning && service.parts.count == 3 }
         #expect(model.copy.copied == 1 && model.copy.knownShots == 1)
         #expect(service.parts.values.compactMap(\.part.autoSaveTenths).sorted() == [0,90,90])
+    }
+
+    @Test func syntheticUSBAndFilesShareContentAfterAnAutomaticSave() async throws {
+        defer { clean() }
+        let card = Card()
+        let raw = try #require(Bundle.main.url(forResource: "Sailboat", withExtension: "dng"))
+        let size = Int64(try Data(contentsOf: raw).count)
+        let file = CameraFile(id: "usb|camera|DCIM|frame.DNG|\(size)|10", name: "frame.DNG", folder: "DCIM",
+                              byteCount: size, capturedAt: Date(timeIntervalSince1970: 10))
+        let companion = CameraFile(id: "usb|camera|DCIM|frame.JPG|123|10", name: "frame.JPG", folder: "DCIM",
+                                   byteCount: 123, capturedAt: file.capturedAt)
+        card.files = [file, companion]
+        card.fixture[file.name] = raw
+        let pick = PhotoChoice(pick: 0, score: nil, auto: nil, job: UUID())
+        service.choices = [pick]
+        service.shortlist = true
+        service.verdicts[pick.job] = EditVerdict(decision: .save, score: 9)
+        service.steps = [.ranked, .childReady]
+        _ = try await importer().run(source: card, copyOnly: true) { _ in }
+        _ = try await importer().run(source: nil) { _ in }
+        #expect(try rawFiles().isEmpty)
+        #expect(library.saved.count == 1 && service.receipts == [pick.job])
+        let usb = try await importer().run(source: card, copyOnly: true) { _ in }
+        #expect(usb.copied == 0 && usb.knownShots == 1)
+        let dcim = root.appendingPathComponent("DCIM")
+        try FileManager.default.createDirectory(at: dcim, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: raw, to: dcim.appendingPathComponent("renamed.dng"))
+        let mounted = try await importer().run(source: FolderSource(directory: dcim), copyOnly: true) { _ in }
+        #expect(mounted.copied == 0 && mounted.knownShots == 1)
+        #expect(try await history().pending().isEmpty)
+        #expect(service.jobs.count == 1 && service.previews.count == 1 && service.rawPaths.count == 1)
+        #expect(try await history().archive().batches.first?.outputs.map(\.id) == [file.id])
+    }
+
+    @Test func cameraContentSurvivesRenamesMetadataReuseRelaunchAndAccountSwitches() async throws {
+        defer { clean() }
+        let card = root.appendingPathComponent("DCIM")
+        let files = FileManager.default
+        try files.createDirectory(at: card, withIntermediateDirectories: true)
+        let fixture = try #require(Bundle.main.url(forResource: "Sailboat", withExtension: "dng"))
+        let bytes = try Data(contentsOf: fixture)
+        let first = card.appendingPathComponent("one.dng")
+        let alias = card.appendingPathComponent("alias.dng")
+        func write(_ url: URL, _ marker: UInt8) throws {
+            // Preserve the name, size, modification time and decodable image.
+            try (bytes + Data([marker])).write(to: url)
+            let jpeg = url.deletingPathExtension().appendingPathExtension("jpg")
+            if !files.fileExists(atPath: jpeg.path) {
+                let preview = try #require(Bundle.main.url(forResource: "Sailboat", withExtension: "jpg"))
+                try files.copyItem(at: preview, to: jpeg)
+            }
+            try files.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_750_000_000)], ofItemAtPath: url.path)
+        }
+        func scan(_ rerun: Set<String>? = nil) async throws -> ImportProgress {
+            try await importer().run(source: FolderSource(directory: card), copyOnly: true, reprocess: rerun) { _ in }
+        }
+        try write(first, 1)
+        let db = try history()
+        #expect(try await scan().copied == 1)
+        let job = try #require(try await db.pending().first)
+        try write(alias, 1)
+        let overlap = try await scan()
+        #expect(overlap.copied == 0 && overlap.knownShots == 2)
+        #expect(try await db.pending().map(\.id) == [job.id])
+        service.onStatus = { _ in PhotoStatus(stage: .rejected) }
+        _ = try await importer().run(source: nil) { _ in }
+        #expect(try rawFiles().isEmpty)
+        let prior = try #require(try await db.archive().raws.first?.id)
+        #expect(try await scan().copied == 0)
+        try write(first, 2)
+        let changed = try await scan()
+        #expect(changed.copied == 1 && changed.knownShots == 1)
+        #expect(try await db.pending().first?.shots.first?.original.name == first.lastPathComponent)
+        _ = try await importer().run(source: nil) { _ in }
+        #expect(try await scan().copied == 0)
+        let archive = try await history().archive()
+        #expect(archive.batches.count == 2 && archive.raws.count == 2)
+        // Matching metadata cannot silently substitute different bytes for a requested rerun.
+        await #expect(throws: ImportFailure.self) { try await scan([prior]) }
+        let recent = try #require(archive.raws.first { $0.id != prior })
+        #expect(try await scan([recent.id]).copied == 1)
+        #expect(try await db.pending().first?.part?.autoSaveTenths == 0)
+        _ = try await importer().run(source: nil) { _ in }
+        #expect(try await db.archive().batches.count == 3)
+
+        let other = Server()
+        let foreign = try ImportHistory(root: root, owner: other.userID)
+        #expect(try await foreign.processed().isEmpty)
+        try write(card.appendingPathComponent("copy.dng"), 2)
+        let second = CameraImport(service: other, destination: library, history: foreign)
+        let fresh = try await second.run(source: FolderSource(directory: card), copyOnly: true) { _ in }
+        #expect(fresh.copied == 2 && fresh.knownShots == 1)
+        #expect(try await scan().copied == 0)
+        #expect(try Data(contentsOf: first) == bytes + Data([2]))
+        #expect(try Data(contentsOf: alias) == bytes + Data([1]))
+    }
+
+    @Test func interruptedLegacyRerunNeverBindsNewBytesToAnOldMetadataKey() async throws {
+        defer { clean() }
+        let db = try history()
+        let card = Card()
+        let sourceID = "usb|camera|DCIM|first.ARW|123|10"
+        let file = CameraFile(id: sourceID, name: "first.ARW", folder: "DCIM", byteCount: 123, capturedAt: nil)
+        let companion = CameraFile(id: "usb|camera|DCIM|first.JPG|123|10", name: "first.JPG", folder: "DCIM",
+                                   byteCount: 123, capturedAt: nil)
+        card.files = [file, companion]
+        try await db.record([sourceID])
+        var reads = 0
+        card.beforeRead = { candidate in
+            guard candidate.isRAW else { return }
+            reads += 1
+            if reads == 2 { throw USBError.disconnected } // Compared, never staged.
+        }
+        await #expect(throws: USBError.self) {
+            try await importer().run(source: card, copyOnly: true, reprocess: [sourceID]) { _ in }
+        }
+        let interrupted = try #require(try await db.pending().first)
+        let version = interrupted.shots[0].original.historyID
+        #expect(version != sourceID && RAWFingerprint.sourceID(version) == sourceID)
+        #expect(try await db.processed() == [sourceID])
+        #expect(try await db.rawIndex(known: [sourceID, version]).digests.isEmpty)
+        await #expect(throws: ImportFailure.self) { try await db.validateReprocess([sourceID]) }
+
+        // Same metadata now identifies a different file. It must get its own
+        // import and must never fill the paused slot or replace the old key.
+        card.beforeRead = nil
+        let replacement = root.appendingPathComponent("replacement")
+        try Data(repeating: 45, count: 123).write(to: replacement)
+        card.fixture[file.name] = replacement
+        let changed = try await importer().run(source: card, copyOnly: true) { _ in }
+        #expect(changed.copied == 1)
+        #expect(await db.staged(interrupted, 0) == nil)
+        let other = try #require(try await db.pending().first { $0.id != interrupted.id })
+        #expect(other.shots[0].original.historyID != version)
+        let changedFile = try #require(await db.staged(other, 0))
+        #expect(try Data(contentsOf: changedFile) == Data(repeating: 45, count: 123))
+        card.fixture = [:]
+        _ = try await importer().run(source: card, copyOnly: true) { _ in }
+        let resumed = try #require(await db.staged(interrupted, 0))
+        #expect(try Data(contentsOf: resumed) == Data(repeating: 21, count: 123))
+        let index = try await history().rawIndex(known: db.catalogState().known)
+        #expect(index.byID[sourceID] == nil && index.digests.count == 2)
+        #expect(try await db.pending().count == 2)
+    }
+
+    @Test func failedMoveResumesItsOriginalSlotFromRenamedFilesInsteadOfSuppressingTheRAW() async throws {
+        defer { clean() }
+        let db = try history()
+        let files = FileManager.default
+        let fixture = try #require(Bundle.main.url(forResource: "Sailboat", withExtension: "dng"))
+        let size = Int64(try Data(contentsOf: fixture).count)
+        let file = CameraFile(id: "usb|camera|DCIM|old.DNG|\(size)|10", name: "old.DNG", folder: "DCIM",
+                              byteCount: size, capturedAt: nil)
+        var job = PhotoJob(shots: [Shot(original: file, companion: nil)], batch: UUID())
+        job.copying = true
+        try await db.enqueue([job], source: "Fixture camera")
+        let copy = root.appendingPathComponent("verified.dng")
+        try files.copyItem(at: fixture, to: copy)
+        let occupied = db.directory.appendingPathComponent(job.id.uuidString.lowercased() + "-0.dng")
+        try files.createDirectory(at: occupied, withIntermediateDirectories: false)
+        let waiting = job
+        await #expect(throws: (any Error).self) {
+            _ = try await db.stage(copy, from: root, job: waiting, index: 0)
+        }
+        try files.removeItem(at: occupied)
+        let reserved = try await history().rawIndex(known: [file.id])
+        #expect(reserved.digests.isEmpty && reserved.waiting == [file.id])
+        #expect(try await db.processed().isEmpty)
+        let card = root.appendingPathComponent("DCIM")
+        try files.createDirectory(at: card, withIntermediateDirectories: true)
+        let alias = card.appendingPathComponent("renamed.dng")
+        try files.copyItem(at: fixture, to: alias)
+        let jpeg = try #require(Bundle.main.url(forResource: "Sailboat", withExtension: "jpg"))
+        try files.copyItem(at: jpeg, to: card.appendingPathComponent("renamed.jpg"))
+        let resumed = try await importer().run(source: FolderSource(directory: card), copyOnly: true) { _ in }
+        #expect(resumed.copied == 1 && resumed.safeToUnplug)
+        #expect(try await db.pending().map(\.id) == [job.id])
+        #expect(try await db.pending().first?.copying == nil)
+        let staged = try #require(await db.staged(job, 0))
+        #expect(files.contentsEqual(atPath: staged.path, andPath: alias.path))
+        #expect(try await db.rawIndex(known: [file.id]).digests.count == 1)
+        #expect(try await db.archive().batches.count == 1)
+        #expect(try await importer().run(source: FolderSource(directory: card), copyOnly: true) { _ in }.copied == 0)
+    }
+
+    @Test func cancelPausesCopiedWorkUntilRetryOrExplicitSkip() async throws {
+        defer { clean() }
+        let db = try history()
+        _ = try await importer().run(source: Card(), copyOnly: true) { _ in }
+        let id = try #require(try await db.pending().first?.id)
+        let files = try rawFiles()
+        let pipeline = CameraImport(service: service, destination: library, history: db, pollInterval: .zero)
+        _ = try await pipeline.run(source: nil, recovery: .cancel, recoveryJob: id) { _ in }
+        #expect(service.events.isEmpty && files.count == 2)
+        #expect(try await history().issues().first?.id == id)
+        #expect(try rawFiles() == files)
+        service.onStatus = { _ in PhotoStatus(stage: .rejected) }
+        _ = try await pipeline.run(source: nil, recovery: .retry, recoveryJob: id) { _ in }
+        #expect(service.jobs == [id] && service.cancelled.isEmpty)
+        #expect(try rawFiles().isEmpty)
+    }
+
+    @Test func quotaErrorsAndMissingPreviewNeverReleaseTheSelectedRAW() async throws {
+        defer { clean() }
+        let db = try history()
+        let pick = PhotoChoice(pick: 0, score: nil, auto: nil, job: UUID())
+        service.choices = [pick]
+        service.shortlist = true
+        let owner = service.userID
+        service.onStatus = { id in
+            id == pick.job ? PhotoStatus(stage: .needRaw, pick: 0, raw: "\(owner)/\(id)/raw/0.arw".lowercased()) :
+                PhotoStatus(stage: .ranked, choices: [pick], shortlist: true, directed: true)
+        }
+        _ = try await importer().run(source: Card(), copyOnly: true) { _ in }
+        let parent = try #require(try await db.pending().first)
+        let raw = try #require(await db.staged(parent, 0))
+        let original = try Data(contentsOf: raw)
+        let preview = db.directory.appendingPathComponent(parent.id.uuidString.lowercased() + "/0.jpg")
+        try FileManager.default.removeItem(at: preview)
+        let flow = CameraImport(service: service, destination: library, history: db, pollInterval: .zero, retryDelay: nil)
+        _ = try await flow.run(source: nil) { _ in }
+        #expect(try Data(contentsOf: raw) == original)
+        #expect(try await db.pending().first?.copying == true)
+        _ = try await importer().run(source: Card(), copyOnly: true) { _ in }
+        service.onRaw = { _ in throw PhotoServiceError.http(413) }
+        _ = try await flow.run(source: nil) { _ in }
+        #expect(try await db.issues().first?.id == pick.job)
+        #expect(try Data(contentsOf: raw) == original)
+        service.onRaw = { _ in throw PhotoServiceError.http(429) }
+        await #expect(throws: PhotoServiceError.self) {
+            try await flow.run(source: nil, recovery: .retry, recoveryJob: pick.job) { _ in }
+        }
+        #expect(try await history().pending().first?.id == pick.job)
+        #expect(try Data(contentsOf: raw) == original)
+        #expect(library.saved.isEmpty && service.receipts.isEmpty)
+    }
+
+    @Test func remoteTerminalFlagsCannotDiscardAnUnconfirmedRAW() async throws {
+        defer { clean() }
+        let db = try history()
+        let card = Card()
+        _ = try await importer().run(source: card, copyOnly: true) { _ in }
+        var job = try #require(try await db.pending().first)
+        job.started = true
+        try await db.store(job)
+        for stage in [PhotoStatus.Stage.saved, .cancelled] {
+            service.onStatus = { _ in PhotoStatus(stage: stage) }
+            await #expect(throws: ImportFailure.self) { try await importer().run(source: nil) { _ in } }
+            #expect(try await history().pending().first?.id == job.id)
+            #expect(try await db.processed().isEmpty)
+            #expect(await db.staged(job, 0) != nil)
+            #expect(await db.staged(job, 1) != nil)
+        }
+        service.onStatus = { _ in PhotoStatus(stage: .cancelled) }
+        _ = try await importer().run(source: nil, recovery: .skip, recoveryJob: job.id) { _ in }
+        #expect(try await db.pending().isEmpty)
+        #expect(await db.staged(job, 0) == nil)
+        #expect(try await db.processed() == Set(job.ids))
+    }
+
+    @Test func anExistingOriginalIsNeverUnlinkedToRestageAnotherCopy() async throws {
+        defer { clean() }
+        let db = try history()
+        let card = Card()
+        _ = try await importer().run(source: card, copyOnly: true) { _ in }
+        let job = try #require(try await db.pending().first)
+        let original = try #require(await db.staged(job, 0))
+        let bytes = try Data(contentsOf: original)
+        let replacement = root.appendingPathComponent("replacement")
+        try Data(repeating: 0, count: bytes.count).write(to: replacement)
+        await #expect(throws: (any Error).self) {
+            _ = try await db.stage(replacement, from: root, job: job, index: 0)
+        }
+        #expect(try Data(contentsOf: original) == bytes)
+    }
+
+    private func rawFiles() throws -> [URL] {
+        try FileManager.default.contentsOfDirectory(at: history().directory, includingPropertiesForKeys: nil)
+            .filter { CameraFile.rawExtensions.contains($0.pathExtension.lowercased()) }
     }
 
     @Test func directedImportWaitsTwiceAndOfflineKeepSurvivesReplacementAndLostReceipt() async throws {
@@ -210,11 +506,17 @@ struct ImportTests {
         model.read(.camera, source: Card())
         try await until { model.progress.detail == "Waiting for Dot’s shortlist" && !model.copying }
         #expect(model.copy.safeToUnplug && service.rawPaths.isEmpty && service.receipts.isEmpty)
+        #expect(try rawFiles().count == 2)
         selected = true
         try await until { model.progress.detail == "Waiting for Dot’s final picks" }
         #expect(service.rawPaths.count == 1 && service.receipts.isEmpty && model.suggestions.isEmpty)
+        // The submitted shortlist rejects the omitted frame. Keep the selected RAW through review.
+        let raw = try #require(try rawFiles().first)
+        #expect(try rawFiles().count == 1)
+        let original = try Data(contentsOf: raw)
         final = true
         try await until { !model.processing }
+        #expect(try rawFiles() == [raw])
         #expect(model.error == nil && service.receipts.isEmpty && service.events.contains("available"))
         let item = try #require(model.suggestions.first)
         let batch = try #require(item.batch)
@@ -234,11 +536,13 @@ struct ImportTests {
         try await until { model.reviewError?.contains("queued") == true }
         #expect(try await db.reviewRequest(id)?.state == .queued)
         #expect(FileManager.default.fileExists(atPath: edit.path) && service.receipts.isEmpty)
+        #expect((try? Data(contentsOf: raw)) == original)
         // Neither the authoring screen nor its first ImportModel is needed now.
         library.denyPermission = false
         let relaunched = ImportModel(service: service, library: library, root: root)
         await relaunched.resumeSaved()
         #expect(library.saved == [edit] && service.receipts.isEmpty)
+        #expect(try rawFiles().isEmpty)
         #expect(try await db.reviewRequest(id)?.state == .saved)
         #expect(try await db.pendingReviews().count == 1)
         service.offline = false
@@ -261,6 +565,9 @@ struct ImportTests {
         let db = try history()
         let parent = PhotoJob(shots: [Shot(original: file("review.DNG", 10), companion: nil)], batch: batch)
         try await db.enqueue([parent])
+        let copy = root.appendingPathComponent(id.uuidString)
+        try Data(repeating: 3, count: 123).write(to: copy)
+        _ = try await db.stage(copy, from: root, job: parent, index: 0)
         let choice = PhotoChoice(pick: 0, score: nil, auto: nil, job: id)
         var child = try #require(try await db.rank(parent, choices: [choice], shortlist: true, directed: true).first)
         child.selection?.verdict = EditVerdict(decision: .review, score: 8)
@@ -268,6 +575,52 @@ struct ImportTests {
         try await db.offer(child, image: jpeg, preview: Data(contentsOf: jpeg))
         try await db.remove(child)
         return try #require(try await db.suggestions().first(where: { $0.id == id }))
+    }
+
+    @Test func switchingOwnerDuringReviewCannotDecideOrReleaseAnotherAccountsRAW() async throws {
+        defer { clean() }
+        let owner = service.userID
+        let item = try await offered(UUID(), batch: UUID())
+        let raw = try #require(try rawFiles().first)
+        let original = try Data(contentsOf: raw)
+        let model = ImportModel(service: service, library: library, root: root)
+        defer { model.stop() }
+        await model.resumeSaved()
+        #expect(model.suggestions.map(\.id) == [item.id])
+        service.userID = UUID()
+        model.accountChanged(openCamera: false)
+        await model.resumeSaved()
+        await model.decide(item, keep: true)
+        #expect(model.suggestions.isEmpty && library.saved.isEmpty && service.receipts.isEmpty)
+        #expect(try rawFiles().isEmpty)
+        #expect(try Data(contentsOf: raw) == original)
+        service.userID = owner
+        model.accountChanged(openCamera: false)
+        await model.resumeSaved()
+        #expect(model.suggestions.map(\.id) == [item.id])
+        #expect(try Data(contentsOf: raw) == original)
+        #expect(try await history().reviewRequest(item.id) == nil)
+    }
+
+    @Test func staleParentCannotReleaseASlotTransferredToTheShortlist() async throws {
+        defer { clean() }
+        let db = try history()
+        _ = try await importer().run(source: Card(), copyOnly: true) { _ in }
+        let parent = try #require(try await db.pending().first)
+        let selected = try #require(await db.staged(parent, 1))
+        let original = try Data(contentsOf: selected)
+        let choice = PhotoChoice(pick: 1, score: nil, auto: nil, job: UUID())
+        let child = try #require(try await db.rank(parent, choices: [choice], shortlist: true, directed: true).first)
+        await #expect(throws: ImportHistory.HistoryError.self) { try await db.remove(parent) }
+        #expect(try await db.pending().map(\.id) == [child.id])
+        #expect(await db.staged(child, 0) == selected)
+        var delivered = child
+        delivered.selection?.verdict = EditVerdict(decision: .review, score: 8)
+        let jpeg = try #require(Bundle.main.url(forResource: "Peaks", withExtension: "jpg"))
+        try await db.offer(delivered, image: jpeg, preview: Data(contentsOf: jpeg))
+        try await db.remove(child) // Acknowledgement from before the edit arrived.
+        #expect(try await db.suggestions().first?.id == child.id)
+        #expect(try Data(contentsOf: selected) == original)
     }
 
     @Test func offlinePreDeliveryIntentAndWebDismissReplayOnTheImportingPhone() async throws {
@@ -307,10 +660,12 @@ struct ImportTests {
         try await until { model.reviewError?.contains("queued") == true }
         #expect(FileManager.default.fileExists(atPath: try #require(item.edit).path))
         #expect(model.suggestions.isEmpty)
+        #expect(try rawFiles().count == 1)
         service.decisions[id] = .keep
         service.offline = false
         await model.resumeSaved()
         #expect(service.receipts == [id] && service.dismissals.isEmpty && library.saved == [item.edit])
+        #expect(try rawFiles().isEmpty)
         _ = try await offered(uncertain, batch: batch)
         try await db.request(uncertain, choice: .keep)
         try await db.markWriting(uncertain, writing: true)
@@ -318,6 +673,7 @@ struct ImportTests {
         await relaunched.resumeSaved()
         #expect(library.saved.count == 1 && service.receipts.count == 1)
         #expect(relaunched.suggestions.first?.pending?.state == .writing)
+        #expect(try rawFiles().count == 1)
         let other = try ImportHistory(root: root, owner: UUID())
         #expect(try await other.pendingReviews().isEmpty)
     }
@@ -366,6 +722,7 @@ struct ImportTests {
         }
         try await until { model.reviewError?.contains("queued") == true }
         #expect(FileManager.default.fileExists(atPath: edit.path))
+        #expect(try rawFiles().count == 1)
         service.offline = false
         await model.resumeSaved()
         try await until { !model.reviewsPending }
@@ -374,6 +731,7 @@ struct ImportTests {
         #expect(try await !db.receiveRemoteChoice(id, choice: .keep))
         #expect(try await db.reviewRequest(id)?.receipt == "dismissed")
         #expect(service.dismissals == [id] && library.saved.isEmpty)
+        #expect(try rawFiles().isEmpty)
     }
 
     @Test func interruptedAutomaticWriteRequiresCheckingPhotosBeforeAnotherAttempt() async throws {
@@ -669,11 +1027,13 @@ struct ImportTests {
         library.fail = true
         await model.decide(item, keep: true)
         #expect(model.reviewError != nil && FileManager.default.fileExists(atPath: edit.path))
+        #expect(try rawFiles().count == 1)
         library.fail = false
         await model.decide(item, keep: true)
         await model.decide(item, keep: true)
         #expect(library.dates == [card.files[2].capturedAt, card.files[4].capturedAt])
         #expect(library.saved.last == edit && service.events == events)
+        #expect(try rawFiles().isEmpty)
         #expect(try await db.pending().isEmpty)
         #expect(try await db.suggestions().isEmpty)
         #expect(!FileManager.default.fileExists(atPath: edit.path))
@@ -1065,6 +1425,7 @@ struct ImportTests {
         library.fail = true
         await #expect(throws: SaveError.self) { try await importer().run(source: Card()) { _ in } }
         #expect(try await history().processed().isEmpty)
+        #expect(try rawFiles().count == 2)
         #expect(!service.events.contains("saved"))
         let trace = try await history().diagnostics()
         #expect(trace.contains { $0.stage == .save && $0.code == .failed })
@@ -1073,6 +1434,7 @@ struct ImportTests {
         service.steps = [.ready]
         let result = try await importer().run(source: nil) { _ in }
         #expect(result.picked == 1 && library.dates.count == 1)
+        #expect(try rawFiles().isEmpty)
         #expect(service.events.suffix(3) == ["status", "download", "saved"])
     }
 
@@ -1310,6 +1672,7 @@ struct ImportTests {
         try await until { !model.processing && service.rawActive == 0 }
         #expect(model.stopped)
         #expect(try await history().pending().count == 3)
+        #expect(try rawFiles().count == 3)
         release = true
         model.start(.camera, restored: true)
         try await until { !model.processing }
@@ -1587,7 +1950,7 @@ struct ImportTests {
         func mount(_ count: Int) async throws {
             try FileManager.default.createDirectory(at: dcim, withIntermediateDirectories: true)
             for file in files.prefix(count * 2) {
-                let item = try await camera.download(file, to: dcim)
+                let item = try await self.mount(file, from: camera, in: dcim)
                 // The same file on a reconnected volume keeps its modification date.
                 try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_750_000_000)],
                                                       ofItemAtPath: item.path)
@@ -1860,6 +2223,7 @@ struct ImportTests {
         #expect(try await db.lastReceipt()?.copied == 3)
         #expect(try await db.lastReceipt()?.saved == 1)
         #expect(try await db.lastReceipt()?.issues == 1)
+        #expect(try rawFiles().count == issue.shots)
 
         model.resolveIssue(issue, recovery: .retry)
         try await until { !model.processing }
@@ -2046,6 +2410,7 @@ struct ImportTests {
         try await until { !model.isRunning }
         let issue = try #require(model.issues.first)
         #expect(issue.id == approved.job && issue.issue.kind == .photos)
+        #expect(try rawFiles().count == 2)
         #expect(model.suggestions.map(\.id) == [review.job])
         #expect(model.suggestions.first?.savedWinner == nil)
         #expect(library.dates.isEmpty && service.receipts == [review.job])
@@ -2069,6 +2434,7 @@ struct ImportTests {
         #expect(!relaunched.processing && relaunched.lastReceipt?.copied == 2)
         #expect(relaunched.lastReceipt?.saved == 1 && relaunched.suggestions.count == 1)
         #expect(relaunched.workingBytes > 0)
+        #expect(try rawFiles().count == 1)
     }
 
     @Test func simultaneousResumeWakesOnlySubmitOneManifest() async throws {
@@ -2240,10 +2606,12 @@ struct ImportTests {
         await next.resumeSaved()
         #expect(next.stopped && !next.processing)
         #expect(next.lastReceipt?.copied == 2)
+        #expect(try rawFiles().count == 2)
         release = true
         next.start(.camera, restored: true)
         try await until { !next.processing }
         #expect(!next.stopped && service.jobs.count == 1 && service.previews == [0, 1])
+        #expect(try rawFiles().isEmpty)
         #expect(try await history().pending().isEmpty)
     }
 
@@ -2341,7 +2709,7 @@ private final class Server: PhotoService {
         case previews, selecting, needRaw, received, developing, ready, failed, saved, wrongPath
         case ranked, childReady, rejected
     }
-    let userID = UUID()
+    var userID = UUID()
     var steps: [Step] = [.selecting, .needRaw, .received, .developing, .ready]
     var jobs = [UUID]()
     var formatsByJob = [UUID: [String]]()
