@@ -2,8 +2,10 @@
 from contextlib import contextmanager
 import json
 import os
+from pathlib import Path
 import struct
 import subprocess
+from uuid import uuid4
 
 # Both paths use the same encoder. libheif's x265 quality scale is independent
 # of the JPEG and Apple HEIF scales. Keep x265 within the render slot's CPU budget.
@@ -63,7 +65,10 @@ def export_step(stage, source=''):
             if b'libpng error' in output or b'error writing png' in output:
                 raise PngExportError from None
             if str(source).lower().endswith(('.arw', '.dng')):
-                if b'[rawspeed] unsupported camera model' in output:
+                if (b'[rawspeed] unsupported camera model' in output or
+                        (str(source).lower().endswith('.arw') and
+                         any(b'[rawspeed]' in line and b'unsupported compression 32766' in line
+                             for line in output.splitlines()))):
                     raise UnsupportedCameraError from None
                 markers = (b'corrupt', b'error:', b'unhandled exception', b'no decoder', b'unsupported compression')
                 raw_failure = any(b'[rawspeed]' in line and any(word in line for word in markers)
@@ -71,6 +76,44 @@ def export_step(stage, source=''):
                 if raw_failure or b'[libraw_open] detected unsupported image' in output:
                     raise RawDecodeError from None
         raise stage from None
+
+
+# Read-only, checksum-pinned extraction on the VPS. Never fetch code during a job.
+COMPAT = Path.home()/'.local/share/muffly/darktable-5.8.0'
+
+
+def darktable(folder, source, output, sandbox, options):
+    args = [source,'edit.xmp',output,*options]
+    def run(command):
+        with export_step(DarktableError, source):
+            return subprocess.run(command, cwd=folder, check=True, capture_output=True, timeout=180,
+                                  env=dict(os.environ, OMP_NUM_THREADS='2', OMP_THREAD_LIMIT='2',
+                                           OPENBLAS_NUM_THREADS='1'))
+    try:
+        return run(sandbox + ['darktable-cli',*args])
+    except UnsupportedCameraError:
+        if (not str(source).lower().endswith('.arw') or sandbox[:1]!=['bwrap']
+                or not (COMPAT/'usr/bin/darktable-cli').is_file()):
+            raise
+
+    # Same original and sidecar, one attempt in the existing render slot. Keep
+    # the newer decoder isolated and bound its memory on the two-core VPS.
+    from metrics import timed  # Local worker only. The GPU renderer has no fallback.
+    (folder/output).unlink(missing_ok=True)
+    unit = f'muffly-arw-{uuid4().hex}.scope'
+    with timed('arw_compat'):
+        try:
+            return run(['systemd-run','--user','--scope','--quiet','--collect','--unit='+unit,
+                        '--description=Muffly RAW compatibility','--property=MemoryMax=2650M',
+                        '--property=RuntimeMaxSec=180s','--property=TimeoutStopSec=2s','--',
+                        *sandbox,'--ro-bind',str(COMPAT),'/opt/dt','--setenv','MALLOC_ARENA_MAX','2',
+                        '--setenv','MALLOC_MMAP_THRESHOLD_','131072','/opt/dt/usr/bin/darktable-cli',
+                        *args,'--conf','resourcelevel=small'])
+        except BaseException:
+            # The launcher can exit before the sandbox's children are gone.
+            # Wait inside the render slot. An already collected scope is fine.
+            subprocess.run(['systemctl','--user','stop',unit], capture_output=True, timeout=10)
+            raise
 
 
 def render_heic(folder, source, target, sandbox, gpu=False):
@@ -84,10 +127,9 @@ def render_heic(folder, source, target, sandbox, gpu=False):
     # Never feed a proof or an eight-bit intermediate to the HEVC encoder.
     png = folder/'export.png'
     try:
-        with export_step(DarktableError, source):
-            result = run(['darktable-cli',source,'edit.xmp',png.name,'--icc-type','sRGB','--core',
-                          '--library',':memory:','--conf','plugins/imageio/format/png/bpp=16',
-                          '--conf','plugins/imageio/format/png/compression=1',*acceleration], 180)
+        result = darktable(folder,source,png.name,sandbox,[
+            '--icc-type','sRGB','--core','--library',':memory:','--conf','plugins/imageio/format/png/bpp=16',
+            '--conf','plugins/imageio/format/png/compression=1',*acceleration])
         if gpu and not any(b'processed' in line and b'on GPU' in line
                            for line in (result.stdout+result.stderr).splitlines()):
             raise RuntimeError('OpenCL inactive')

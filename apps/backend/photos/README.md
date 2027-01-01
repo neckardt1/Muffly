@@ -206,6 +206,31 @@ keeps the full developed dimensions. A stage update renews the active
 30-minute ticket. Cancelled, expired and replaced tickets cannot renew. Codex receives stripped previews and rendered proofs. It returns ranked choices, a legacy
 frame index or bounded edit values. Local RAW decoding and rendering run in bubblewrap.
 
+### Local Sony compatibility
+
+The VPS tries its normal decoder first. Only ARWs rejected as an unsupported
+camera or Sony compression 32766 get one local retry with darktable 5.8.0
+(including LibRaw 0.23 snapshot 202611). The original, sidecar, render slot,
+bubblewrap boundary and output format stay the same. The worker uses private
+disk-backed temporary folders for ARW edits when this bundle is present.
+The fallback gets a unique 2650 MiB, 180-second user scope. On failure the
+worker stops that scope before yielding the slot. Check the `arw_compat` timing
+and the normal export and review receipts before assuming success.
+
+To provision the x86-64 VPS, download the official
+[5.8.0 AppImage](https://github.com/darktable-org/darktable/releases/tag/release-5.8.0)
+into a fresh private folder. Verify `Darktable-5.8.0-x86_64.AppImage` SHA-256
+`62dd003880061ca3840ec5087bfbf0a3873afffde55fedbd992a3a91d9607346`
+before executing it with `--appimage-extract`. Stage the extracted
+`squashfs-root` as `~/.local/share/muffly/darktable-5.8.0` with owner-only
+access at an idle worker boundary. The decoder sees it read-only.
+Moving this folder aside disables compatibility without altering the host
+installation. Smoke-test an isolated worker with public CC0
+[ILCE-7M5](https://rawdb.dnglab.org/api/sets/Sony/ILCE-7M5) and
+[ILCE-7RM6](https://rawdb.dnglab.org/api/sets/Sony/ILCE-7RM6) fixtures
+and disposable storage. Check both lossless and compressed ARW6, full
+dimensions, the sRGB profile, 10-bit HEIC and stripped review JPEG.
+
 ### Optional GPU exports
 
 Only the VPS operator can enable this for one confirmed account. Place its UUID in
