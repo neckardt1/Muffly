@@ -328,7 +328,7 @@ final class SupabasePhotoService: PhotoService {
         self.wifiOrWired = wifiOrWired
     }
 
-    #if DEBUG
+    #if DEBUG || MUFFLY_EVIDENCE_CANARY
     func sendEvidencePermission(_ body: Data, validate: @escaping @MainActor () async throws -> Void) async throws -> Data {
         guard !PhotoNetworkPolicy.waitsForWiFi(allowsCellular: allowCellular(), wifiOrWired: wifiOrWired())
         else { throw URLError(.notConnectedToInternet) }
@@ -669,7 +669,7 @@ final class SupabasePhotoService: PhotoService {
                 throw PhotoServiceError.invalidResponse
             }
             PhotoTrace.current?.http = code
-            #if DEBUG
+            #if DEBUG || MUFFLY_EVIDENCE_CANARY
             // Re-poll a fresh page on the next handoff after an auth failure.
             if code == 401 && path.hasPrefix("rest/v1/rpc/photo_evidence_") { throw PhotoServiceError.http(401) }
             #endif

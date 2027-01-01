@@ -1,4 +1,4 @@
-#if DEBUG
+#if DEBUG || MUFFLY_EVIDENCE_CANARY
 import CryptoKit
 import Foundation
 import os
@@ -78,13 +78,14 @@ final class PhotoEvidenceTrial {
     }
 
     struct Answer: Encodable { let page: Page; let items: [Item] }
-    struct Reply: Decodable { let page: Page?; let accepted: Bool? }
+    struct Reply: Decodable { let page: Page?; let accepted, inactive: Bool? }
 
     private let authorized: (UUID,UUID) -> Bool
     private var inspector = BurstInspector()
     private let grant: SupabasePhotoService.EvidenceGrant
     private var expiry: Task<Void,Never>?
     private(set) var retired = false
+    var onRetire: (() -> Void)?
     var cacheHits: Int { get async { await inspector.previewHits } }
     private var busy = false
     private var deadline: ContinuousClock.Instant?
@@ -106,16 +107,19 @@ final class PhotoEvidenceTrial {
     // Disconnect the old actor synchronously. A suspended decode can finish
     // privately but cannot repopulate the current cache or send a reply.
     func retire() {
+        guard !retired else { return }
         retired = true
         expiry?.cancel()
         work?.cancel()
         inspector = BurstInspector()
+        onRetire?()
+        onRetire = nil
     }
 
     func revoke(client: SupabasePhotoService) async throws {
         retire()
         guard client.userID == grant.owner else { throw CancellationError() }
-        try await client.withdrawEvidence(batch: grant.batch)
+        try await client.withdrawEvidence(.init(owner: grant.owner, batch: grant.batch, nonce: grant.offerID))
     }
 
     private func check(_ owner: UUID, _ batch: UUID, detail: Bool) throws {
@@ -169,10 +173,11 @@ final class PhotoEvidenceTrial {
         let reply = try await client.evidence(batch: batch, epoch: grant.epoch, answer: nil) {
             try self.check(owner,batch,detail: false)
         }
+        if reply.inactive == true { retire(); return }
         guard let page = reply.page, page.valid(for: batch),
               let catalog = UUID(uuidString: page.catalog) else { return }
         deadline = .now.advanced(by: .seconds(5))
-        let inventory = try await history.cameraInventory(batch)
+        let inventory = try await history.evidenceCandidates(batch)
         let route = PhotoConnectivity.shared.revision
         let occurrences = page.targets.compactMap { target in
             UUID(uuidString: target.parent).map { CameraInventory.CandidateRequest.Occurrence(parent: $0, slot: target.slot) }
@@ -226,14 +231,14 @@ final class PhotoEvidenceTrial {
         let checked = bindings, stamps = identities
         let result = try await client.evidence(batch: batch, epoch: grant.epoch, answer: Answer(page: page, items: items)) {
             try self.check(owner,batch,detail: !page.overview)
-            let latest = try await history.cameraInventory(batch)
+            let latest = try await history.evidenceCandidates(batch)
             guard latest.owner == owner && latest.batch == batch else { throw CancellationError() }
             for frame in checked {
                 await Task.yield()
                 try self.check(owner,batch,detail: !page.overview)
                 try await self.inspector.revalidate(frame, in: latest)
             }
-            let current = try await history.cameraInventory(batch)
+            let current = try await history.evidenceCandidates(batch)
             guard current.owner == owner, current.batch == batch, checked.allSatisfy(current.frames.contains),
                   stamps.allSatisfy({ BurstInspector.Identity($0.key) == $0.value }),
                   rate == nil || measured.perSecond(route: PhotoConnectivity.shared.revision) != nil

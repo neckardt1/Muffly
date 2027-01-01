@@ -1,4 +1,4 @@
-#if DEBUG
+#if DEBUG || MUFFLY_EVIDENCE_CANARY
 import CoreGraphics
 import CryptoKit
 import Darwin

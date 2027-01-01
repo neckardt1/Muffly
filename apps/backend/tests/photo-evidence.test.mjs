@@ -8,22 +8,7 @@ import {PGlite} from '@electric-sql/pglite';
 test('optional evidence on the active directed preview catalog', async t => {
   const db = new PGlite();
   t.after(() => db.close());
-  await db.exec(`
-    create role authenticated; create role anon; create role service_role; create role supabase_auth_admin;
-    create schema auth;
-    create table auth.oauth_authorizations(id uuid primary key);
-    create table auth.users(id uuid primary key, is_anonymous boolean not null default false);
-    create table auth.sessions(id uuid primary key,user_id uuid,oauth_client_id uuid,not_after timestamptz);
-    create function auth.uid() returns uuid language sql stable as $$
-      select (current_setting('request.jwt.claims', true)::jsonb->>'sub')::uuid
-    $$;
-    create schema storage;
-    create table storage.buckets(id text primary key,name text,public boolean,file_size_limit bigint);
-    create table storage.objects(bucket_id text,name text,created_at timestamptz default now(),metadata jsonb,unique(bucket_id,name));
-    alter table storage.objects enable row level security;
-    grant usage on schema auth,storage to authenticated;
-    grant select,insert on storage.objects to authenticated;
-  `);
+  await db.exec(await readFile(new URL('./photo-evidence-fixture.sql',import.meta.url),'utf8'));
   const dir = new URL('../supabase/migrations/',import.meta.url);
   for (const name of (await readdir(dir)).filter(n => n.endsWith('.sql')).sort())
     await db.exec(await readFile(new URL(name,dir),'utf8'));
@@ -80,14 +65,19 @@ test('optional evidence on the active directed preview catalog', async t => {
   assert.deepEqual(await exchange(),{});
   await assert.rejects(consent('approve',first,other),/owner/);
   await assert.rejects(consent('revoke',null,other),/owner/);
-  assert.deepEqual(await consent('revoke'),{revoked:true});
-  assert.deepEqual(await consent('revoke'),{revoked:true});
+  await assert.rejects(consent('revoke'),/Missing offer/);
+  assert.deepEqual(await consent('revoke',first),{revoked:true});
+  assert.deepEqual(await consent('revoke',first),{revoked:true});
   await assert.rejects(consent('approve',first),/consent/);
   const expired=(await consent('prepare')).nonce;
   await db.query("update photos.evidence_scope set expires=now()-interval '1 minute'");
   await assert.rejects(consent('approve',expired),/consent/);
   const offer = await consent('prepare');
+  // Lost withdrawal confirmations can be retried across another prepared
+  // offer and another active grant without deleting either.
+  assert.deepEqual(await consent('revoke',first),{revoked:true});
   const permission = await consent('approve',offer.nonce);
+  assert.deepEqual(await consent('revoke',first),{revoked:true});
   const epoch = permission.epoch;
   assert.notEqual(epoch,offer.nonce);
   assert.equal(permission.ttl,600);
@@ -119,7 +109,7 @@ test('optional evidence on the active directed preview catalog', async t => {
   const empty = async () => {
     for (const table of ['evidence_page','evidence_scope'])
       assert.equal((await db.query('select * from photos.'+table)).rows.length,0);
-    assert.deepEqual(await exchange(),{});
+    assert.deepEqual(await exchange(),{inactive:true});
   };
   // Capture the grant lookup and single guarded write. The ordinary worker
   // must ignore unset or invalid scopes, races and unavailable trial SQL.
@@ -211,7 +201,7 @@ print(json.dumps([queries[0],output.getvalue()]))
   assert.deepEqual(page.targets.map(x=>[x.parent,x.slot,x.frame]),[[left,1,2],[right,0,5]]);
   assert.deepEqual(await exchange(),{page});
   await assert.rejects(exchange(null,null),/Stale evidence grant/);
-  await assert.rejects(exchange(null,offer.nonce),/Stale evidence grant/);
+  assert.deepEqual(await exchange(null,offer.nonce),{inactive:true});
   await assert.rejects(auth(other,'select public.photo_evidence_v1($1,$2)',[owner,batch]),/owner/);
   assert.deepEqual(await auth(other,'select public.photo_evidence_v1($1,$2) data',[other,batch]),{});
   const items = targets.map(t=>({frame:t.frame,bytes:25*1024**2,aesthetics:0.2,source:"preview",orientation:1,confirmedBps:2500000}));
@@ -267,6 +257,30 @@ for mode in ['fail','timeout','missing',b'96x192',b'192x192']:
         assert mode==b'192x192' and result==data
 `],{cwd:new URL('../photos/',import.meta.url),input:JSON.stringify(captured??patch)});
 
+  if (process.env.MUFFLY_TEST_LINUX_CROPS === '1') {
+    assert.ok(captured,'Export the synthetic iPhone replies first');
+    execFileSync('python3',['-B','-c',String.raw`
+from base64 import b64decode,b64encode
+import evidence_trial as op
+import json,subprocess,sys
+if sys.platform != 'linux':
+    raise RuntimeError('Requires the isolated Linux decoder host')
+for item in json.load(sys.stdin):
+    data = b64decode(item['jpeg'],validate=True)
+    clean = op.image(item)
+    assert clean.startswith(b'\xff\xd8') and clean.endswith(b'\xff\xd9')
+    assert not any(x in clean for x in [b'Exif\0',b'Photoshop 3.0',b'http://ns.adobe.com/',b'\xff\xfe'])
+    scan = data.index(b'\xff\xda')
+    offset = scan+2+int.from_bytes(data[scan+2:scan+4],'big')
+    broken = data[:offset] + b'\0\xff\xd9'
+    op.checked_jpeg(broken)  # Header alone would pass. Require a decoder failure.
+    try: op.image({'jpeg':b64encode(broken)})
+    except (ValueError,subprocess.CalledProcessError): pass
+    else: raise AssertionError('decoder accepted an incomplete scan')
+`],{cwd:new URL('../photos/',import.meta.url),
+      input:JSON.stringify(wire.find(e=>e.p_reply.page.subject==='texture').p_reply.items)});
+  }
+
   const crops=measured.map(i=>({...i,jpeg:patch}));
   for(const override of [{source:'raster'},{x:500},{jpeg:'AA=='},{jpeg:Buffer.concat([Buffer.from(patch,'base64'),Buffer.from(patch,'base64')]).toString('base64')},{width:2000},{jpeg:'A'.repeat(90000)}])
     await assert.rejects(exchange({page:eye,items:[crops[0],{...crops[1],...override}]}),/Invalid/);
@@ -282,7 +296,9 @@ for mode in ['fail','timeout','missing',b'96x192',b'192x192']:
   assert.ok(out.items.every(i=>i.hasCrop && !('jpeg' in i)));
   await assert.rejects(exchange({page:eye,items:crops},uuid()),/Stale evidence grant/);
   await assert.rejects(consent('revoke',null,other),/owner/);
-  assert.deepEqual(await consent('revoke'),{revoked:true});
+  assert.deepEqual(await consent('revoke',first),{revoked:true});
+  assert.deepEqual(JSON.parse((await db.query(readSQL)).rows[0].coalesce),crops);
+  assert.deepEqual(await consent('revoke',offer.nonce),{revoked:true});
   await empty();
   await assert.rejects(exchange({page:eye,items:crops}),/Stale/);
   assert.equal((await db.query(readSQL)).rows.length,0);
@@ -298,7 +314,7 @@ for mode in ['fail','timeout','missing',b'96x192',b'192x192']:
   await assert.rejects(exchange({page:active,items},epoch),/Stale evidence grant/);
   assert.deepEqual(await exchange(),{page:active});
   await db.exec("update photos.evidence_scope set expires=now()-interval '1 minute'");
-  assert.deepEqual(await exchange(),{});
+  assert.deepEqual(await exchange(),{inactive:true});
   await assert.rejects(exchange({page:active,items}),/Stale/);
   await assert.rejects(ask('overview',targets),/Inactive grant/);
   const schedule=await readFile(new URL('../photos/trial/purge.sql',import.meta.url),'utf8');

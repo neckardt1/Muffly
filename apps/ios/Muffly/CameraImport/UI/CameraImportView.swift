@@ -68,6 +68,12 @@ struct CameraImportView: View {
                         importOptions
                         transferDetails
                     }
+                    #if DEBUG || MUFFLY_EVIDENCE_CANARY
+                    if !model.needsSignIn, let access = model.detailAccess, access.sample == sample,
+                       expandedStage == "Shortlist" || access.phase != .closed {
+                        PhotoDetailRow(access: access).id(access.batch)
+                    }
+                    #endif
                     summary
                     if !model.needsSignIn {
                         if photosBlocked && !sample {

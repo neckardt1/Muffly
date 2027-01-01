@@ -22,6 +22,9 @@ final class ImportModel {
     private var readerID = UUID()
     private var usb: USBCameraSource?
     private var consumer: CameraImport?
+    #if DEBUG || MUFFLY_EVIDENCE_CANARY
+    private(set) var detailAccess: PhotoDetailAccess?
+    #endif
     private(set) var processing = false
     var isRunning: Bool { processing || copying || queuingRetries }
     var canSwitchApps: Bool { processing && !copying && !queuingRetries && progress.canBackground && consumer?.addedWork != true }
@@ -124,7 +127,9 @@ final class ImportModel {
     }
 
     func accountChanged(openCamera: Bool) {
-        #if DEBUG
+        #if DEBUG || MUFFLY_EVIDENCE_CANARY
+        detailAccess?.invalidate()
+        detailAccess = nil
         consumer?.evidenceTrial = nil
         #endif
         choosingReprocess = false
@@ -1159,11 +1164,25 @@ final class ImportModel {
         progress = ImportProgress()
         progress.stage = .checking
         activity.begin(sample ? "Starting sample preview" : "Processing saved queue")
+        #if DEBUG && targetEnvironment(simulator)
+        if sample && ProcessInfo.processInfo.arguments.contains("-SampleDetailChecks") {
+            detailAccess = PhotoDetailAccess()
+        }
+        #endif
         task = Task {
             await previous?.value
             guard id == runID else { return }
             defer {
                 if id == runID {
+                    #if DEBUG || MUFFLY_EVIDENCE_CANARY
+                    if !sample {
+                        consumer?.evidenceTrial = nil
+                        if detailAccess?.phase != .retryStop && detailAccess?.phase != .stopping {
+                            detailAccess?.invalidate()
+                            detailAccess = nil
+                        }
+                    }
+                    #endif
                     consumer = nil
                     processing = false
                     isStopping = false
@@ -1178,6 +1197,31 @@ final class ImportModel {
                 let pipeline = CameraImport(service: service, destination: previewOnly ? nil : library, history: db,
                     pollInterval: sample ? .milliseconds(650) : (testService == nil ? .seconds(3) : .milliseconds(10)))
                 consumer = pipeline
+                #if MUFFLY_EVIDENCE_CANARY || DEBUG
+                // Only an explicitly configured canary build or an injected
+                // test service can offer this path. Ordinary builds do nothing.
+                #if MUFFLY_EVIDENCE_CANARY
+                let enabled = true
+                #else
+                let enabled = testService != nil
+                #endif
+                if enabled, !sample, let client = service as? SupabasePhotoService {
+                    pipeline.detailWindow = { [weak model = self, weak pipeline] batch, filename, open in
+                        guard let model, let pipeline, id == model.runID, model.consumer === pipeline else { return }
+                        if model.detailAccess?.batch == batch {
+                            if !open { model.detailAccess?.windowClosed() }
+                            return
+                        }
+                        guard open, model.detailAccess == nil else { return }
+                        model.detailAccess = PhotoDetailAccess(batch: batch, filename: filename, client: client, pipeline: pipeline) {
+                            [weak model, weak pipeline] in
+                            guard let model, let pipeline else { return false }
+                            return model.runID == id && model.consumer === pipeline &&
+                                (model.testService?.userID ?? model.account.userID) == client.userID
+                        }
+                    }
+                }
+                #endif
                 pipeline.refreshReview = { [weak model = self] in await model?.refreshSuggestions(id) }
                 pipeline.requestedReview = { [weak model = self] in
                     if let model, model.owns(db) { model.scheduleReviewSync() }

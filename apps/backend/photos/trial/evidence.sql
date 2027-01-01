@@ -2,7 +2,7 @@
 -- The authenticated consent exchange below is exercised only on synthetic sessions.
 create table photos.evidence_scope (
   owner_id uuid, batch_id uuid, catalog uuid, epoch uuid not null default gen_random_uuid(),
-  approved boolean not null default false,
+  offer_id uuid not null default gen_random_uuid(), approved boolean not null default false,
   expires timestamptz not null default clock_timestamp()+interval '10 minutes',
   previews jsonb,
   primary key(owner_id,batch_id),
@@ -22,8 +22,10 @@ begin
   select * into b from photos.batches where owner_id=actor and id=p_batch for update;
   if not found or not b.directed then raise exception 'Batch unavailable'; end if;
   if p_action='revoke' then
-    -- Idempotent even when a prior reply was lost. Cascades to all proofs and pages.
-    delete from photos.evidence_scope where owner_id=actor and batch_id=p_batch;
+    -- The immutable offer also identifies an approval whose response was
+    -- lost. A delayed retry cannot withdraw a later decision for this batch.
+    if p_nonce is null then raise exception 'Missing offer'; end if;
+    delete from photos.evidence_scope where owner_id=actor and batch_id=p_batch and offer_id=p_nonce;
     return '{"revoked":true}';
   end if;
   if b.phase<>'previews' or b.ticket is not null or b.waiting is not null then
@@ -34,11 +36,11 @@ begin
       and (not approved or expires<=clock_timestamp());
     insert into photos.evidence_scope(owner_id,batch_id,expires)
       values(actor,p_batch,clock_timestamp()+interval '2 minutes')
-      on conflict do nothing returning epoch into token;
+      on conflict do nothing returning offer_id into token;
     if token is not null then return jsonb_build_object('nonce',token); end if;
   elsif p_action='approve' and p_nonce is not null then
     update photos.evidence_scope set epoch=gen_random_uuid(),approved=true,expires=clock_timestamp()+interval '10 minutes'
-      where owner_id=actor and batch_id=p_batch and epoch=p_nonce and not approved and expires>clock_timestamp()
+      where owner_id=actor and batch_id=p_batch and offer_id=p_nonce and not approved and expires>clock_timestamp()
       returning epoch into token;
     if token is not null then return jsonb_build_object('epoch',token,'ttl',600); end if;
   end if;
@@ -152,6 +154,11 @@ begin
   -- Serialize with selection and any replacement request, without holding a
   -- lease or waiting on a phone in the transaction.
   perform 1 from photos.batches where owner_id=actor and id=p_batch for update;
+  if p_reply is null and p_epoch is not null then
+    perform 1 from photos.evidence_scope where owner_id=actor and batch_id=p_batch
+      and approved and epoch=p_epoch and expires>clock_timestamp() for share;
+    if not found then return '{"inactive":true}'; end if;
+  end if;
   p := photos.current_evidence(actor,p_batch);
   if p.page is not null and p.epoch is distinct from p_epoch then
     raise exception 'Stale evidence grant' using errcode='42501';
