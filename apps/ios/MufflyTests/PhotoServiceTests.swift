@@ -166,6 +166,7 @@ struct PhotoServiceTests {
         #expect(try Data(contentsOf: file) == jpeg)
         #expect(client.usage.previewUploaded == Int64(jpeg.count))
         #expect(client.usage.rawUploaded == Int64("raw bytes".utf8.count))
+        #expect(client.usage.confirmed.bytes == Int64(jpeg.count + "raw bytes".utf8.count))
         #expect(client.usage.downloaded == Int64(jpeg.count))
         #expect(client.usage.completedEdits == 1)
         let saved = try await client.action(job: choice.job, action: .saved)
@@ -282,21 +283,26 @@ struct PhotoServiceTests {
         try await db.enqueue([selected])
         let file = try await db.stage(input, from: scratch, job: selected, index: 0)
         let digest = try RAWFingerprint.read(file, file: source).sha256
+        var remaining: [Int64] = []
         func upload(_ client: SupabasePhotoService) async throws {
+            remaining.removeAll()
             let trace = PhotoTrace(db, UUID(uuidString: keeper)!, batch, .original, bytes: PhotoTrace.size(file))
-            try await trace.run { try await client.uploadRAW(file, path: path) }
+            try await trace.run { try await client.uploadRAW(file, path: path) { remaining.append($0) } }
         }
         let first = service(token: { _ in calls += 1; return "parts-\(calls)" })
         do {
             try await upload(first)
             Issue.record("First response should have been lost")
         } catch PhotoServiceError.http(503) {}
+        #expect(first.usage.confirmed.bytes == 0)
+        #expect(remaining == [52_428_801])
         #expect(calls == 2)
         let reopened = try ImportHistory(root: root, owner: db.owner)
         #expect(await reopened.staged(selected, 0) == file)
         #expect(try RAWFingerprint.read(file, file: source).sha256 == digest)
         let resumed = service(token: { _ in calls += 1; return "parts-\(calls)" })
         try await upload(resumed)
+        #expect(remaining == [18_874_369, 0])
         #expect(calls == 5)
         let events = try await db.diagnostics()
         let parts = events.filter { $0.stage == .partUpload && $0.code != .started }
@@ -307,6 +313,9 @@ struct PhotoServiceTests {
         #expect(events.filter { $0.stage == .original && $0.code == .ok }.map(\.bytes) == [52_428_801])
         #expect(resumed.usage.rawUploaded == 18 * 1024 * 1024 + 1)
         try await upload(resumed)
+        #expect(remaining == [0])
+        #expect(resumed.usage.confirmed.rawBytes == 18_874_369)
+        #expect(resumed.usage.confirmed.bytes == 18 * 1024 * 1024 + 1)
         #expect(calls == 6)
         for invalid in [child + "/raw/0.heic", child + "/raw/1.arw", path + ".part0",
                         path.replacingOccurrences(of: owner, with: suggestion)] {
@@ -410,12 +419,20 @@ struct PhotoServiceTests {
         await #expect(throws: PhotoServiceError.self) { try await client.begin(job: job, formats: ["jpeg"]) }
     }
 
+    @Test func onlyTheSuccessfulStorageResponseCountsAfterTokenRefresh() async throws {
+        let client = service(token: { $0 ? "test" : "expired" })
+        try await client.uploadPreview(jpeg, job: job, index: 1)
+        #expect(client.usage.previewUploaded == Int64(jpeg.count * 2))
+        #expect(client.usage.confirmed.bytes == Int64(jpeg.count))
+    }
+
     @Test func refusesRedirectsForPrivateUploads() async throws {
         let client = service(token: { _ in "redirect" })
         do {
             try await client.uploadPreview(jpeg, job: job, index: 1)
             Issue.record("A photo upload followed a redirect")
         } catch PhotoServiceError.http(307) {}
+        #expect(client.usage.confirmed.bytes == 0)
     }
 
     @Test func conflictsReturnToQueueWithoutReplayingBytesOrExposingServerText() async throws {
@@ -429,6 +446,7 @@ struct PhotoServiceTests {
             #expect(!error.localizedDescription.contains("private"))
         }
         #expect(requests == 1)
+        #expect(client.usage.confirmed.bytes == 0)
     }
 }
 

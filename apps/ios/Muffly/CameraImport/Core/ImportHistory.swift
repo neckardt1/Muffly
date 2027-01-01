@@ -629,7 +629,7 @@ actor ImportHistory {
         }
         var frames = [CameraInventory.Frame]()
         try query("""
-            SELECT f.parent,f.slot,f.source,f.format,f.bytes,f.curation,f.edit,f.edition,f.exported,r.sha256
+            SELECT f.parent,f.slot,f.source,f.format,coalesce(r.bytes,f.bytes),f.curation,f.edit,f.edition,f.exported,r.sha256
             FROM camera_frames f LEFT JOIN raw_content r ON r.id=f.source
             JOIN import_files i ON i.batch=f.batch AND i.id=f.source
             WHERE f.batch=? ORDER BY f.parent,f.slot
@@ -643,7 +643,8 @@ actor ImportHistory {
             let url = directory.appendingPathComponent("\(parent.uuidString.lowercased())-\(slot).\(type)")
             let file = CameraFile(id: source, name: "source." + type, folder: "",
                                   byteCount: sqlite3_column_int64(row, 4), capturedAt: nil)
-            frames.append(.init(parent: parent, slot: slot, source: source, sha256: value(9),
+            frames.append(.init(parent: parent, slot: slot, source: source, bytes: file.byteCount,
+                                sha256: value(9),
                                 local: validCopy(url, of: file) ? url : nil, curation: curation,
                                 edit: value(6).flatMap(UUID.init(uuidString:)), edition: value(7).flatMap(Int.init),
                                 exported: sqlite3_column_type(row, 8) == SQLITE_NULL ? nil :

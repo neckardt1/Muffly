@@ -2,12 +2,19 @@ import SwiftUI
 
 struct CameraSetupView: View {
     let model: ImportModel
+    @AppStorage(PhotoDisplay.preference) private var keepScreenAwake = true
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
 
     var body: some View {
         NavigationStack {
             List {
+                Section {
+                    Toggle("Keep screen awake", isOn: $keepScreenAwake)
+                        .accessibilityIdentifier("photos.keepScreenAwake")
+                } footer: {
+                    Text("While Photos is open, keep the screen on during copying and preview preparation. You can still lock your iPhone. Uploads and server edits don’t keep it awake.")
+                }
                 Section("Sony α7C") {
                     Label("Turn off Ctrl w/ Smartphone and PC Remote. Under Setup, set USB Connection to Mass Storage.", systemImage: "camera")
                     Label("Use a USB-C data cable. Turn on the camera, unlock your iPhone and keep Muffly open.", systemImage: "cable.connector")

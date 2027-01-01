@@ -1116,9 +1116,19 @@ struct ImportTests {
         let batch = try #require(try await db.archive().batches.first?.id)
         let before = try await db.cameraInventory(batch)
         #expect(before.complete && before.frames.allSatisfy { $0.curation == .pending })
+        #if DEBUG
+        let catalog = UUID()
+        let request = CameraInventory.CandidateRequest(owner: db.owner, batch: batch, catalog: catalog,
+            frames: before.frames.prefix(2).map { .init(parent: $0.parent, slot: $0.slot) })
+        let proposal = try #require(before.candidateCost(request, catalog: catalog, throughput: .init(), route: 0))
+        #expect(proposal.uploadBytes == 246 && proposal.originals == 2 && proposal.seconds == nil)
+        #endif
         _ = try await importer().run(source: nil) { _ in }
         let current = try await history().cameraInventory(batch)
         #expect(current.complete && current.frames.map(\.curation) == [.selected, .selected, .omitted])
+        #if DEBUG
+        #expect(current.candidateCost(request, catalog: catalog, throughput: .init(), route: 0) == nil)
+        #endif
         #expect(current.frames.compactMap(\.edition) == [2, 2] && service.rawPaths.count == 2)
         let a = current.frames[0], b = current.frames[1], omitted = current.frames[2]
         let trial = CameraSelectionTrial(db: db)
@@ -1433,6 +1443,41 @@ struct ImportTests {
         #expect(service.cancelled == [target.id])
         #expect(result.skipped == 1 && result.reviewed == 2)
         #expect(try await db.processed() == Set(other.ids))
+    }
+
+    @Test func sequentialDrainsOnlyEstimateThisRunsMissingObjects() async throws {
+        defer { clean() }
+        let pipeline = try importer()
+        let db = try history()
+        let card = Card()
+        card.files = [file("old.ARW", 8), file("old.JPG", 8), file("older.ARW", 7), file("older.JPG", 7)]
+        _ = try await importer().run(source: card, copyOnly: true) { _ in }
+        service.steps = [.rejected]
+        let first = try await pipeline.run(source: nil) { _ in }
+        #expect(first.usage.confirmed.bytes > 0 && first.remainingUploadBytes == 0)
+
+        // Reuse the service and pipeline as ImportModel's drain loop does.
+        // Storage already received the first preview for the new burst.
+        _ = try await importer().run(source: Card(), copyOnly: true) { _ in }
+        var pending = try #require(try await db.pending().first)
+        pending.started = true
+        try await db.store(pending)
+        let url = db.directory.appendingPathComponent(pending.id.uuidString.lowercased()).appendingPathComponent("1.jpg")
+        let size = try #require(PhotoTrace.size(url))
+        #expect(first.usage.confirmed.bytes > size + 123)
+        service.steps = [.previews, .needRaw, .received, .ready]
+        var amounts: [Int64] = []
+        let second = try await pipeline.run(source: nil) { progress in
+            if let remaining = progress.remainingUploadBytes, remaining > 0, amounts.last != remaining {
+                amounts.append(remaining)
+            }
+        }
+        #expect(service.previews == [0, 1, 1])
+        #expect(amounts == [size, 123])
+        #expect(second.usage.previewUploaded == size && second.usage.rawUploaded == 123)
+        #expect(second.plannedPreviewBytes == size && second.plannedRAWBytes == 123)
+        #expect(second.usage.confirmed.bytes == size + 123 && second.remainingUploadBytes == 0)
+        #expect(service.usage.confirmed.bytes == first.usage.confirmed.bytes + size + 123)
     }
 
     @Test func lostResponsesRecheckStatusAndNeverReplayAcceptedUploads() async throws {
@@ -2122,6 +2167,33 @@ struct ImportTests {
         #expect(try FileManager.default.contentsOfDirectory(atPath: dcim.path).count == 4)
     }
 
+    @Test func leavingDuringReadIgnoresTheLateCameraCallbackAndResumesOnReplug() async throws {
+        defer { clean() }
+        let model = ImportModel(service: service, library: library, root: root)
+        defer { model.stop() }
+        let card = Card()
+        var held: CheckedContinuation<Void, Never>?
+        card.beforeRead = { _ in await withCheckedContinuation { held = $0 } }
+        model.read(.camera, source: card)
+        try await until { held != nil }
+        #expect(model.preparingLocalPhotos)
+        #expect(model.pauseCameraIfNeeded())
+        #expect(!model.preparingLocalPhotos && model.cardHint != nil)
+        held?.resume()
+        try await until { !card.busy }
+        #expect(!model.preparingLocalPhotos && card.downloads.isEmpty)
+        service.onStatus = { _ in PhotoStatus(stage: .selecting) }
+        card.beforeRead = nil
+        model.read(.camera, source: card)
+        try await until { !model.copying && model.progress.stage == .selecting }
+        #expect(model.processing && !model.preparingLocalPhotos && model.copy.safeToUnplug)
+        #expect(card.downloads.count == 2 && service.previews.count == 2)
+        model.stop()
+        #expect(!model.preparingLocalPhotos)
+        try await until { !model.isRunning }
+        #expect(try rawFiles().count == 2)
+    }
+
     @Test func disconnectDuringReadKeepsProcessingAndResumesOnlyTheMissingShot() async throws {
         defer { clean() }
         let model = ImportModel(service: service, library: library, root: root)
@@ -2600,13 +2672,45 @@ struct ImportTests {
         #expect(try await db.pending().isEmpty)
     }
 
+    @Test func diskFillsAfterFirstOriginalOnlyMissingBytesCountOnReconnect() async throws {
+        defer { clean() }
+        let card = Card()
+        let db = try history()
+        var capacity: Int64 = 1_000
+        card.beforeRead = { file in
+            if file.name == "winner.DNG" {
+                capacity = 8
+                throw CocoaError(.fileWriteOutOfSpace)
+            }
+        }
+        let copy = CameraImport(service: service, destination: nil, history: db, capacity: { _ in capacity })
+        do {
+            _ = try await copy.run(source: card, copyOnly: true) { _ in }
+            Issue.record("Expected a full disk during the second read")
+        } catch ImportFailure.storage(let required, let free) {
+            #expect(required == 123 && free == 8)
+        }
+        let first = try #require(try rawFiles().first)
+        let bytes = try Data(contentsOf: first)
+        #expect(card.downloads == ["first.ARW"])
+        card.beforeRead = nil
+        let next = try CameraImport(service: service, destination: nil, history: history(), capacity: { _ in 123 })
+        let result = try await next.run(source: card, copyOnly: true) { _ in }
+        #expect(result.safeToUnplug && card.downloads == ["first.ARW", "winner.DNG"])
+        #expect(try rawFiles().count == 2)
+        #expect(try Data(contentsOf: first) == bytes)
+    }
+
     @Test func capacityBlocksOnlyBeforeAnImpossibleCopyAndLeavesCardAlone() async throws {
         defer { clean() }
         let card = Card()
         let db = try history()
         let tooSmall = CameraImport(service: service, destination: library, history: db, capacity: { _ in 10 })
-        await #expect(throws: ImportFailure.self) {
-            try await tooSmall.run(source: card, copyOnly: true) { _ in }
+        do {
+            _ = try await tooSmall.run(source: card, copyOnly: true) { _ in }
+            Issue.record("Storage admission must fail before reading")
+        } catch ImportFailure.storage(let required, let free) {
+            #expect(required == 246 && free == 10)
         }
         #expect(card.downloads.isEmpty && service.events.isEmpty)
         #expect(try await db.pending().isEmpty)
@@ -2615,6 +2719,17 @@ struct ImportTests {
         let result = try await enough.run(source: card, copyOnly: true) { _ in }
         #expect(result.safeToUnplug && card.downloads.count == 2)
         #expect(try await db.lastReceipt()?.copied == 2)
+        let originals = try rawFiles().map { ($0, try Data(contentsOf: $0)) }
+        let extra = Card()
+        extra.files = [file("extra.ARW", 99), file("extra.JPG", 99)]
+        do {
+            _ = try await tooSmall.run(source: extra, copyOnly: true) { _ in }
+            Issue.record("Full storage must preserve the first card and leave the second alone")
+        } catch ImportFailure.storage(let required, let free) {
+            #expect(required == 123 && free == 10)
+        }
+        #expect(extra.downloads.isEmpty && originals.count == 2)
+        for (url, bytes) in originals { #expect(try Data(contentsOf: url) == bytes) }
     }
 
     @Test func serverWorkloadSurvivesPauseReplugAndRelaunchUntilFreshWorkArrives() async throws {
@@ -2972,9 +3087,11 @@ private final class Server: PhotoService {
         try await onPreview?(job, index)
         usage.previewUploaded += Int64(data.count)
         if index == 0, dropPreview { throw URLError(.networkConnectionLost) }
+        usage.confirmed.received(Int64(data.count), start: 1, end: 2, startedOn: 1, finishedOn: 1)
     }
 
-    func uploadRAW(_ url: URL, path: String) async throws {
+    func uploadRAW(_ url: URL, path: String, remaining: @MainActor (Int64) -> Void) async throws {
+        remaining(PhotoTrace.size(url) ?? 0)
         events.append("raw")
         rawPaths.append(path)
         rawActive += 1
@@ -2984,7 +3101,10 @@ private final class Server: PhotoService {
         let id = try #require(UUID(uuidString: String(path.split(separator: "/")[1])))
         try await onRaw?(id)
         if dropRaw { throw URLError(.timedOut) }
-        usage.rawUploaded += Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        let count = PhotoTrace.size(url) ?? 0
+        usage.rawUploaded += count
+        usage.confirmed.received(count, start: 2, end: 3, startedOn: 1, finishedOn: 1, raw: true)
+        remaining(0)
         rawCompleted.insert(id)
     }
 

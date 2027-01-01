@@ -144,7 +144,6 @@ final class ImportModel {
         task?.cancel()
         consumer = nil
         runID = UUID()
-        UIApplication.shared.isIdleTimerDisabled = false
         processing = false
         copyError = nil
         manualKeeps = 0
@@ -1038,7 +1037,6 @@ final class ImportModel {
         copying = source != nil || input != .camera
         if case .folder(let url) = input { copy.sourceName = url.lastPathComponent }
         if !processing { activity.begin("Checking camera") }
-        updateIdleTimer()
         reader = Task {
             await previous?.value
             guard id == readerID else { return }
@@ -1046,7 +1044,6 @@ final class ImportModel {
                 if id == readerID {
                     reader = nil
                     copying = false
-                    updateIdleTimer()
                 }
             }
             do {
@@ -1078,7 +1075,6 @@ final class ImportModel {
                     sourceEvent = nil
                     activity.update(from: copy, to: state, preview: false)
                     copy = state
-                    updateIdleTimer()
                 }
                 guard id == readerID else { return }
                 cardHint = nil
@@ -1109,7 +1105,6 @@ final class ImportModel {
             self.sourceEvent = event
             self.copying = event != .authorizing && event != .browsing
             self.activity.receive(event)
-            self.updateIdleTimer()
         }
         if case .folder(let directory) = input {
             return FolderSource(directory: directory, reprocess: reprocess, onActivity: report)
@@ -1140,12 +1135,6 @@ final class ImportModel {
         copying = false
         sourceEvent = nil
         copy = ImportProgress()
-        updateIdleTimer()
-    }
-
-    private func updateIdleTimer() {
-        UIApplication.shared.isIdleTimerDisabled = copying || inboxProgress != nil ||
-            (processing && !progress.canBackground && ![.finished, .offline].contains(progress.stage))
     }
 
     // Exactly one consumer owns remote operations, including retries and PhotoKit receipts.
@@ -1172,7 +1161,6 @@ final class ImportModel {
                     processing = false
                     isStopping = false
                     task = nil
-                    updateIdleTimer()
                     if !sample && testService == nil { PhotoBackground.endGrace() }
                 }
             }
@@ -1202,7 +1190,6 @@ final class ImportModel {
                         }
                         activity.update(from: progress, to: next, preview: previewOnly, reading: copying)
                         progress = next
-                        updateIdleTimer()
                     }
                     action = nil
                     await refreshSuggestions(id, storage: true)
@@ -1269,12 +1256,10 @@ extension ImportModel {
         inboxError = nil
         let token = UUID()
         inboxProgress = "Copying 0 of \(count)"
-        updateIdleTimer()
         defer {
             if (testService?.userID ?? account.userID) == owner {
                 inboxProgress = nil
                 takingInbox = false
-                updateIdleTimer()
             }
         }
         // Freeze the note before the first provider can suspend. A draft
