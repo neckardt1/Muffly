@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import struct
 import subprocess
+import time
 from uuid import uuid4
 
 # Both paths use the same encoder. libheif's x265 quality scale is independent
@@ -48,6 +49,7 @@ class PngExportError(ValueError): pass
 class HeicEncodeError(ValueError): pass
 class HeicMetadataError(ValueError): pass
 class HeicValidationError(ValueError): pass
+class HeicSizeError(ValueError): pass
 class HeicProfileError(ValueError): pass
 
 
@@ -116,11 +118,25 @@ def darktable(folder, source, output, sandbox, options):
             raise
 
 
-def render_heic(folder, source, target, sandbox, gpu=False):
+def render_heic(folder, source, target, sandbox, gpu=False, *, progress=None):
     def run(args, timeout):
         return subprocess.run(sandbox + args, cwd=folder, check=True, capture_output=True,
                               timeout=timeout, env=dict(os.environ, OMP_NUM_THREADS='2',
                               OMP_THREAD_LIMIT='2', OPENBLAS_NUM_THREADS='1'))
+
+    def encode(quality):
+        with export_step(HeicEncodeError):
+            run(['heif-enc','-e','x265','-q',str(quality),'-b','10','-C','average',
+                 '-p','chroma=420','-p','preset=fast','-p','x265:pools=2','-p','x265:frame-threads=1',
+                 '-o',target.name,png.name], 150)
+
+        # Copy capture facts only. A source orientation, thumbnail, old profile or
+        # RAW-specific metadata must not override the developed image.
+        with export_step(HeicMetadataError):
+            run(['exiftool','-overwrite_original','-TagsFromFile',source,'-EXIF:DateTimeOriginal',
+                 '-EXIF:OffsetTimeOriginal','-EXIF:SubSecTimeOriginal','-EXIF:CreateDate','-EXIF:Make',
+                 '-EXIF:Model','-EXIF:LensModel','-EXIF:ExposureTime','-EXIF:FNumber','-EXIF:ISO',
+                 '-EXIF:FocalLength','-GPS:all','-Orientation#=1',target.name], 30)
 
     acceleration = ['--conf','opencl=true','--conf','opencl_device_priority=*/*/*/*/*','-d','perf'] if gpu else ['--disable-opencl']
     # A fresh darktable process renders upright pixels at its full output size.
@@ -139,20 +155,27 @@ def render_heic(folder, source, target, sandbox, gpu=False):
             if header[:8]!=b'\x89PNG\r\n\x1a\n' or header[24:26]!=b'\x10\x02':
                 raise ValueError('Expected a 16-bit RGB render')
             width,height = struct.unpack('>II',header[16:24])
-        with export_step(HeicEncodeError):
-            run(['heif-enc','-e','x265','-q',str(QUALITY),'-b','10','-C','average',
-                 '-p','chroma=420','-p','preset=fast','-p','x265:pools=2','-p','x265:frame-threads=1',
-                 '-o',target.name,png.name], 150)
+        # Large, noisy originals can cross the object limit even at 4:2:0.
+        # Re-encode only from the same lossless pixels, inside this render slot.
+        # The remote renderer has a short deadline and already falls back locally.
+        for quality in ((QUALITY,) if gpu else (QUALITY, 76, 70)):
+            if progress is not None:
+                progress('Encoding HEIC')
+            started = time.monotonic()
+            encode(quality)
+            with export_step(HeicValidationError):
+                size = target.stat().st_size
+            if size <= LIMIT:
+                break
+            if not gpu:
+                from metrics import emit
+                emit('heic_oversize', ms=round((time.monotonic()-started)*1000), bytes=size, quality=quality)
+            target.unlink()
+        else:
+            raise HeicSizeError
     finally:
         png.unlink(missing_ok=True)
 
-    # Copy capture facts only. A source orientation, thumbnail, old profile or
-    # RAW-specific metadata must not override the developed image.
-    with export_step(HeicMetadataError):
-        run(['exiftool','-overwrite_original','-TagsFromFile',source,'-EXIF:DateTimeOriginal',
-             '-EXIF:OffsetTimeOriginal','-EXIF:SubSecTimeOriginal','-EXIF:CreateDate','-EXIF:Make',
-             '-EXIF:Model','-EXIF:LensModel','-EXIF:ExposureTime','-EXIF:FNumber','-EXIF:ISO',
-             '-EXIF:FocalLength','-GPS:all','-Orientation#=1',target.name], 30)
     with export_step(HeicValidationError):
         info, = json.loads(run(['exiftool','-j','-n','-ImageWidth','-ImageHeight','-BitDepthLuma',
                                 '-BitDepthChroma','-ProfileDescription','-Orientation','-MajorBrand',

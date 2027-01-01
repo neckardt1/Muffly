@@ -171,3 +171,67 @@ assert decoder_case('input.arw',b'generic error',heic.DarktableError)==1
 assert decoder_case('input.dng',unsupported,heic.UnsupportedCameraError)==1
 for supported in ['input.arw','input.dng','phone.heic','phone.jpg']:
     assert decoder_case(supported,None,None)==1
+
+
+# Simulate two slow predecessors consuming more than a whole lease, without
+# sleeping or claiming a real row. Exercise the production worker's guarded SQL.
+def queued(cancel=None):
+    job = dict(stage='developing', ticket='fixture', prefix='job/', raw='job/test.arw',
+               result='job/result.heic', direction={}, batch_edit=True, review='job/review.jpg')
+    now, expiry = 0, 1800
+    writes, uploads = [], []
+
+    class Slot:
+        locked = False
+        def acquire(self, timeout):
+            nonlocal now
+            assert timeout == 300
+            if now < 2100:
+                now += timeout
+                return False
+            self.locked = True
+            return True
+
+        def release(self):
+            assert self.locked
+            self.locked = False
+
+    slot = Slot()
+    def db(sql):
+        nonlocal expiry
+        if sql.startswith('select'):
+            return '["job/review.jpg"]'
+        assert "where ticket='fixture' and until_at>now()" in sql
+        if now >= expiry or (cancel=='waiting' and now==600) or (cancel=='acquired' and slot.locked):
+            return ''
+        if "interval '30 minutes'" in sql:
+            expiry = now + 1800
+        writes.append(sql)
+        return '1'
+
+    def export(folder, source, target, sandbox, *, progress):
+        nonlocal now
+        assert slot.locked and cancel not in ('waiting','acquired')
+        now += 1801 if cancel=='expired' else 360
+        progress('Encoding HEIC')
+        target.write_bytes(b'fixture')
+
+    def storage(job, path, method='GET', data=None):
+        if method=='POST':
+            uploads.append(path)
+        return b'fixture'
+
+    with TemporaryDirectory() as folder, patch('develop.render_slot',slot), \
+            patch('develop.render_heic',export), patch.object(worker,'db',db), patch.object(worker,'storage',storage):
+        result = worker.process(job,Path(folder))
+    assert not slot.locked
+    if cancel:
+        assert result=='cancelled' and not uploads and not any('ticket=null' in q for q in writes)
+    else:
+        assert result is None and uploads==[job['result']]
+        assert sum("Waiting for renderer" in q for q in writes)==7
+        assert 'rendered=true' in writes[-1] and 'ticket=null' in writes[-1]
+
+
+for cancellation in (None,'waiting','acquired','expired'):
+    queued(cancellation)

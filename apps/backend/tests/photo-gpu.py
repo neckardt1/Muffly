@@ -88,6 +88,39 @@ def test(root):
             with patch.dict(info,bad):
                 deny(lambda: heic.render_heic(root,'input.dng',target,[]))
 
+    # Include metadata in the object budget. An oversized export reuses the
+    # full-size PNG and never feeds the first lossy encode to the next one.
+    def noisy(oversized, expected, remote=False):
+        qualities, renders, tags, progress = [], [], [], []
+        def command(args, **kw):
+            if args[0]=='darktable-cli':
+                renders.append(1)
+            if args[0]=='heif-enc':
+                assert not target.exists() and args[-1]=='export.png' and (root/'export.png').exists()
+                qualities.append(int(args[args.index('-q')+1]))
+            if '-overwrite_original' in args:
+                tags.append(1)
+                if len(tags)<=oversized:
+                    with target.open('ab') as f:
+                        f.write(b'x')
+            return encode(args, **kw)
+        target.unlink(missing_ok=True)
+        with patch.object(subprocess,'run',command), patch.object(heic,'LIMIT',len(frame)):
+            try:
+                heic.render_heic(root,'input.dng',target,[],gpu=remote,progress=None if remote else progress.append)
+                assert oversized<len(expected) and target.read_bytes()==frame
+            except heic.HeicSizeError:
+                assert oversized==len(expected) and not target.exists()
+        assert progress==([] if remote else ['Encoding HEIC']*len(expected))
+        assert qualities==expected and len(renders)==1 and len(tags)==len(expected)
+        assert not (root/'export.png').exists()
+
+    noisy(0,[82])
+    noisy(1,[82,76])
+    noisy(2,[82,76,70])
+    noisy(3,[82,76,70])
+    noisy(1,[82],remote=True)
+
     def run(args,**kw):
         if args[0]=='ssh-keygen':
             f=Path(args[-1])
@@ -182,7 +215,7 @@ def test(root):
     # A delegated proof uses the regular local path. A failed remote export
     # falls back to the same sidecar, with no second editorial pass.
     renders=[]
-    def local(folder,raw,name,settings,full=False):
+    def local(folder,raw,name,settings,progress,full=False):
         renders.append((settings,full))
         (folder/name).write_bytes(b'local')
     with patch.object(develop,'render',local):
