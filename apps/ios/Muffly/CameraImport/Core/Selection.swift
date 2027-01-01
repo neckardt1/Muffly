@@ -5,7 +5,7 @@ struct Shot: Codable, Sendable {
     let original: CameraFile
     let companion: CameraFile?
 
-    var ids: [String] { [original.id] + [companion?.id].compactMap { $0 } }
+    var ids: [String] { [original.historyID] + [companion?.id].compactMap { $0 } }
     var date: Date? { original.capturedAt ?? companion?.capturedAt }
 
     private struct Stem: Hashable {

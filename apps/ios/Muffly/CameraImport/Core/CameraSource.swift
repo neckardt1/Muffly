@@ -8,6 +8,8 @@ struct CameraFile: Codable, Sendable {
     let capturedAt: Date?
     struct Coordinates: Codable, Sendable { let latitude, longitude: Double }
     var coordinates: Coordinates?
+    var fingerprint: RAWFingerprint?
+    var historyID: String { fingerprint?.id ?? id }
 
     static let rawExtensions = ["arw", "dng"]
     static let phoneExtensions = ["jpg", "jpeg", "heic", "heif"]
@@ -35,6 +37,7 @@ enum SourceActivity: Equatable, Sendable {
 protocol CameraSource: AnyObject {
     func connect(skippingMetadataFor known: Set<String>) async throws -> CameraCatalog
     func preview(_ file: CameraFile, to directory: URL) async throws -> URL?
+    func rawDigest(_ file: CameraFile) async throws -> String
     func download(_ file: CameraFile, to directory: URL) async throws -> URL
     func disconnect()
 }

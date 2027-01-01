@@ -13,7 +13,7 @@ final class FolderSource: CameraSource {
     init(directory: URL, reprocess: Set<String> = [],
          onActivity: @escaping @MainActor @Sendable (SourceActivity) -> Void = { _ in }) {
         self.directory = directory
-        self.reprocess = reprocess
+        self.reprocess = Set(reprocess.map(RAWFingerprint.sourceID))
         self.onActivity = onActivity
     }
 
@@ -26,6 +26,22 @@ final class FolderSource: CameraSource {
         onActivity(.scanning(files: entries.count, filename: nil))
         originals = Dictionary(entries.map { ($0.0.id, $0.1) }, uniquingKeysWith: { first, _ in first })
         return CameraCatalog(name: directory.lastPathComponent, files: entries.map(\.0))
+    }
+
+    func rawDigest(_ file: CameraFile) async throws -> String {
+        guard let source = originals[file.id] else { throw CocoaError(.fileNoSuchFile) }
+        return try await Self.digestOfFile(source, file: file)
+    }
+
+    private nonisolated static func digestOfFile(_ source: URL, file: CameraFile) async throws -> String {
+        var coordinationError: NSError?
+        var result: Result<String, Error>?
+        NSFileCoordinator().coordinate(readingItemAt: source, error: &coordinationError) { url in
+            result = Result { try RAWFingerprint.read(url, file: file).sha256 }
+        }
+        if let coordinationError { throw coordinationError }
+        guard let result else { throw CocoaError(.fileReadUnknown) }
+        return try result.get()
     }
 
     func download(_ file: CameraFile, to directory: URL) async throws -> URL {

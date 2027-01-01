@@ -64,9 +64,13 @@ For a device check use disposable SDR clips with a visible clock and a synchroni
 5. Wait for **You can switch apps**. iOS handles file uploads in the background. Dot compares previews across the import and selects frames. The server develops all shortlisted originals, including maybes. Reopen Muffly to finish if iOS pauses work or needs permission.
 6. Look under **Recently Saved** in Photos for the automatic picks. Edits retain the original capture date. **Review suggestions** lets you choose the rest.
 
-On later imports, connect the camera and open Muffly in either order. With Camera import open, Muffly checks its remembered folder every two seconds between copies, including while earlier batches process. The Camera row shows direct USB discovery or folder availability in Files. Wait for **Safe to unplug** for each new batch. Reconnecting the same source skips shots already imported or queued. Use **Reconnect folder** to renew a grant, or **? → Forget folder** to return to direct USB discovery.
+On later imports, connect the camera and open Muffly in either order. With Camera import open, Muffly checks whether the remembered folder is accessible every two seconds between copies. It scans once per detected connection. Reopening the camera or requesting a new scan can also trigger a comparison. The Camera row shows direct USB discovery or folder availability in Files. Wait for **Safe to unplug** for each new batch. Use **Reconnect folder** to renew a grant, or **? → Forget folder** to return to direct USB discovery.
 
-**Upgrading from the on-device importer** requires choosing DCIM again. The old local history has no account owner. Each signed-in account starts fresh, so old shots on the card can be uploaded and saved again. Start with a small folder. Switching between Files and direct USB can also produce duplicates because their identifiers differ.
+Muffly remembers queued and processed RAWs across imports and restarts for each signed-in account on this iPhone. It compares SHA-256 hashes of newly copied originals, even if the name, folder or USB connection changes. Reusing a filename for different bytes creates a new shot. Comparing possible matches requires rereading their bytes from the card. An unmatched RAW of the same size may be read twice. Duplicates skip processing, uploads and saves.
+
+**Reprocess photos** starts a separate batch for selected previous RAWs and defaults to review first. Reconnect the original card using the same USB or Files method. If a recorded hash differs or a selected file is missing, no new batch starts. Existing saves stay in Photos.
+
+**Upgrading** keeps existing account history. Older entries without a hash still use their original source identity. Renames or switching between Files and USB can repeat those shots, and a replacement with identical metadata can be skipped. Explicitly rerunning one of these older entries records the current bytes separately and leaves the historical entry unchanged. The older on-device importer had no account owner, so choose DCIM again and start with a small folder. History stays on this installation and is lost if Muffly is deleted.
 
 ## What gets sent
 
@@ -75,15 +79,15 @@ The [photo API](../backend/photos/README.md) handles selection and editing. The 
 - The manifest contains an opaque job ID and ordered RAW formats. Filenames, folder paths and capture dates stay on the phone.
 - The phone creates upright JPEG previews up to 1024 pixels and 2 MiB using camera thumbnails, companions or embedded previews. Camera metadata is stripped. Without a usable preview, include the matching JPEG.
 - Only shortlisted RAWs upload to private storage with their metadata (up to 128 MiB per selected camera RAW, in resumable parts above 50 MiB). The server runs darktable. Dot compares the edited results together and chooses what to save, offer or reject. Editing maybes increases uploads, processing time and temporary storage. There is no local RAW development path.
-- The phone downloads and checks the returned HEIC or legacy JPEG. After PhotoKit confirms the save and the local history is updated, Muffly acknowledges it for server cleanup. Rejections and cancellations also trigger cleanup. Camera files stay untouched.
+- The phone downloads and checks the returned HEIC or legacy JPEG. The default auto-save policy allows Dot’s top keeper per burst at 9.0/10 or higher. You can adjust the threshold or disable auto-save. After PhotoKit confirms a save, Muffly records it locally and sends a receipt for server cleanup. Camera files stay untouched.
 
 ## Reviewing suggestions
 
-Dot can highlight alternatives. Other suggestions appear in descending score order. Automatic saves go to Photos. Tap **Review suggestions** as soon as a finished edit appears, even if other batches are still copying or processing. Tap a thumbnail for the full edit, pinch or double-tap to zoom, and swipe between photos when zoomed out. **Keep** adds the full edit to Photos with the original capture date, even offline. **Dismiss** removes the working copy from Muffly. Neither action starts another edit.
+Dot can highlight alternatives. Other suggestions appear in descending score order. Automatic saves go to Photos. Tap **Review suggestions** as soon as a finished edit appears, even if other batches are still copying or processing. Tap a thumbnail for the full edit, pinch or double-tap to zoom, and swipe between photos when zoomed out. **Keep** adds the full edit to Photos with the original capture date, even offline. **Dismiss** hides the suggestion. For directed imports, Muffly keeps its files until the server confirms the dismissal in case another screen has requested Keep. Neither action starts another edit.
 
 The importing phone stores review files under the signed-in account. A choice made on the web stays pending until the phone confirms it. The server retains review JPEGs until that decision. Private inspection sheets are kept during curation and expire after seven days from creation once curation finishes. If a save was interrupted, check Photos and use **Already in Photos** to confirm an existing save without duplicating it.
 
-New imports use `photo_begin_directed`. Earlier single-pick and ranked jobs finish under their original rules. Previous unedited suggestions remain marked **Preview only**. **Keep & edit** uploads that RAW only when chosen and may require reconnecting the original card.
+New imports use `photo_begin_with_policy`. Earlier directed imports can still use `photo_begin_directed`. Earlier single-pick and ranked jobs finish under their original rules. Previous unedited suggestions remain marked **Preview only**. **Keep & edit** uploads that RAW only when chosen and may require reconnecting the original card.
 
 ## Progress and recovery
 
@@ -93,11 +97,13 @@ The displayed MB/s divides bytes returned by the source by time in read requests
 
 Activity shows camera discovery, file transfers, preview counts, selection, proof and export progress, saves and errors. **Copy activity report** copies the last 100 events locally and can include filenames and system messages.
 
-Muffly keeps the ordered queue, originals and small previews in per-account app storage excluded from backup. Interrupted copies resume at the next missing file when you reconnect the same card. Muffly verifies each finished copy against the camera size when available. It frees local RAWs after a completed save, rejection, cancellation or dismissal. This is temporary working storage. Leave your originals on the card.
+Muffly keeps the ordered queue, originals and small previews in per-account app storage excluded from backup. Interrupted copies resume at the next missing file when you reconnect the same card. If a complete read was fingerprinted before a failed move, matching bytes under a new filename or connection can fill the waiting slot. Muffly verifies each finished copy against the camera size when available. Leave your originals on the card.
 
-After disconnecting, Muffly queues every burst’s missing previews in an iOS background URL session. The server continues processing received files independently. iOS decides when to run follow-up checks, transfers and Photos saves. **Stop import** pauses local work. Force quitting can cancel system transfers and prevents automatic relaunch. Open Muffly again to resume under the same account. The phone checks server status before resending files and resumes interrupted transfers at file boundaries.
+Dot’s committed shortlist rejects frames it leaves out. A final rejection releases a shortlisted RAW. A review suggestion, including a legacy preview-only alternative, retains its RAW until the save is recorded or the dismissal is confirmed. Failed or interrupted saves retain the original. If a write was interrupted, check Photos before using **Already in Photos**. Muffly records this manual confirmation separately.
 
-**Try again** retries a failed server job. **Cancel this burst** releases its remote files and leaves it eligible for a fresh scan. **Cancel this edit** drops just that ranked keeper. The reviewed burst stays in history. A failed Photos save stays queued. A lost server confirmation doesn't cause a second save. A crash between PhotoKit completing and the phone recording its receipt can still cause a duplicate.
+After disconnecting, Muffly queues every burst’s missing previews in an iOS background URL session. The server continues processing received files independently. iOS decides when to run follow-up checks, transfers and Photos saves. **Pause import** pauses local work. Force quitting can cancel system transfers and prevents automatic relaunch. Open Muffly again to resume under the same account. The phone checks server status before resending files and resumes interrupted transfers at file boundaries.
+
+**Cancel this burst** and **Cancel this edit** pause unresolved work with copied RAWs. Without a copied original, cancellation can discard the server job. **Retry** continues paused or failed work. Confirming **Skip** rejects it, frees its working copies and records it for future scans. Losing a receipt reply does not repeat a recorded save. Retrying an interrupted write without checking Photos can create a duplicate.
 
 ## Test without a camera
 
