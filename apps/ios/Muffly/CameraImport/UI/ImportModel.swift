@@ -565,6 +565,7 @@ final class ImportModel {
         defer { deciding = false }
         let keep = request.choice == .keep
         do {
+            var exported = false
             if keep && !verified {
                 try await PhotoTrace(db, item.id, item.batch, .cache).run {
                     if item.originalCopy { try await PhotoProcessor().validateSupplied(edit, original: item.shot.original) }
@@ -578,6 +579,7 @@ final class ImportModel {
                     do {
                         guard owns(db) else { throw CancellationError() }
                         try await library.save(edit, shot: item.shot)
+                        exported = item.shot.original.isRAW
                     } catch {
                         try await db.markWriting(item.id, writing: false)
                         await PhotoTrace(db, item.id, item.batch, .save).log(.failure(error))
@@ -591,7 +593,7 @@ final class ImportModel {
                 samplePreview = (try? Data(contentsOf: item.preview)) ?? (try? Data(contentsOf: edit))
             }
             // Checkpoint even if the originating view or account disappeared during the write.
-            do { try await db.decide(item.id, keep: keep, verified: verified) }
+            do { try await db.decide(item.id, keep: keep, verified: verified, exported: exported) }
             catch {
                 await PhotoTrace(db, item.id, item.batch, .checkpoint).log(.failure(error))
                 throw error

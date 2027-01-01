@@ -173,7 +173,7 @@ struct CameraImportView: View {
         .confirmationDialog(state.selected == nil ? "Cancel this burst?" : "Cancel this edit?", isPresented: $cancelPresented, titleVisibility: .visible) {
             Button(state.selected == nil ? "Cancel burst" : "Cancel edit", role: .destructive) { model.start(.camera, recovery: .cancel) }
         } message: {
-            Text("Muffly pauses work with copied RAWs. Retry to resume or Skip to reject them. If no RAW was copied, the server discards this work. Files on the camera stay untouched.")
+            Text("Muffly pauses work with copied RAWs. Retry to resume or Skip to stop processing. If no RAW was copied, the server discards this work. Files on the camera stay untouched.")
         }
         .confirmationDialog("Skip this work?", isPresented: Binding(
             get: { skipIssue != nil }, set: { if !$0 { skipIssue = nil } }), titleVisibility: .visible, presenting: skipIssue) { issue in
@@ -182,7 +182,7 @@ struct CameraImportView: View {
                     skipIssue = nil
                 }
             } message: { issue in
-                Text("Reject " + issue.name + " from this import? Muffly removes its copies and skips these shots on reconnect. Files on the camera stay untouched.")
+                Text("Stop processing " + issue.name + "? Muffly keeps copied camera RAWs on this iPhone and skips these shots on reconnect. Files on the camera stay untouched.")
             }
         .sheet(isPresented: $setupPresented) { CameraSetupView(model: model) }
         .sheet(isPresented: $activityPresented) { ActivityView(model: model) }
