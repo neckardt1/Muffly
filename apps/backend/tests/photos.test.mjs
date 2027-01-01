@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import test from "node:test";
 import { PGlite } from "@electric-sql/pglite";
@@ -19,7 +19,7 @@ test("private bursts require previews, restrict RAWs to the pick and isolate wor
     $$;
     create schema storage;
     create table storage.buckets(id text primary key,name text,public boolean,file_size_limit bigint);
-    create table storage.objects(bucket_id text,name text,created_at timestamptz default now());
+    create table storage.objects(bucket_id text,name text,created_at timestamptz default now(),metadata jsonb,unique(bucket_id,name));
     alter table storage.objects enable row level security;
     grant usage on schema auth,storage to authenticated;
     grant usage on schema storage to anon;
@@ -258,6 +258,8 @@ with tempfile.TemporaryDirectory() as folder:
     const clean=await claim();
     assert.ok(["ranked","rejected","saved","cancelled"].includes(clean.stage));
     await worker(clean.ticket,"delete from storage.objects");
+    const remaining=await db.query("select name from storage.objects where bucket_id='photos' and starts_with(name,$1)",[clean.prefix]);
+    assert.deepEqual(remaining.rows,[],"cleanup removes even older inputs within the exact terminal prefix");
     await db.query("update photos.jobs set cleaned=true,ticket=null,until_at=null where ticket=$1",[clean.ticket]);
   };
   id=randomUUID();
@@ -843,6 +845,112 @@ with tempfile.TemporaryDirectory() as tmp:
       }
       assert.equal((await db.query("select count(*)::int n from photos.jobs where owner_id=$1 and batch_id=$2 and receipt='saved'",[a,phone])).rows[0].n,3);
       for(let i=0;i<4;i++) await cleanJob();
+    });
+
+    await suite.test("cancelled legacy jobs clean orphan RAW variants only under their own prefix",async()=>{
+      id=randomUUID();
+      await rpc(a,"begin",["arw"]);
+      const old=a+"/"+id+"/raw/unused.dng", other=b+"/"+id+"/raw/unused.dng";
+      await db.query(insert,[old]);
+      await db.query(insert,[other]);
+      await rpc(a,"action","cancelled");
+      await cleanJob();
+      assert.deepEqual((await db.query("delete from storage.objects where name=$1 returning name",[other])).rows,[{name:other}]);
+    });
+
+    await suite.test("only sealed selected originals enter the queue, resume and retain their codec",async()=>{
+      const batch=randomUUID(), chunk=32*1024**2, size=50*1024**2+1;
+      const digest=(...buffers)=>buffers.reduce((hash,data)=>hash.update(data),createHash("sha256")).digest("hex");
+      const buffers=[Buffer.alloc(chunk,1),Buffer.alloc(size-chunk,2)];
+      const sha=digest(...buffers), parts=buffers.map(data=>digest(data));
+      const reserve=async(user=a,owner=user,n=size,hash=sha,hashes=parts,execute=run)=>
+        (await execute(user,"select public.photo_raw_parts($1,$2,$3,$4,$5) m",[owner,id,n,hash,hashes]))[0].m;
+      await begin(randomUUID(),batch,0,1);
+      await assert.rejects(reserve(),/unavailable/);
+      const catalog=await next();
+      await handoff(catalog);
+      await direct(catalog,"select",[{frame:1},{frame:2}]);
+      const children=(await rpc(a,"status")).choices;
+      await cleanJob();
+      id=children[0].job;
+      const raw=(await rpc(a,"status")).raw;
+      const part=(i,n,user=a)=>run(user,"insert into storage.objects(bucket_id,name,metadata) values ('photos',$1,jsonb_build_object('size',$2::int))",[raw+".part"+i,n]);
+      const waiting=async()=>(await run(a,"select public.photo_edit_queue($1) q",[[id]]))[0].q[id];
+      const left=async()=>(await db.query("select photos.missing_originals($1,$2) n",[a,batch])).rows[0].n;
+      await assert.rejects(part(0,chunk),/row-level/);
+      await assert.rejects(reserve(b),/unavailable/);
+      await assert.rejects(reserve(b,a),/Account changed/);
+      for(const args of [[size-1],[4*chunk+1,sha,[sha,sha,sha,sha]],[size,"bad"],[size,sha,[sha]],[size,sha,[sha,null]]])
+        await assert.rejects(reserve(a,a,...args),/Invalid/);
+      assert.deepEqual(await reserve(),[0,1]);
+      await assert.rejects(reserve(a,a,size,sha,parts.slice().reverse()),/changed/);
+      await assert.rejects(run(a,insert,[raw]),/row-level/);
+      for (const suffix of [2, "00", "0/x", "-1", "1.jpg"]) {
+        await assert.rejects(part(suffix,1),/row-level/);
+      }
+      await assert.rejects(part(0,chunk+1),/row-level/);
+      await assert.rejects(part(0,chunk,b),/row-level/);
+      await part(1,size-chunk);
+      await assert.rejects(part(1,size-chunk),/duplicate key/);
+      assert.deepEqual(await reserve(),[0]);
+      assert.equal((await rpc(a,"status")).raw,raw);
+      assert.equal(await waiting(),"waiting");
+      assert.equal(await left(),2);
+      assert.equal(await claim(),undefined);
+      await part(0,chunk);
+      assert.equal(await claim(),undefined);
+      await assert.rejects(db.transaction(async tx=>{
+        const exec=async(_,q,v)=>(await tx.query(q,v)).rows;
+        await tx.query("select set_config('request.jwt.claims',$1,true)",[JSON.stringify({
+          sub:a,session_id:a,role:"authenticated",aud:"authenticated",is_anonymous:false
+        })]);
+        assert.deepEqual(await reserve(a,a,size,sha,parts,exec),[]);
+        throw Error("rolled back");
+      }),/rolled back/);
+      assert.equal(await claim(),undefined);
+      assert.deepEqual(await reserve(),[]);
+      assert.equal((await rpc(a,"status")).raw,null);
+      assert.equal(await waiting(),"queued");
+      assert.equal(await left(),1);
+      await assert.rejects(part(0,chunk),/row-level/);
+      const edit=await claim();
+      assert.equal(edit.result,edit.prefix+"result.heic");
+      assert.deepEqual(await reserve(),[],"lost seal response after claim");
+      assert.deepEqual((await worker(edit.ticket,read)).map(x=>x.name).sort(),[raw+".part0",raw+".part1"]);
+      assert.deepEqual(await run(b,read),[]);
+      const access="select public.photo_worker_access($1,'read') ok";
+      for (const name of [raw,raw+".part00",raw+".part2",raw+".part0/x",raw.replace(a,b)])
+        assert.equal((await worker(edit.ticket,access,[name]))[0].ok,false);
+      await assert.rejects(worker(edit.ticket,insert,[raw+".part0"]),/row-level/);
+      const trace=(await diagnostics(a,batch)).jobs.find(j=>j.frame===1);
+      assert.equal(trace.expected_parts,2);
+      assert.equal(trace.received_parts,2);
+      assert.ok(trace.raw_received && !JSON.stringify(trace).includes(sha));
+      python("import runpy; runpy.run_path('../tests/photo-parts.py')",edit);
+      await db.query("update photos.jobs set stage='failed',ticket=null,until_at=null where ticket=$1",[edit.ticket]);
+      assert.equal((await rpc(a,"action","retry")).raw,null);
+      const retry=await claim();
+      assert.equal(retry.result,edit.result);
+      assert.deepEqual(retry.raw_manifest,edit.raw_manifest);
+      assert.deepEqual(await worker(edit.ticket,read),[]);
+      await db.query(insert,[raw+".part3"]);
+      await db.query(insert,[raw+".legacy"]);
+      assert.equal((await worker(retry.ticket,read)).length,2,"renderer cannot read undeclared orphans");
+      await rpc(a,"action","cancelled");
+      assert.deepEqual(await worker(retry.ticket,read),[]);
+      await cleanJob();
+      id=children[1].job;
+      const second=(await rpc(a,"status")).raw;
+      assert.deepEqual(await reserve(a,a,4*chunk,sha,[sha,sha,sha,sha]),[0,1,2,3]);
+      await run(a,"insert into storage.objects(bucket_id,name,metadata) values ('photos',$1,'{\"size\":3}')",[second+".part0"]);
+      await assert.rejects(reserve(a,a,4*chunk,sha,[sha,sha,sha,sha]),/length/);
+      assert.equal(await claim(),undefined);
+      await rpc(a,"action","cancelled");
+      await cleanJob();
+      assert.equal((await db.query("select count(*)::int n from storage.objects where name like '%.part%'")).rows[0].n,0);
+      const done=await next();
+      await handoff(done);
+      assert.equal((await diagnostics(a,batch)).phase,"ready");
     });
 
     // Skipping the final live part during a handoff closes even the work record.

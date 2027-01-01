@@ -41,6 +41,18 @@ final class PhotoTransfers: NSObject, URLSessionDataDelegate, URLSessionDownload
         _ = session
     }
 
+    /// Called once at launch, before new parts are staged. A suspended
+    /// task keeps its file until its completion callback. Force-quit can
+    /// leave files with no task, including an interrupted staging write.
+    func reconcileRawParts() {
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: RawParts.scratch.path)) ?? []
+        guard !files.isEmpty else { return }
+        Task {
+            let active = Set(await allTasks().compactMap(\.taskDescription))
+            RawParts.discardUnused(files, active: active)
+        }
+    }
+
     private func allTasks() async -> [URLSessionTask] {
         await withCheckedContinuation { continuation in
             session.getAllTasks { continuation.resume(returning: $0) }
@@ -99,6 +111,9 @@ final class PhotoTransfers: NSObject, URLSessionDataDelegate, URLSessionDownload
         try await settle(request)
         try Task.checkCancellation()
         let task = session.uploadTask(with: request, fromFile: file)
+        if file.deletingLastPathComponent().path == RawParts.scratch.path {
+            task.taskDescription = file.lastPathComponent
+        }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 // Cancellation may arrive between creating the suspended task
@@ -230,7 +245,11 @@ final class PhotoTransfers: NSObject, URLSessionDataDelegate, URLSessionDownload
                 return
             }
             countSent(id, total: task.countOfBytesSent)
-            guard let transfer = pending.removeValue(forKey: id) else { return }
+            guard let transfer = pending.removeValue(forKey: id) else {
+                // Background completion after a relaunch has no continuation.
+                RawParts.discard(task.taskDescription)
+                return
+            }
             let data = bodies.removeValue(forKey: id) ?? Data()
             if let error { transfer.completion.resume(throwing: error) }
             else if let response = task.response, response.url == task.originalRequest?.url {

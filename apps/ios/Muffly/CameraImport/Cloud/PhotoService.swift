@@ -210,7 +210,7 @@ struct PhotoStatus: Codable, Sendable {
 }
 
 enum PhotoServiceError: LocalizedError {
-    case invalidResponse, invalidPreview, invalidRAW, transferSettled, http(Int)
+    case invalidResponse, invalidPreview, invalidRAW, rawPartsUnavailable, transferSettled, http(Int)
 
     var retryable: Bool {
         if case .transferSettled = self { return true }
@@ -224,7 +224,8 @@ enum PhotoServiceError: LocalizedError {
         switch self {
         case .invalidResponse: "The photo service returned an unexpected response. Try again."
         case .invalidPreview: "Each burst needs 1–20 frames with JPEG previews up to 2 MB each."
-        case .invalidRAW: "Select a supported original up to 50 MiB."
+        case .invalidRAW: "Check the staged original. Camera RAWs support up to 128 MiB and phone stills up to 50 MiB."
+        case .rawPartsUnavailable: "Couldn’t confirm this large RAW upload. Keep the original and retry after checking the import."
         case .transferSettled: "A previous transfer has finished. Checking its result."
         case .http(401), .http(403): "Sign in again with the account that started this import."
         case .http(409): "The photo may already be uploaded. Checking the job again."
@@ -391,8 +392,43 @@ final class SupabasePhotoService: PhotoService {
     func uploadRAW(_ url: URL, path: String) async throws {
         try validate(path, raw: true)
         guard url.isFileURL, let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-              (1...52_428_800).contains(size) else { throw PhotoServiceError.invalidRAW }
-        try await send("storage/v1/object/photos/\(path)", type: "application/octet-stream", upload: url)
+              (1...RawParts.maximum).contains(size) else { throw PhotoServiceError.invalidRAW }
+        if size <= RawParts.singleLimit {
+            try await send("storage/v1/object/photos/\(path)", type: "application/octet-stream", upload: url)
+            return
+        }
+        guard path.hasSuffix("/raw/0.arw") || path.hasSuffix("/raw/0.dng") else {
+            throw PhotoServiceError.invalidRAW
+        }
+        let job = String(path.split(separator: "/")[1]) // Owner and canonical job validated above.
+        let plan = try await RawParts.inspect(url, size: size)
+        let body = try JSONSerialization.data(withJSONObject: [
+            "p_owner": owner, "p_job": job, "p_bytes": size, "p_sha256": plan.digest, "p_parts": plan.hashes
+        ] as [String: Any])
+        func missing() async throws -> [Int] {
+            let reply: Data
+            do {
+                reply = try await send("rest/v1/rpc/photo_raw_parts", type: "application/json", body: body)
+            } catch PhotoServiceError.http(422) {
+                throw ImportFailure.worker("RAW parts differ. Retry cannot replace them. Verify the original on the card before Skip, then use Reprocess photos.")
+            } catch PhotoServiceError.http(400), PhotoServiceError.http(404) {
+                // A changed manifest or an older server must only block this job.
+                throw PhotoServiceError.rawPartsUnavailable
+            }
+            guard let indices = try? JSONDecoder().decode([Int].self, from: reply),
+                  indices == Array(Set(indices)).sorted(), indices.allSatisfy(plan.hashes.indices.contains)
+            else { throw PhotoServiceError.rawPartsUnavailable }
+            return indices
+        }
+        let indices = try await missing()
+        guard !indices.isEmpty else { return }
+        for index in indices {
+            let temporary = try RawParts.temporaryFile()
+            defer { try? FileManager.default.removeItem(at: temporary) }
+            try await plan.stage(index, from: url, to: temporary)
+            try await send("storage/v1/object/photos/\(path).part\(index)", type: "application/octet-stream", upload: temporary)
+        }
+        guard try await missing().isEmpty else { throw PhotoServiceError.transferSettled }
     }
 
     func download(path: String, to destination: URL) async throws {

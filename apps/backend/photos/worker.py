@@ -1,5 +1,6 @@
 """One VPS timer drains ready bursts. All input files stay in a temporary job folder."""
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -38,10 +39,36 @@ def storage(job, path, method='GET', data=None):
                                  data,headers,method=method)
     with urllib.request.urlopen(req,timeout=90) as res:
         limit = 2*1024*1024 if '/preview/' in path else 50*1024*1024
+        if '.part' in path:
+            limit = 32 * 1024**2
         payload = res.read(limit+1)
         if len(payload)>limit:
             raise ValueError('Photo too large')
         return payload
+
+
+class RawIntegrityError(ValueError): pass
+
+
+def assemble_raw(job, target):
+    manifest = job['raw_manifest']
+    total = manifest['bytes']
+    chunk = 32 * 1024**2
+    hashes = manifest['parts']
+    if (not manifest.get('complete_at') or not 50 * 1024**2 < total <= 4 * chunk
+            or len(hashes) != (total + chunk - 1) // chunk):
+        raise RawIntegrityError
+    digest = sha256()
+    with target.open('xb') as out:
+        for index, expected in enumerate(hashes):
+            part = storage(job, job['raw'] + '.part' + str(index))
+            if len(part) != min(chunk, total - index*chunk) or sha256(part).hexdigest() != expected:
+                raise RawIntegrityError
+            digest.update(part)
+            out.write(part)
+    if target.stat().st_size != total or digest.hexdigest() != manifest['sha256']:
+        raise RawIntegrityError
+    return total
 
 
 def process(job, folder):
@@ -94,8 +121,14 @@ def process(job, folder):
                 camera_raw = Path(raw).suffix in ('.arw','.dng')
                 progress('Reading RAW' if camera_raw else 'Reading full-size still')
                 legacy = result.suffix == '.jpg'
-                export = renderer.for_job(job) if renderer and not legacy else None
-                download_file(job['raw'], folder/raw, 'raw_download' if camera_raw else 'still_download')
+                export = None
+                if job.get('raw_manifest'):
+                    # The disposable renderer accepts single-object inputs only.
+                    with timed('raw_download') as event:
+                        event['bytes'] = assemble_raw(job, folder/raw)
+                else:
+                    export = renderer.for_job(job) if renderer and not legacy else None
+                    download_file(job['raw'], folder/raw, 'raw_download' if camera_raw else 'still_download')
                 if legacy:
                     image = develop(folder,raw,progress,job.get('direction'),legacy_jpeg=True)
                 elif job.get('direction') is None:
@@ -144,7 +177,10 @@ def process(job, folder):
     except Exception as error:
         if job['stage'] in ('selecting','developing'):
             try:
-                update("stage='failed',detail='Photo processing failed. Retry or cancel.'",True)
+                if isinstance(error, RawIntegrityError):
+                    update("stage='failed',detail='RAW verification failed. Retry cannot replace damaged parts. Verify the original on the card before Skip, then use Reprocess photos.'",True)
+                else:
+                    update("stage='failed',detail='Photo processing failed. Retry or cancel.'",True)
             except InterruptedError:
                 return 'cancelled'
         # Retry failed cleanup after lease expiry without losing the saved state.

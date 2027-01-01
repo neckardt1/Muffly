@@ -150,6 +150,77 @@ struct PhotoServiceTests {
         #expect(saved.stage == .saved)
     }
 
+    @Test func abandonedRawPartsRespectActiveTasksAndNeverRemoveOriginals() throws {
+        let files = FileManager.default
+        let folder = files.temporaryDirectory.appending(path: UUID().uuidString)
+        try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: folder) }
+        let active = UUID().uuidString, abandoned = UUID().uuidString, new = UUID().uuidString
+        for name in [active, abandoned, new, "original.arw"] {
+            try Data([1]).write(to: folder.appending(path: name))
+        }
+        RawParts.discardUnused([active, abandoned, "original.arw", "../" + new], active: [active], in: folder)
+        #expect(Set(try files.contentsOfDirectory(atPath: folder.path)) == [active, new, "original.arw"])
+        RawParts.discard(active, in: folder)
+        #expect(Set(try files.contentsOfDirectory(atPath: folder.path)) == [new, "original.arw"])
+    }
+
+    @Test func selectedRawResumesOnlyMissingPartsAndConfirmsTheSeal() async throws {
+        let file = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        try Data(repeating: 1, count: RawParts.chunk).write(to: file)
+        let writer = try FileHandle(forWritingTo: file)
+        try writer.seekToEnd()
+        try writer.write(contentsOf: Data(repeating: 2, count: 18 * 1024 * 1024 + 1))
+        try writer.close()
+
+        let path = child + "/raw/0.arw"
+        var calls = 0
+        let first = service(token: { _ in calls += 1; return "parts-\(calls)" })
+        do {
+            try await first.uploadRAW(file, path: path)
+            Issue.record("First response should have been lost")
+        } catch PhotoServiceError.http(503) {}
+        #expect(calls == 2)
+        let resumed = service(token: { _ in calls += 1; return "parts-\(calls)" })
+        try await resumed.uploadRAW(file, path: path)
+        #expect(calls == 5)
+        #expect(resumed.usage.rawUploaded == 18 * 1024 * 1024 + 1)
+        try await resumed.uploadRAW(file, path: path)
+        #expect(calls == 6)
+        for invalid in [child + "/raw/0.heic", child + "/raw/1.arw", path + ".part0",
+                        path.replacingOccurrences(of: owner, with: suggestion)] {
+            await #expect(throws: PhotoServiceError.self) { try await resumed.uploadRAW(file, path: invalid) }
+        }
+        #expect(calls == 6)
+        let legacy = service(token: { _ in "parts-legacy" })
+        do {
+            try await legacy.uploadRAW(file, path: path)
+            Issue.record("Missing multipart support must block this job")
+        } catch PhotoServiceError.rawPartsUnavailable {}
+        let mismatch = service(token: { _ in "parts-mismatch" })
+        do {
+            try await mismatch.uploadRAW(file, path: path)
+            Issue.record("Changed parts must not be uploaded")
+        } catch ImportFailure.worker(let reason) {
+            #expect(reason.contains("Verify the original") && reason.contains("Reprocess photos"))
+        }
+        let plan = try await RawParts.inspect(file, size: RawParts.singleLimit + 1)
+        let temp = try RawParts.temporaryFile()
+        defer { try? FileManager.default.removeItem(at: temp) }
+        try await plan.stage(1, from: file, to: temp)
+        #expect(temp.deletingLastPathComponent().path == RawParts.scratch.path)
+        #if os(iOS) && !targetEnvironment(simulator)
+        let attrs = try FileManager.default.attributesOfItem(atPath: temp.path)
+        #expect(attrs[.protectionKey] as? FileProtectionType == .completeUntilFirstUserAuthentication)
+        #endif
+        try Data([0]).write(to: file)
+        let scratch = file.appendingPathExtension("part")
+        await #expect(throws: PhotoServiceError.self) { try await plan.stage(0, from: file, to: scratch) }
+        #expect(!FileManager.default.fileExists(atPath: scratch.path))
+        await #expect(throws: PhotoServiceError.self) { _ = try await RawParts.inspect(file, size: RawParts.maximum + 1) }
+    }
+
     @Test func pauseCancelsOnlyTheReattachedTransferDuringPolling() async throws {
         let session = URLSession(configuration: .ephemeral)
         defer { session.invalidateAndCancel() }
@@ -258,6 +329,27 @@ private final class PhotoProtocol: URLProtocol {
               request.value(forHTTPHeaderField: "apikey") == PhotoProject.key,
               request.value(forHTTPHeaderField: "x-upsert") == nil else { return respond(403) }
         switch request.value(forHTTPHeaderField: "Authorization") {
+        case let token? where token.hasPrefix("Bearer parts-"):
+            guard request.httpMethod == "POST", !request.allowsCellularAccess else { return respond(403) }
+            if request.url?.path == "/rest/v1/rpc/photo_raw_parts" {
+                guard matches(["p_owner": owner, "p_job": keeper, "p_bytes": 52_428_801,
+                    "p_sha256": "ec0df2ce278739f82495c965616d21cc2983a65ba905b496be8020bcb48a31d3",
+                    "p_parts": ["e35460e26db59551591797d5d9f6c5dcc1177e7b9ad3947eaafe1fe7432e84ee",
+                                "f8367042101bb3968d1c0f411234530a099fdad0fbc0b909ee84b12ad358bafb"]])
+                else { return respond(422) }
+                switch token {
+                case "Bearer parts-legacy": return respond(404)
+                case "Bearer parts-mismatch": return respond(422)
+                case "Bearer parts-1": return respond(200, "[0,1]")
+                case "Bearer parts-3": return respond(200, "[1]")
+                case "Bearer parts-5", "Bearer parts-6": return respond(200, "[]")
+                default: return respond(422)
+                }
+            }
+            let raw = "/storage/v1/object/photos/\(child)/raw/0.arw"
+            if token == "Bearer parts-2", request.url?.path == raw + ".part0" { return respond(503) }
+            if token == "Bearer parts-4", request.url?.path == raw + ".part1" { return respond(200) }
+            return respond(422)
         case "Bearer expired": return respond(401)
         case "Bearer duplicate": return respond(400, #"{"statusCode":"409","message":"private"}"#)
         case "Bearer redirect":
