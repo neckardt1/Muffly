@@ -72,6 +72,9 @@ struct PreviewUpload: Sendable {
     let url: URL
 }
 
+// Only the handoff guard can prove that no request left this process.
+struct RetryCancelledBeforeSend: Error {}
+
 @MainActor
 protocol PhotoService: AnyObject {
     var userID: UUID { get }
@@ -87,6 +90,7 @@ protocol PhotoService: AnyObject {
     func keep(job: UUID, pick: Int) async throws -> PhotoStatus
     func status(job: UUID) async throws -> PhotoStatus
     func action(job: UUID, action: PhotoAction) async throws -> PhotoStatus
+    func retry(job: UUID, beforeSend: @escaping @MainActor () async throws -> Void) async throws -> PhotoStatus
     func uploadPreview(_ data: Data, job: UUID, index: Int) async throws
     func uploadPreviews(_ files: [PreviewUpload], uploaded: @escaping @MainActor () -> Void,
                         queued: @escaping @MainActor () -> Void) async throws
@@ -95,6 +99,10 @@ protocol PhotoService: AnyObject {
 }
 
 extension PhotoService {
+    func retry(job: UUID, beforeSend: @escaping @MainActor () async throws -> Void) async throws -> PhotoStatus {
+        try await beforeSend()
+        return try await action(job: job, action: .retry)
+    }
     var usage: PhotoTransferUsage { PhotoTransferUsage() }
     var onUsage: (@MainActor () -> Void)? { get { nil } set {} }
     func resumeTransfers() async throws {}
@@ -363,11 +371,16 @@ final class SupabasePhotoService: PhotoService {
         try await rpc("action", job: job, parameters: ["p_action": action.rawValue])
     }
 
-    private func rpc(_ name: String, job: UUID, parameters: [String: Any] = [:]) async throws -> PhotoStatus {
+    func retry(job: UUID, beforeSend: @escaping @MainActor () async throws -> Void) async throws -> PhotoStatus {
+        try await rpc("action", job: job, parameters: ["p_action": PhotoAction.retry.rawValue], beforeSend: beforeSend)
+    }
+
+    private func rpc(_ name: String, job: UUID, parameters: [String: Any] = [:],
+                     beforeSend: (@MainActor () async throws -> Void)? = nil) async throws -> PhotoStatus {
         var body = parameters
         body["p_job"] = job.uuidString.lowercased()
         let data = try await send("rest/v1/rpc/photo_\(name)", type: "application/json",
-                                  body: JSONSerialization.data(withJSONObject: body))
+                                  body: JSONSerialization.data(withJSONObject: body), beforeSend: beforeSend)
         guard let status = try? JSONDecoder().decode(PhotoStatus.self, from: data) else {
             throw PhotoServiceError.invalidResponse
         }
@@ -393,9 +406,9 @@ final class SupabasePhotoService: PhotoService {
                 let size = try file.url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
                 let path = try previewPath(file.job, file.index, size: size)
                 group.addTask { @MainActor [self] in
-                    try await send(path, type: "image/jpeg", upload: file.url) {
+                    try await send(path, type: "image/jpeg", upload: file.url, queued: {
                         if remaining.remove(file.url) != nil && remaining.isEmpty { queued() }
-                    }
+                    })
                     uploaded()
                 }
             }
@@ -488,17 +501,19 @@ final class SupabasePhotoService: PhotoService {
     @discardableResult
     private func send(_ path: String, type: String? = nil, body: Data? = nil,
                       upload: URL? = nil, download: URL? = nil, video: UUID? = nil,
+                      beforeSend: (@MainActor () async throws -> Void)? = nil,
                       queued: @MainActor () -> Void = {}) async throws -> Data {
         if let part = PhotoTrace.current?.partRequest(path, upload: upload) {
             return try await part.run {
                 try await perform(path, type, body, upload, download, video, queued)
             }
         }
-        return try await perform(path, type, body, upload, download, video, queued)
+        return try await perform(path, type, body, upload, download, video, queued, beforeSend)
     }
 
     private func perform(_ path: String, _ type: String?, _ body: Data?, _ upload: URL?, _ download: URL?,
-                         _ video: UUID?, _ queued: @MainActor () -> Void) async throws -> Data {
+                         _ video: UUID?, _ queued: @MainActor () -> Void,
+                         _ beforeSend: (@MainActor () async throws -> Void)? = nil) async throws -> Data {
         var request = URLRequest(url: PhotoProject.url.appending(path: path), cachePolicy: .reloadIgnoringLocalCacheData)
         request.httpMethod = download == nil ? "POST" : "GET"
         request.setValue(PhotoProject.key, forHTTPHeaderField: "apikey")
@@ -540,6 +555,11 @@ final class SupabasePhotoService: PhotoService {
                     usage.downloaded += Int64((try? temporary.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
                 }
             } else {
+                if !refresh, let beforeSend {
+                    try await beforeSend()
+                    do { try Task.checkCancellation() }
+                    catch { throw RetryCancelledBeforeSend() }
+                }
                 (data, response) = try await session.data(for: request, delegate: PhotoRedirectBlocker.shared)
                 if type == "image/jpeg" { countUpload(Int64(body?.count ?? 0), path: path) }
             }

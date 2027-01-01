@@ -77,6 +77,16 @@ struct PhotoJobIssue: Codable, Sendable {
     let message: String
     var needsAccess: Bool { kind == .photos || kind == .foreground }
 
+    // Existing manifests and the worker both report these as processing errors.
+    var damagedParts: Bool {
+        message.hasPrefix("RAW parts differ.") || message.hasPrefix("RAW verification failed.")
+    }
+
+    var canRetryTogether: Bool {
+        kind == .processing && !damagedParts && !message.hasPrefix("Missing local save receipt.") &&
+            message != PhotoServiceError.invalidRAW.localizedDescription
+    }
+
     static let interruptedSave = Self(kind: .interrupted, message:
         "A save was interrupted. Check Photos first. Retry only if the photo is missing.")
 }
@@ -86,6 +96,8 @@ struct PhotoIssue: Identifiable, Sendable {
     let name: String
     let shots: Int
     let issue: PhotoJobIssue
+    let retryGroup: UUID
+    let canRetryTogether: Bool
 }
 
 /// One set of jobs per account, spanning overlapping card copies and all their retries.
@@ -171,6 +183,14 @@ struct PhotoJob: Codable, Sendable {
     var batch: UUID?
     var part: PhotoBatchPart?
     var issue: PhotoJobIssue?
+    // Only pending authorizes a send. Dispatching requires reconciliation
+    // through status after interruption. Older manifests decode this as nil.
+    enum RetryIntent: String, Codable, Sendable { case pending, dispatching }
+    var retryIntent: RetryIntent?
+    var retryGroup: UUID { batch ?? selection?.parent ?? id }
+    var canRetryTogether: Bool {
+        issue?.canRetryTogether == true && copying != true && !saved && verified != true
+    }
     // New ranked children elect one automatic keeper after the burst's
     // finished-edit judgments are available. Old manifests remain independent.
     var directed: Bool?
@@ -600,11 +620,44 @@ actor ImportHistory {
         try store(job)
     }
 
+    // Recheck the displayed snapshot in this owner's database. Repeated taps
+    // cannot claim a job that was reopened, skipped or moved to a save check.
+    func queueRetries(group: UUID, ids: Set<UUID>, occurred: Date = Date()) throws -> Set<UUID> {
+        var queued = [PhotoJob]()
+        try transaction {
+            for var job in try pending() where ids.contains(job.id) && job.retryGroup == group && job.canRetryTogether {
+                job.issue = nil
+                job.retryIntent = .pending
+                try store(job)
+                queued.append(job)
+            }
+        }
+        for job in queued {
+            let local = !job.started && job.selection == nil
+            let attempt = diagnose(job.id, job.batch, .retry, .tap, local: local, occurred: occurred)
+            diagnose(job.id, job.batch, .retry, .processing, local: local, attempt: attempt, occurred: occurred)
+        }
+        return Set(queued.map(\.id))
+    }
+
+    // Called at the transport boundary, after network, auth and diagnostics.
+    func transitionRetry(_ id: UUID, to next: PhotoJob.RetryIntent) throws {
+        try transaction {
+            guard var job = try jobs("SELECT manifest FROM pending WHERE id=?", [id.uuidString.lowercased()]).first,
+                  job.retryIntent == (next == .dispatching ? .pending : .dispatching),
+                  job.issue == nil else { throw HistoryError() }
+            if next == .dispatching { try Task.checkCancellation() }
+            job.retryIntent = next
+            try store(job)
+        }
+    }
+
     func issues() throws -> [PhotoIssue] {
         try pending().compactMap { job in
             guard let issue = job.issue else { return nil }
             return PhotoIssue(id: job.id, name: job.shots.first?.original.name ?? "Photo",
-                              shots: job.shots.count, issue: issue)
+                              shots: job.shots.count, issue: issue, retryGroup: job.retryGroup,
+                              canRetryTogether: job.canRetryTogether)
         }
     }
 

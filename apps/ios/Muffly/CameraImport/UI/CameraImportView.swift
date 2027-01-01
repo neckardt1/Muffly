@@ -500,7 +500,7 @@ struct CameraImportView: View {
 
     private var issues: some View {
         let permission = model.issues.filter { $0.issue.needsAccess }
-        let failed = model.issues.filter { !$0.issue.needsAccess }
+        let failed = Dictionary(grouping: model.issues.filter { !$0.issue.needsAccess }, by: \.retryGroup)
         return VStack(alignment: .leading, spacing: 12) {
             if !permission.isEmpty {
                 Text("\(permission.count) approved \(permission.count == 1 ? "edit" : "edits") awaiting Photos")
@@ -517,15 +517,29 @@ struct CameraImportView: View {
                         .disabled(model.stopped)
                 }
             }
-            if !failed.isEmpty {
-                if !permission.isEmpty { Divider() }
-                Text("\(failed.count) \(failed.count == 1 ? "item needs" : "items need") attention").font(.headline)
-                if failed.count > 3 {
+            ForEach(failed.keys.sorted(), id: \.self) { group in
+                let items = failed[group] ?? []
+                let count = items.count(where: \.canRetryTogether)
+                if !permission.isEmpty || failed.count > 1 { Divider() }
+                HStack {
+                    Text("\(items.count) \(items.count == 1 ? "item needs" : "items need") attention").font(.headline)
+                    Spacer()
+                    if count > 1 {
+                        Button("Retry all (\(count))") { model.retryAll(in: group) }
+                            .font(.subheadline.bold())
+                            .buttonStyle(.bordered)
+                            .disabled(model.retriesDisabled)
+                    }
+                }
+                if failed.count > 1, items.count > 3, let first = items.first {
+                    Text("Includes " + first.name).font(.caption).foregroundStyle(.secondary)
+                }
+                if items.count > 3 {
                     DisclosureGroup("Show failed items") {
-                        ForEach(failed) { issue in issueRow(issue) }
+                        ForEach(items) { issue in issueRow(issue) }
                     }
                 } else {
-                    ForEach(failed) { issue in issueRow(issue) }
+                    ForEach(items) { issue in issueRow(issue) }
                 }
             }
             if !permission.isEmpty {
@@ -546,16 +560,16 @@ struct CameraImportView: View {
             }
             if issue.issue.kind == .interrupted {
                 Button("Already in Photos") { Task { await model.verifyAutomaticSave(issue) } }
-                    .disabled(model.stopped || model.isStopping)
+                    .disabled(model.retriesDisabled)
             }
             HStack {
-                if !issue.issue.needsAccess {
+                if !issue.issue.needsAccess && !issue.issue.damagedParts {
                     Button("Retry") { model.resolveIssue(issue, recovery: .retry) }
-                        .disabled(model.stopped || model.isStopping)
+                        .disabled(model.retriesDisabled)
                 }
                 Spacer()
                 Button("Skip", role: .destructive) { skipIssue = issue }
-                    .disabled(model.stopped || model.isStopping)
+                    .disabled(model.retriesDisabled)
             }.font(.subheadline.bold())
         }
     }

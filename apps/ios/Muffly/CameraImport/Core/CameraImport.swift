@@ -356,7 +356,10 @@ final class CameraImport {
             try await stage(jobs, releaseDuringCopy: copyOnly)
             try Task.checkCancellation()
             for i in jobs.indices {
-                if let issue = stageIssues[jobs[i].id] { jobs[i].issue = issue }
+                if let issue = stageIssues[jobs[i].id] {
+                    jobs[i].issue = issue
+                    jobs[i].retryIntent = nil
+                }
                 if missingCards.contains(jobs[i].id) { jobs[i].copying = true }
             }
             self.source?.disconnect()
@@ -552,7 +555,7 @@ final class CameraImport {
                        rawPool: TransferPool, previews: TransferPool, downloads: TransferPool) async throws {
         var jobs = Array(input.reversed())
         var initial = statuses
-        var choice = recovery
+        var choice = input.isEmpty ? nil : recovery
         var submitted = [PhotoJob]()
         var submitting = true
         var retries: [(job: PhotoJob, due: ContinuousClock.Instant, raw: Bool)] = []
@@ -568,6 +571,7 @@ final class CameraImport {
                     if recoverJobFailures, let issue = jobIssue(error) {
                         var job = result.work.job
                         job.issue = issue
+                        job.retryIntent = nil
                         try await history.store(job)
                         state.failed += job.shots.count
                         if job.selection == nil { state.burstsDone += 1 } else { state.editsDone += 1 }
@@ -610,7 +614,8 @@ final class CameraImport {
                 publish()
             }
 
-            if addedWork {
+            // Do not insert new work ahead of an explicit Retry or Skip.
+            if addedWork && choice == nil {
                 addedWork = false
                 let known = Set((jobs + submitted).map(\.id))
                     .union(rawPool.ids).union(previews.ids).union(downloads.ids).union(retries.map { $0.job.id })
@@ -686,6 +691,7 @@ final class CameraImport {
                     status = nil
                     if recoverJobFailures, let issue = jobIssue(error) {
                         job.issue = issue
+                        job.retryIntent = nil
                         try await history.store(job)
                         state.failed += job.shots.count
                         outcome = .blocked
@@ -935,7 +941,7 @@ final class CameraImport {
                          initial: PhotoStatus?, submitting: Bool) async throws -> Outcome {
         // A batch on Dot's desk needs only one status check per interval.
         // Another card must still be able to transfer, edit and finish.
-        if recovery == nil, let batch = job.batch, let due = handoffs[batch], due > .now {
+        if recovery == nil, job.retryIntent == nil, let batch = job.batch, let due = handoffs[batch], due > .now {
             return .submitted
         }
         announce(.checking, job.selection == nil ? nil : job.shots.first?.original, detail: job.selection?.label)
@@ -946,6 +952,10 @@ final class CameraImport {
         var status: PhotoStatus
         if let initial { status = initial }
         else { status = try await open(&job) }
+        // Only a pending intent can retry. A dispatch interrupted before a
+        // response follows ordinary status handling, including visible failure.
+        if job.retryIntent == .pending, recovery == nil { recovery = .retry }
+        if job.retryIntent == .dispatching { job.retryIntent = nil }
         if recovery?.discards == true, !job.delivered {
             // Ranking may have finished while the phone was offline. That parent is already terminal.
             if status.stage == .ranked && job.part == nil {
@@ -954,10 +964,35 @@ final class CameraImport {
             }
             status = try await service.action(job: job.id, action: .cancelled)
         } else if recovery == .retry, status.stage == .failed {
+            if let detail = status.detail, PhotoJobIssue(kind: .processing, message: detail).damagedParts {
+                throw ImportFailure.worker(detail)
+            }
+            recovery = nil
             let retry = PhotoTrace(history, job, .retry)
-            await retry.log(.workerRetry)
-            status = try await retry.run { try await service.action(job: job.id, action: .retry) }
+            await retry.log(.workerRetry) // Intent only. The request result records acceptance or failure.
+            let id = job.id
+            let pending = job.retryIntent == .pending
+            var dispatched = false
+            defer { if dispatched { job.retryIntent = nil } }
+            do {
+                status = try await retry.run {
+                    try await service.retry(job: id) { [history] in
+                        try Task.checkCancellation()
+                        if pending { try await history.transitionRetry(id, to: .dispatching) }
+                        dispatched = true
+                    }
+                }
+            } catch is RetryCancelledBeforeSend {
+                if pending { try await history.transitionRetry(id, to: .pending) }
+                throw CancellationError()
+            } catch let PhotoServiceError.http(code) where [400, 404, 422].contains(code) {
+                throw ImportFailure.worker(PhotoServiceError.http(code).localizedDescription)
+            }
         } else if recovery == .retry {
+            if job.retryIntent == .pending {
+                job.retryIntent = nil
+                try await history.store(job)
+            }
             await PhotoTrace(history, job, .retry).log(.localRetry)
         }
         recovery = nil
