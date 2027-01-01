@@ -1190,3 +1190,8 @@ test("GPU leases are owner-bound, prepaid and cleaned up across retries, cancell
   execFileSync("python3",["-B","-c", "import runpy;runpy.run_path('../tests/photo-gpu.py')"],
     {cwd:new URL("../photos/",import.meta.url)});
 });
+
+test("HEIC worker reports fixed export failure codes without exposing subprocess data",()=>{
+  execFileSync("python3",["-B","-c", "import runpy;runpy.run_path('../tests/photo-export.py')"],
+    {cwd:new URL("../photos/",import.meta.url)});
+});
