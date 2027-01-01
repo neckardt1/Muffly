@@ -196,6 +196,20 @@ struct PrototypeLab: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    NavigationLink {
+                        ObservationTrial()
+                    } label: {
+                        HStack(spacing: 14) {
+                            Image(systemName: "waveform.path.ecg").font(.title2).foregroundStyle(Color(uiColor: .systemTeal))
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Dose journal").font(.headline)
+                                Text("Fictional check-ins · Resets on exit").font(.subheadline).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                        }.padding().background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 20))
+                    }.buttonStyle(.plain).accessibilityLabel("Dose journal")
+                    .disabled(voices.values.contains { $0.phase != .idle })
                     VStack(alignment: .leading, spacing: 7) {
                         Text("Photo review").font(.largeTitle.bold())
                         Text(
