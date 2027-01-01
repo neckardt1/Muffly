@@ -24,6 +24,7 @@ struct CameraImportView: View {
     @State private var skipIssue: PhotoIssue?
     @State private var setupPresented = false
     @State private var reviewPresented = false
+    @State private var selectionPresented = false
     @State private var activityPresented = false
     @State private var folderPresented = false
     @State private var phonePresented = false
@@ -47,7 +48,7 @@ struct CameraImportView: View {
     private var sample: Bool { model.input == .sample }
     private var photosBlocked: Bool { photos == .denied || photos == .restricted }
     private var presenting: Bool {
-        accountPresented || cancelPresented || setupPresented || reviewPresented || reprocessPresented ||
+        accountPresented || cancelPresented || setupPresented || reviewPresented || selectionPresented || reprocessPresented ||
             activityPresented || folderPresented || phonePresented || videosPresented || folderError != nil || skipIssue != nil || cameraDetails
     }
 
@@ -83,6 +84,16 @@ struct CameraImportView: View {
                         if !model.issues.isEmpty { issues }
                     }
                     if let error = model.reviewError { notice(error) }
+                    if !sample && model.signedIn && !model.selectionBatches.isEmpty {
+                        let ready = model.selectionBatches.contains { $0.protected && !$0.locked }
+                        Button { selectionPresented = true } label: {
+                            Label(ready ? "Review and lock picks" : "Camera selections", systemImage: "checklist")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.large)
+                        .accessibilityIdentifier("camera.selection")
+                    }
                     if let first = model.suggestions.first {
                         Button { reviewPresented = true } label: {
                             HStack(spacing: 12) {
@@ -153,6 +164,7 @@ struct CameraImportView: View {
         .onChange(of: presenting, initial: true) { model.presentingUI = presenting }
         .sheet(isPresented: $accountPresented) { PhotoAccountView(account: model.account, photoContext: true) }
         .sheet(isPresented: $reviewPresented) { SuggestionReview(model: model).tint(accent) }
+        .sheet(isPresented: $selectionPresented) { CameraSelectionView(model: model).tint(accent) }
         .sheet(isPresented: $phonePresented) {
             if let owner = model.account.userID { PhonePicker(model: model, owner: owner, presented: $phonePresented).id(owner) }
         }
@@ -168,6 +180,7 @@ struct CameraImportView: View {
             cancelPresented = false
             skipIssue = nil
             reviewPresented = false
+            selectionPresented = false
             phonePresented = false
             reprocessPresented = false
             videosPresented = false
@@ -263,7 +276,13 @@ struct CameraImportView: View {
                 Button("Reprocess photos", systemImage: "arrow.clockwise") { reprocessPresented = true }
             }.buttonStyle(.bordered)
             BatchNoteField(text: Binding(get: { model.nextFocus }, set: model.setNextFocus))
-            DisclosureGroup(model.savePolicy.summary) {
+            DisclosureGroup(model.requireCameraSelection ? "Camera · Final selection required" : model.savePolicy.summary) {
+                Toggle("Lock camera picks before saving", isOn: Binding(
+                    get: { model.requireCameraSelection }, set: model.setRequireCameraSelection))
+                    .accessibilityIdentifier("camera.requireSelection")
+                Text("New camera imports wait for your choices. Reprocessing and iPhone photos use their own save settings.")
+                    .font(.caption).foregroundStyle(.secondary)
+                if model.requireCameraSelection { Text("Other imports").font(.subheadline.bold()) }
                 SavePolicyControls(policy: Binding(get: { model.savePolicy }, set: model.setSavePolicy))
                     .padding(.top, 8)
             }
@@ -286,7 +305,7 @@ struct CameraImportView: View {
                     Text("Sign in to copy camera originals, process your picks and review the finished edits.")
                 } else {
                     if model.showsImportCompletion {
-                        Text("Import complete").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                        Text(model.latestSelection?.locked == false ? "Review final selection" : "Import complete").font(.title2.bold()).accessibilityAddTraits(.isHeader)
                         results
                     }
                     if let error = model.copyError { notice(error) }
@@ -631,6 +650,10 @@ struct CameraImportView: View {
     private var resultHint: String {
         if !model.issues.isEmpty { return "Available edits are finished. Retry or skip the remaining issues below." }
         if state.total == 0, state.rawFiles == 0 { return "Choose a folder with ARW or DNG originals. JPEGs work as companions." }
+        if let batch = model.latestSelection {
+            return batch.locked ? "See Camera selections for individual decisions and save receipts." :
+                "Choose which edits to save and review originals without edits. All originals stay in Muffly."
+        }
         if state.skipped > 0 { return "Canceled shots stay on the camera." }
         if state.total == 0 { return "No new originals on this card." }
         if state.picked == 0 && state.suggestionsAdded > 0 {

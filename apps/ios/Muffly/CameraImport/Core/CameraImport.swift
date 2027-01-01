@@ -167,6 +167,7 @@ final class CameraImport {
     var copiedWork: (() -> Void)?
     var readerIsCurrent: (() -> Bool)?
     var savePolicy: (() -> PhotoSavePolicy)?
+    var requireSelection = false
     var takeFocusNote: (() -> String?)?
     var restoreFocusNote: (() -> Void)?
     #if DEBUG || MUFFLY_EVIDENCE_CANARY
@@ -358,7 +359,8 @@ final class CameraImport {
                 catch { await scan.log(.failure(error)); throw error }
                 // Reconnected parts keep their own original import. Only new shots
                 // from this scan join the new editorial batch.
-                let cutoff = (savePolicy?() ?? (reprocess == nil ? PhotoSavePolicy() : .reviewFirst)).cutoff
+                let protect = requireSelection && reprocess == nil && !files.jobs.isEmpty
+                let cutoff = protect ? 0 : (savePolicy?() ?? (reprocess == nil ? PhotoSavePolicy() : .reviewFirst)).cutoff
                 let firstNew = jobs.count - files.jobs.count
                 let note = files.jobs.isEmpty ? nil : takeFocusNote?()
                 for i in jobs.indices {
@@ -369,7 +371,7 @@ final class CameraImport {
                                                      autoSaveTenths: cutoff, focusNote: note)
                     }
                 }
-                do { try await history.enqueue(jobs, source: catalog.name) }
+                do { try await history.enqueue(jobs, source: catalog.name, reviewBatch: protect ? batch : nil) }
                 catch {
                     await scan.log(.storage)
                     if note != nil { restoreFocusNote?() }
@@ -792,7 +794,11 @@ final class CameraImport {
                 if job.selection == nil { state.burstsDone += 1 } else { state.editsDone += 1 }
                 state.reviewed += job.shots.count
             }
-            try? FileManager.default.removeItem(at: directory)
+            // Some RAWs have no embedded thumbnail. Keep the existing
+            // card previews for reviewing omitted frames in armed imports.
+            if (try? await history.requiresSelection(job.batch)) == false {
+                try? FileManager.default.removeItem(at: directory)
+            }
             await refreshReview?()
             choice = nil
         }
@@ -969,7 +975,8 @@ final class CameraImport {
         switch error {
         case is PhotoLibrary.AccessDenied: kind = .photos
         case is PhotoLibrary.NeedsForeground: kind = .foreground
-        case is InboxError, ImportFailure.worker, ImportFailure.photoSave, PhotoServiceError.invalidRAW,
+        case is InboxError, CameraSelection.Failure.unexpectedResult,
+             ImportFailure.worker, ImportFailure.photoSave, PhotoServiceError.invalidRAW,
              PhotoServiceError.rawPartsUnavailable, PhotoServiceError.invalidPreview,
              PhotoServiceError.http(413), is PhotoProcessor.ProcessingError:
             kind = .processing
@@ -1243,6 +1250,9 @@ final class CameraImport {
                     try await history.record(job.ids)
                     return .finished
                 }
+                if try await history.requiresSelection(job.batch), status.directed != true || status.shortlist != true {
+                    throw CameraSelection.Failure.unexpectedResult
+                }
                 let children = try await history.rank(job, choices: choices, shortlist: status.shortlist == true,
                                                       singleAutoPerBurst: recoverJobFailures, directed: status.directed == true)
                 state.suggestionsAdded += choices.count - children.count
@@ -1290,6 +1300,14 @@ final class CameraImport {
                 guard edition >= 0, let index, let picked, let result = status.result,
                       let format = PhotoResultFormat.allCases.first(where: { result == prefix + name + "." + $0.rawValue })
                 else { throw PhotoServiceError.invalidResponse }
+                // Armed imports can acknowledge only availability here,
+                // including on a replay of an already offered result.
+                if try await history.requiresSelection(job.batch) {
+                    guard job.directed == true, status.directed == true, !job.saved, job.verified != true,
+                          status.verdict?.decision == .review,
+                          !job.delivered || (job.resultFormat == format && job.resultEdition == edition &&
+                            job.selection?.verdict?.decision == .review) else { throw CameraSelection.Failure.unexpectedResult }
+                }
                 job.resultFormat = format
                 if !job.delivered {
                     job.resultEdition = edition
@@ -1308,7 +1326,7 @@ final class CameraImport {
                         job.originalCopy = unchanged
                     }
                     if recoverJobFailures && job.originalCopy != true {
-                        let cached = history.deliveryURL(job.id, format: format)
+                        let cached = history.deliveryURL(job.id, format: format, edition: edition)
                         if !FileManager.default.fileExists(atPath: cached.path) {
                             announce(.downloading, picked.original)
                             return .transfer(TransferWork(job: job, kind: .edit(cached, result)))
@@ -1320,7 +1338,7 @@ final class CameraImport {
                         // review-only edits are available immediately and never
                         // compete with the automatic winner.
                         if job.candidate != judged {
-                            let file = history.deliveryURL(job.id, format: format)
+                            let file = history.deliveryURL(job.id, format: format, edition: edition)
                             do { try await PhotoTrace(history, job, .cache).run { try await processor.validateResult(file) } }
                             catch PhotoProcessor.ProcessingError.invalidResult {
                                 try? FileManager.default.removeItem(at: file)
@@ -1341,7 +1359,7 @@ final class CameraImport {
                     }
                     job = try await receive(result, index: index, job: job, verdict: verdict)
                 } else if destination != nil, (try? await history.missingWinnerPreview(for: job)) == true,
-                          let thumbnail = try? await processor.preview(history.deliveryURL(job.id, format: format)) {
+                          let thumbnail = try? await processor.preview(history.deliveryURL(job.id, format: format, edition: edition)) {
                     // A crash after the Photos receipt but before the thumbnail
                     // write can recover the comparison without another save.
                     try? await history.cacheSavedWinner(job, preview: thumbnail)
@@ -1373,7 +1391,10 @@ final class CameraImport {
                     // A remote terminal flag alone does not prove a local Photos write.
                     throw ImportFailure.photoSave("Missing local save receipt. Check Photos and keep the originals.")
                 }
-                if status.stage == .rejected { announce(.rejected) }
+                if status.stage == .rejected {
+                    try await history.markUnedited(job)
+                    announce(.rejected)
+                }
                 try await history.record(job.ids)
                 return .finished
             case .failed:
@@ -1408,7 +1429,7 @@ final class CameraImport {
         let format = job.resultFormat ?? .jpeg
         let downloaded = scratch.appendingPathComponent("Muffly." + format.rawValue)
         let file = shot.original
-        let durable = recoverJobFailures ? history.deliveryURL(job.id, format: format) : nil
+        let durable = recoverJobFailures ? history.deliveryURL(job.id, format: format, edition: job.resultEdition ?? 0) : nil
         let output: URL
         if job.originalCopy == true {
             guard file.isPhoneStill, let supplied = await history.staged(job, 0) else {

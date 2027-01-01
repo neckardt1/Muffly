@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import Testing
 @testable import Muffly
 
@@ -1200,9 +1201,7 @@ struct ImportTests {
         #expect(try await !db.takeReviewAlert())
     }
 
-    @Test func cameraSelectionCoversOmissionsRestartPartialSaveAndRenamedReplug() async throws {
-        defer { clean() }
-        let db = try history()
+    private func selectionCard() throws -> Card {
         let card = Card()
         card.files = []
         for i in 0..<3 {
@@ -1227,6 +1226,365 @@ struct ImportTests {
             return PhotoStatus(stage: .ready, pick: 0, result: "\(service.userID)/\(id)/result-2.jpg".lowercased(),
                                verdict: EditVerdict(decision: .review, score: 8), directed: true, edition: 2)
         }
+        return card
+    }
+
+    // Transaction failure is injected only into a disposable test database.
+    private func syntheticSQL(_ sql: String) throws {
+        let folder = root.appendingPathComponent(service.userID.uuidString.lowercased())
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        var db: OpaquePointer?
+        try #require(sqlite3_open(folder.appendingPathComponent("imports.sqlite").path, &db) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        try #require(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+    }
+
+    @Test func finalSelectionUpgradesAtomicallySurvivesRestartAndNeedsActualReceipts() async throws {
+        defer { service.onStatus = nil; clean() }
+        let old = "usb|fixture|DCIM|old.ARW|123|1"
+        try syntheticSQL("CREATE TABLE seen (id TEXT PRIMARY KEY); INSERT INTO seen VALUES ('\(old)');")
+        let db = try history()
+        #expect(try await db.processed() == [old])
+        let card = try selectionCard()
+        let capture = try importer()
+        capture.requireSelection = true
+        _ = try await capture.run(source: card, copyOnly: true) { _ in }
+        let batch = try #require(try await db.selectionBatches().first)
+        #expect(batch.protected && !batch.locked)
+        #expect(try await db.pending().first?.part?.autoSaveTenths == 0)
+        #expect(try await db.cameraReview(batch.id).items.allSatisfy { !$0.canChoose })
+        let first = service.choices[0].job, second = service.choices[1].job
+        await #expect(throws: CameraSelection.Failure.self) {
+            try await db.request(first, choice: .keep, batch: batch.id)
+        }
+        service.decisions[first] = .keep
+        _ = try await importer().run(source: nil) { _ in }
+        #expect(library.saved.isEmpty && service.receipts.isEmpty)
+        #expect(try await db.suggestions().isEmpty)
+        #expect(try await !db.receiveRemoteChoice(second, choice: .dismiss))
+        let current = try await db.cameraReview(batch.id)
+        try #require(current.items.map(\.state) == [.choose, .choose, .originalOnly])
+        let a = current.items[0], b = current.items[1], c = current.items[2]
+        #expect(throws: CameraSelection.Failure.self) { try current.proposal([a.id: .save, b.id: .save]) }
+        #expect(throws: CameraSelection.Failure.self) { try current.proposal([a.id: .save, b.id: .save, c.id: .save]) }
+        let proposal = try current.proposal([a.id: .save, b.id: .save, c.id: .reject])
+        let conflict = try current.proposal([a.id: .reject, b.id: .save, c.id: .reject])
+        let wrong = try ImportHistory(root: root, owner: UUID())
+        await #expect(throws: CameraSelection.Failure.self) { try await wrong.lockSelection(proposal) }
+        let invalid = CameraSelection(owner: service.userID, batch: batch.id, entries: proposal.entries.reversed())
+        await #expect(throws: CameraSelection.Failure.self) { try await db.lockSelection(invalid) }
+        let edit = try #require(a.editURL)
+        let bytes = try Data(contentsOf: edit)
+        try Data(repeating: 3, count: bytes.count).write(to: edit)
+        await #expect(throws: CameraSelection.Failure.self) { try await db.lockSelection(proposal) }
+        try bytes.write(to: edit)
+        try syntheticSQL("""
+            CREATE TRIGGER stop_second BEFORE INSERT ON review_choices
+            WHEN NEW.id='\(second.uuidString.lowercased())' BEGIN SELECT RAISE(ABORT,'synthetic crash'); END;
+            """)
+        await #expect(throws: ImportHistory.HistoryError.self) { try await db.lockSelection(proposal) }
+        let restarted = try history()
+        #expect(try await restarted.selection(batch.id) == nil)
+        #expect(try await restarted.pendingReviews().isEmpty)
+        #expect(try await restarted.cameraReview(batch.id).items.allSatisfy { $0.choice == nil })
+        try syntheticSQL("DROP TRIGGER stop_second")
+        try await restarted.lockSelection(proposal)
+        try await history().lockSelection(proposal)
+        #expect(try await db.pendingReviews().map(\.id) == [first, second])
+        await #expect(throws: CameraSelection.Failure.self) { try await db.lockSelection(conflict) }
+        #expect(try await db.selection(batch.id) == proposal)
+        #expect(try await wrong.selection(batch.id) == nil)
+        #expect(library.saved.isEmpty)
+        let after = try await db.cameraReview(batch.id)
+        #expect(after.items.map(\.state) == [.waiting, .waiting, .rejected])
+        // A different cached file after locking cannot be exported.
+        try Data(repeating: 4, count: bytes.count).write(to: edit)
+        let stale = root.appendingPathComponent(edit.lastPathComponent)
+        await #expect(throws: CameraSelection.Failure.self) { try await db.markWriting(first, writing: true, snapshot: stale) }
+        try bytes.write(to: edit)
+
+        service.offline = true
+        library.onSave = { url in
+            guard url.lastPathComponent == edit.lastPathComponent else { throw SaveError.denied }
+            #expect(url != edit)
+            // The application cache may change while PhotoKit is reading.
+            try Data(repeating: 8, count: bytes.count).write(to: edit)
+            let intact = try Data(contentsOf: url) == bytes
+            #expect(intact)
+        }
+        let resume = ImportModel(service: service, library: library, root: root)
+        defer { resume.stop() }
+        await resume.resumeSaved()
+        #expect(library.saved.count == 1 && library.saved.first?.lastPathComponent == edit.lastPathComponent)
+        #expect(try await db.cameraReview(batch.id).items.map(\.state) == [.saved, .waiting, .rejected])
+        #expect(try await db.reviewRequest(first)?.synced == false)
+        let interrupted = root.appendingPathComponent(try #require(b.editURL).lastPathComponent)
+        try await db.markWriting(second, writing: true, snapshot: interrupted)
+        let cold = ImportModel(service: service, library: library, root: root)
+        defer { cold.stop() }
+        library.onSave = nil
+        await cold.resumeSaved()
+        #expect(try await db.cameraReview(batch.id).items.map(\.state) == [.saved, .checkPhotos, .rejected])
+        let waiting = try #require(cold.suggestions.first { $0.id == second })
+        await cold.verifyInterruptedKeep(waiting)
+        service.offline = false
+        await cold.resumeSaved()
+        try await until { !cold.reviewsPending }
+        try await history().lockSelection(proposal)
+        let final = try await history().cameraReview(batch.id)
+        #expect(final.items.map(\.state) == [.saved, .manualCheck, .rejected])
+        #expect(final.items[0].frame.exported != nil && final.items[1].frame.exported == nil)
+        #expect(!service.receipts.contains(second))
+        #expect(try await db.reviewRequest(second)?.manualHold == true)
+        let heldEdit = try #require(final.items[1].editURL)
+        #expect(FileManager.default.fileExists(atPath: heldEdit.path))
+        #expect(library.saved.count == 1 && service.dismissals.isEmpty)
+        #expect(final.items.allSatisfy { $0.frame.local != nil })
+        #expect(try await db.processed().contains(old))
+    }
+
+    @Test func finalSelectionDeclinedChildrenStillNeedDecisionsAndNeverSendDismissals() async throws {
+        defer { service.onStatus = nil; clean() }
+        let db = try history()
+        let card = try selectionCard()
+        let capture = try importer()
+        capture.requireSelection = true
+        _ = try await capture.run(source: card, copyOnly: true) { _ in }
+        let batch = try #require(try await db.selectionBatches().first)
+        service.onStatus = { [service] id in
+            if id == service.jobs.first {
+                return PhotoStatus(stage: .ranked, choices: service.choices, shortlist: true, directed: true)
+            }
+            return PhotoStatus(stage: .rejected)
+        }
+        _ = try await importer().run(source: nil) { _ in }
+        let review = try await db.cameraReview(batch.id)
+        #expect(!review.locked && review.expected == 3)
+        try #require(review.items.allSatisfy { $0.state == .originalOnly && $0.choice == nil })
+        #expect(review.items.compactMap(\.frame.edit).count == 2)
+        #expect(review.items.allSatisfy { $0.previewURL?.pathExtension == "jpg" })
+        let rejectAll = try review.proposal(Dictionary(uniqueKeysWithValues: review.items.map { ($0.id, .reject) }))
+        try await db.lockSelection(rejectAll)
+        let restarted = try history()
+        try await restarted.lockSelection(rejectAll)
+        let final = try await restarted.cameraReview(batch.id)
+        #expect(final.locked && final.items.count == 3)
+        #expect(final.items.allSatisfy { $0.state == .rejected && $0.frame.local != nil && $0.frame.exported == nil })
+        #expect(try await restarted.pendingReviews().isEmpty)
+        #expect(library.saved.isEmpty && service.dismissals.isEmpty && service.receipts.isEmpty)
+    }
+
+    @Test func finalSelectionLocalKeepsFinishBeforeTheFirstNetworkAcknowledgement() async throws {
+        defer { service.onStatus = nil; service.beforeChoice = nil; clean() }
+        let db = try history()
+        let card = try selectionCard()
+        let model = ImportModel(service: service, library: library, root: root)
+        defer { model.setRequireCameraSelection(false); model.stop() }
+        model.setRequireCameraSelection(true)
+        model.read(.camera, source: card)
+        try await until { !model.isRunning && !model.selectionBatches.isEmpty }
+        let batch = try #require(model.selectionBatches.first)
+        let review = try await model.reviewCameraBatch(batch)
+        let plan = try review.proposal(Dictionary(uniqueKeysWithValues: review.items.map {
+            ($0.id, $0.state == .originalOnly ? .reject : .save)
+        }))
+        var attempts = [Int]()
+        service.beforeChoice = { [library] in attempts.append(library.saved.count) }
+        try await model.lockCameraSelection(plan)
+        try await until { !model.reviewsPending }
+        #expect(attempts == [2, 2])
+        #expect(library.saved.count == 2)
+        #expect(try await db.cameraReview(batch.id).items.map(\.state) == [.saved, .saved, .rejected])
+        // Uncertain local journal state never promotes a new keep to saved.
+        let first = try #require(review.items.first?.frame.edit)
+        try syntheticSQL("DELETE FROM review_choices WHERE id='\(first.uuidString.lowercased())'")
+        try await history().lockSelection(plan)
+        #expect(try await db.cameraReview(batch.id).items.map(\.state) == [.unavailable, .saved, .rejected])
+        await model.syncReviews(pull: false)
+        #expect(library.saved.count == 2)
+    }
+
+    @Test func finalSelectionBlocksLostAndCorruptRAWsUntilVerifiedRenamedRecoveries() async throws {
+        defer { service.onStatus = nil; service.beforeChoice = nil; clean() }
+        let db = try history()
+        let card = try selectionCard()
+        let capture = try importer()
+        capture.requireSelection = true
+        _ = try await capture.run(source: card, copyOnly: true) { _ in }
+        _ = try await importer().run(source: nil) { _ in }
+        let batch = try #require(try await db.selectionBatches().first)
+        let review = try await db.cameraReview(batch.id)
+        let plan = try review.proposal(Dictionary(uniqueKeysWithValues: review.items.map {
+            ($0.id, $0.state == .originalOnly ? .reject : .save)
+        }))
+        try await db.lockSelection(plan)
+        let missing = try #require(review.items[0].frame.local)
+        let corrupt = try #require(review.items[1].frame.local)
+        try FileManager.default.moveItem(at: missing, to: root.appendingPathComponent("interrupted"))
+        let damage = Data(repeating: 7, count: Int(review.items[1].frame.bytes))
+        try damage.write(to: corrupt)
+        let restart = ImportModel(service: service, library: library, root: root)
+        defer { restart.stop() }
+        var requests = 0
+        service.beforeChoice = { requests += 1 }
+        await restart.resumeSaved()
+        await restart.syncReviews(pull: false)
+        #expect(try await db.cameraReview(batch.id).items.map(\.state) == [.recover, .recover, .rejected])
+        #expect(library.saved.isEmpty && requests == 0 && service.receipts.isEmpty)
+        #expect(try await db.pendingReviews().map(\.state) == [.queued, .queued])
+        for i in 0..<2 {
+            let name = "renamed\(i).DNG"
+            card.files = [CameraFile(id: "usb|fixture|DCIM|\(name)|123|22", name: name, folder: "DCIM",
+                                     byteCount: 123, capturedAt: nil)]
+            card.fixture[name] = card.fixture["frame\(i).DNG"]
+            restart.read(.camera, source: card)
+            try await until { !restart.isRunning }
+            await restart.resumeSaved()
+            #expect(restart.copy.recovered == 1 && restart.copy.copied == 0)
+            #expect(library.saved.count == i + 1 && requests == i + 1 && service.receipts.count == i + 1)
+        }
+        try await history().lockSelection(plan)
+        await restart.resumeSaved()
+        #expect(try await db.cameraReview(batch.id).items.map(\.state) == [.saved, .saved, .rejected])
+        #expect(try await db.pendingReviews().isEmpty)
+        #expect(library.saved.count == 2 && requests == 2 && Set(service.receipts).count == 2)
+        #expect(try Data(contentsOf: corrupt) == damage)
+    }
+
+    @Test(arguments: [false, true])
+    func finalSelectionNonDirectedReviewMustNeverAcknowledgeSave(directedRank: Bool) async throws {
+        defer { service.onStatus = nil; clean() }
+        let db = try history()
+        let card = try selectionCard()
+        let capture = try importer()
+        capture.requireSelection = true
+        _ = try await capture.run(source: card, copyOnly: true) { _ in }
+        let batch = try #require(try await db.selectionBatches().first)
+        service.onStatus = { [service] id in
+            if id == service.jobs.first {
+                return PhotoStatus(stage: .ranked, choices: service.choices, shortlist: true, directed: directedRank)
+            }
+            return PhotoStatus(stage: .ready, pick: 0, result: "\(service.userID)/\(id)/result.jpg".lowercased(),
+                               verdict: EditVerdict(decision: .review, score: 8), directed: false)
+        }
+        await #expect(throws: CameraSelection.Failure.self) {
+            _ = try await importer().run(source: nil) { _ in }
+        }
+        #expect(service.receipts.isEmpty && library.saved.isEmpty && !service.events.contains("available"))
+        #expect(try await db.selection(batch.id) == nil)
+        #expect(try await db.cameraReview(batch.id).items.allSatisfy { !$0.canChoose && $0.frame.local != nil })
+    }
+
+    @Test(arguments: [false, true])
+    func finalSelectionRequiresTheDownloadedEditionAfterRepollAndRestart(restart: Bool) async throws {
+        defer { service.onStatus = nil; service.onDownload = nil; clean() }
+        let db = try history()
+        let card = try selectionCard()
+        let capture = try importer()
+        capture.requireSelection = true
+        _ = try await capture.run(source: card, copyOnly: true) { _ in }
+        let batch = try #require(try await db.selectionBatches().first)
+        var edition = 1
+        var paths = [String]()
+        var pause = restart
+        service.onStatus = { [service] id in
+            if id == service.jobs.first {
+                return PhotoStatus(stage: .ranked, choices: [service.choices[0]], shortlist: true, directed: true)
+            }
+            if pause && edition == 2 { pause = false; throw CancellationError() }
+            return PhotoStatus(stage: .ready, pick: 0, result: "\(service.userID)/\(id)/result-\(edition).jpg".lowercased(),
+                               verdict: EditVerdict(decision: .review, score: 8), directed: true, edition: edition)
+        }
+        service.onDownload = { [service] path in
+            paths.append(path)
+            service.shortlist = path.hasSuffix("result-2.jpg")
+            edition = 2
+        }
+        func run() async throws {
+            let pipeline = CameraImport(service: service, destination: library, history: try history(),
+                                        pollInterval: .zero, recoverJobFailures: true)
+            _ = try await pipeline.run(source: nil) { _ in }
+        }
+        if restart {
+            await #expect(throws: CancellationError.self) { try await run() }
+            #expect(try await db.selection(batch.id) == nil)
+        }
+        try await run()
+        let review = try await db.cameraReview(batch.id)
+        let item = try #require(review.items.first)
+        let image = try #require(item.editURL)
+        let correct = try #require(Bundle.main.url(forResource: "Peaks", withExtension: "jpg"))
+        #expect(paths.map { String($0.split(separator: "/").last ?? "") } == ["result-1.jpg", "result-2.jpg"])
+        #expect(item.frame.edition == 2 && item.state == .choose)
+        let expected = try Data(contentsOf: correct)
+        let offered = try Data(contentsOf: image)
+        let identical = expected == offered
+        #expect(identical)
+        #expect(service.receipts.isEmpty && library.saved.isEmpty)
+    }
+
+    @Test func finalSelectionEntryPointProtectsRejectionsAndRenamedRestart() async throws {
+        defer { service.onStatus = nil; clean() }
+        let db = try history()
+        let model = ImportModel(service: service, library: library, root: root)
+        defer { model.setRequireCameraSelection(false); model.stop() }
+        model.setRequireCameraSelection(true)
+        let other = ImportModel(service: Server(), library: library, root: root)
+        #expect(!other.requireCameraSelection)
+        let card = try selectionCard()
+        model.read(.camera, source: card)
+        try await until { !model.isRunning && !model.selectionBatches.isEmpty }
+        let batch = try #require(model.selectionBatches.first)
+        let current = try await model.reviewCameraBatch(batch)
+        try #require(current.items.map(\.state) == [.choose, .choose, .originalOnly])
+        let a = current.items[0], b = current.items[1], c = current.items[2]
+        let plan = try current.proposal([a.id: .save, b.id: .reject, c.id: .reject])
+        #expect(model.suggestions.isEmpty && library.saved.isEmpty)
+        #expect(model.reviewStatus.text == "2 edited · Review required")
+        await #expect(throws: CameraSelection.Failure.self) { try await other.lockCameraSelection(plan) }
+        service.dropReceipt = true
+        try await model.lockCameraSelection(plan)
+        try await until { !service.receipts.isEmpty && model.reviewError != nil }
+        #expect(library.saved.count == 1 && model.reviewsPending)
+        #expect(model.reviewStatus.text == "1 saved · Selection locked")
+        #expect(model.lastReceipt?.suggestions == 0)
+        let outcomes = try await db.cameraReview(batch.id).items
+        #expect(outcomes.map(\.state) == [.saved, .rejected, .rejected])
+        #expect(outcomes[0].needsSync && !outcomes[0].originalPreview)
+        #expect(outcomes[0].previewURL?.lastPathComponent == a.frame.edit?.uuidString.lowercased().appending(".jpg"))
+        let declined = try #require(b.frame.edit)
+        await #expect(throws: CameraSelection.Failure.self) {
+            try await model.photoChoice(owner: service.userID, job: declined, choice: "keep", batch: batch.id)
+        }
+        #expect(try await !db.receiveRemoteChoice(declined, choice: .keep))
+        let declinedURL = try #require(b.editURL)
+        #expect(FileManager.default.fileExists(atPath: declinedURL.path))
+        let missing = try #require(c.frame.local)
+        try FileManager.default.moveItem(at: missing, to: root.appendingPathComponent("aside"))
+        let next = ImportModel(service: service, library: library, root: root)
+        defer { next.stop() }
+        service.dropReceipt = false
+        await next.resumeSaved()
+        #expect(try await next.reviewCameraBatch(batch).items[2].state == .recover)
+        card.files = [CameraFile(id: "usb|fixture|DCIM|renamed.DNG|123|10", name: "renamed.DNG",
+                                 folder: "DCIM", byteCount: 123, capturedAt: nil)]
+        card.fixture["renamed.DNG"] = card.fixture["frame2.DNG"]
+        next.read(.camera, source: card)
+        try await until { !next.isRunning }
+        #expect(next.copy.recovered == 1 && next.copy.copied == 0)
+        try await next.lockCameraSelection(plan)
+        try await until { !next.reviewsPending }
+        #expect(try await next.reviewCameraBatch(batch).items.map(\.state) == [.saved, .rejected, .rejected])
+        #expect(try await !next.reviewCameraBatch(batch).items[0].needsSync)
+        #expect(try await db.selection(batch.id) == plan)
+        #expect(try await db.pendingReviews().isEmpty)
+        #expect(library.saved.count == 1 && service.dismissals.isEmpty && next.selectionBatches.count == 1)
+    }
+
+    @Test func cameraSelectionCoversOmissionsRestartPartialSaveAndRenamedReplug() async throws {
+        defer { clean() }
+        let db = try history()
+        let card = try selectionCard()
         defer { service.onStatus = nil }
         let copied = try await importer().run(source: card, copyOnly: true) { _ in }
         #expect(copied.copied == 3 && copied.safeToUnplug)
@@ -3113,7 +3471,9 @@ private final class Server: PhotoService {
         if offline { throw URLError(.notConnectedToInternet) }
         return decisions.filter { jobs.contains($0.key) }
     }
+    var beforeChoice: (() -> Void)?
     func requestChoice(_ choice: ReviewChoice, job: UUID, batch: UUID) async throws -> String {
+        beforeChoice?()
         if offline { throw URLError(.notConnectedToInternet) }
         if receipts.contains(job) && events.contains("verified") { return "saved" }
         if choice == .dismiss && decisions[job] == .keep { throw PhotoServiceError.http(400) }

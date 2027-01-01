@@ -85,13 +85,15 @@ private struct PickActions: View {
                 .font(.caption).foregroundStyle(.secondary)
         }
         if item.pending?.state == .writing {
-            Text("Muffly closed during a save. Check Photos before retrying to avoid a duplicate.")
+            Text(item.pending?.manualHold == true ?
+                 "Checked manually. The edit is retained without a Photos receipt. Only retry if missing." :
+                 "Muffly closed during a save. Check Photos before retrying to avoid a duplicate.")
                 .font(.caption).foregroundStyle(.secondary)
             HStack {
                 Button("Already in Photos") { Task {
                     await model.verifyInterruptedKeep(item)
                     if !model.suggestions.contains(where: { $0.id == item.id }) { completed(false) }
-                } }
+                } }.disabled(item.pending?.manualHold == true)
                 Spacer()
                 Button("Retry Keep") { Task { await model.retryInterruptedKeep(item) } }
             }

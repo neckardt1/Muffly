@@ -58,6 +58,10 @@ final class ImportModel {
     private(set) var workingBytes: Int64 = 0
     private(set) var allowsCellularPhotos = false
     private(set) var savePolicy = PhotoSavePolicy()
+    private(set) var requireCameraSelection = false
+    private(set) var selectionBatches = [CameraReview.Batch]()
+    private var committingSelection: Task<Void, Error>?
+    private(set) var selectionRevision = 0
     private(set) var nextFocus = ""
     private var choosingReprocess = false
     private(set) var changingPhotoNetwork = false
@@ -107,7 +111,16 @@ final class ImportModel {
         return input == .sample
     }
 
+    var latestSelection: CameraReview.Batch? {
+        guard input != .sample, let batch = lastReceipt?.batch else { return nil }
+        return selectionBatches.first { $0.id == batch && $0.protected }
+    }
+
     var reviewStatus: (text: String, hasResults: Bool) {
+        if let batch = latestSelection, let receipt = lastReceipt {
+            if batch.locked { return ("\(receipt.saved) saved · Selection locked", true) }
+            return ("\(receipt.suggestions) edited · Review required", true)
+        }
         let ready = suggestions.count { $0.edit != nil }
         let count = input == .sample ? progress.picked : workload.automatic
         let label = input == .sample ? (previewOnly ? "picked" : "saved") : "auto-saved"
@@ -127,6 +140,9 @@ final class ImportModel {
     }
 
     func accountChanged(openCamera: Bool) {
+        committingSelection?.cancel()
+        committingSelection = nil
+        selectionBatches = []
         #if DEBUG || MUFFLY_EVIDENCE_CANARY
         detailAccess?.invalidate()
         detailAccess = nil
@@ -344,6 +360,9 @@ final class ImportModel {
             if !issues.isEmpty { return "Finished available work" }
             if progress.total == 0 && progress.rawFiles == 0 { return "No RAW photos" }
             if progress.total == 0 { return "Up to date" }
+            if input != .sample && selectionBatches.contains(where: { $0.protected && !$0.locked }) {
+                return "Review final selection"
+            }
             if progress.picked == 0 && progress.suggestionsAdded > 0 && !suggestions.isEmpty { return "Ready to review" }
             if progress.picked == 0 { return previewOnly ? "No picks" : "No photos saved" }
             let count = progress.picked
@@ -445,6 +464,7 @@ final class ImportModel {
         guard id == runID, let history else { return }
         do {
             let items = try await history.suggestions()
+            let selections = try await history.selectionBatches()
             let failed = try await history.issues()
             let receipt = try await history.lastReceipt()
             let batches = try await history.inboxReceipts()
@@ -453,6 +473,7 @@ final class ImportModel {
             guard id == runID else { return }
             showWorkload(current)
             suggestions = focused(items)
+            selectionBatches = selections
             issues = failed.filter {
                 !($0.issue.kind == .interrupted && processing && progress.stage == .saving && progress.jobID == $0.id)
             }
@@ -582,10 +603,17 @@ final class ImportModel {
                 if !previewOnly {
                     try await PhotoTrace(db, item.id, item.batch, .access).run { try await library.prepare() }
                     guard owns(db), !Task.isCancelled else { return }
-                    try await db.markWriting(item.id, writing: true)
+                    let snapshot: URL?
+                    if request.selectionBatch != nil {
+                        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false)
+                        snapshot = scratch.appendingPathComponent(edit.lastPathComponent)
+                    } else { snapshot = nil }
+                    defer { if let snapshot { try? FileManager.default.removeItem(at: snapshot.deletingLastPathComponent()) } }
+                    try await db.markWriting(item.id, writing: true, snapshot: snapshot)
                     do {
-                        guard owns(db) else { throw CancellationError() }
-                        try await library.save(edit, shot: item.shot)
+                        guard owns(db), !Task.isCancelled else { throw CancellationError() }
+                        try await library.save(snapshot ?? edit, shot: item.shot)
                         exported = item.shot.original.isRAW
                     } catch {
                         try await db.markWriting(item.id, writing: false)
@@ -607,6 +635,11 @@ final class ImportModel {
             }
             await PhotoTrace(db, item.id, item.batch, .checkpoint).log(.ok)
             guard owns(db) else { return }
+            if verified && request.selectionBatch != nil {
+                activity.record("Manually checked · No Photos receipt for " + item.shot.original.name)
+                await refreshSuggestions(runID)
+                return
+            }
             suggestions.removeAll { $0.id == item.id }
             if suggestions.isEmpty && input != .sample && testService == nil { PushDevice.shared.clearReview() }
             reviewError = nil
@@ -644,6 +677,20 @@ final class ImportModel {
         repeat {
             syncAgain = false
             do {
+                // A slow acknowledgement must never hold up the next
+                // locked local export. Dispatch all queued keeps first.
+                let locked = try await db.pendingReviews().filter { $0.selectionBatch != nil && $0.state == .queued }
+                if !locked.isEmpty {
+                    let items = try await db.suggestions()
+                    for entry in locked {
+                        guard owns(db), !Task.isCancelled else { return }
+                        if canDecide, let item = items.first(where: { $0.id == entry.id }) {
+                            await finishReview(item, request: entry, db: db)
+                        }
+                    }
+                    guard owns(db) else { return }
+                    selectionRevision += 1
+                }
                 let remote = try service()
                 let online = testService != nil || (!changingPhotoNetwork &&
                     !PhotoNetworkPolicy.waitsForWiFi(allowsCellular: allowsCellularPhotos,
@@ -656,6 +703,7 @@ final class ImportModel {
                 }
                 for entry in try await db.pendingReviews() {
                     guard owns(db), !Task.isCancelled else { return }
+                    if entry.selectionBatch != nil && !entry.confirmed { continue }
                     if entry.state == .queued, canDecide,
                        let item = try await db.suggestions().first(where: { $0.id == entry.id }) {
                         await finishReview(item, request: entry, db: db)
@@ -807,6 +855,40 @@ final class ImportModel {
         UserDefaults.standard.set(try? JSONEncoder().encode(value), forKey: key)
     }
 
+    private var finalSelectionKey: String? {
+        (testService?.userID ?? account.userID).map { "photo-final-selection." + $0.uuidString }
+    }
+
+    func setRequireCameraSelection(_ value: Bool) {
+        guard let key = finalSelectionKey else { return }
+        requireCameraSelection = value
+        UserDefaults.standard.set(value, forKey: key)
+    }
+
+    func reviewCameraBatch(_ batch: CameraReview.Batch) async throws -> CameraReview {
+        guard let db = history, input != .sample, owns(db), batch.owner == db.owner else {
+            throw CameraSelection.Failure.stale
+        }
+        let review = try await db.cameraReview(batch.id)
+        guard owns(db), !Task.isCancelled else { throw CancellationError() }
+        return review
+    }
+
+    func lockCameraSelection(_ plan: CameraSelection) async throws {
+        guard let db = history, canDecide, committingSelection == nil, input != .sample,
+              owns(db), plan.owner == db.owner, !Task.isCancelled else { throw CameraSelection.Failure.stale }
+        let work = Task { try await db.lockSelection(plan) }
+        committingSelection = work
+        defer { if owns(db) { committingSelection = nil } }
+        try await withTaskCancellationHandler {
+            try await work.value
+        } onCancel: { work.cancel() }
+        guard owns(db) else { return }
+        await refreshSuggestions(runID)
+        guard owns(db) else { return }
+        if plan.entries.contains(where: { $0.choice == .save }) { scheduleReviewSync() }
+    }
+
     private var focusKey: String? {
         (testService?.userID ?? account.userID).map { "photo-next-focus." + $0.uuidString }
     }
@@ -832,6 +914,7 @@ final class ImportModel {
     }
 
     private func restorePhotoPreferences() {
+        requireCameraSelection = finalSelectionKey.map { UserDefaults.standard.bool(forKey: $0) } ?? false
         nextFocus = focusKey.flatMap { UserDefaults.standard.string(forKey: $0) } ?? ""
         allowsCellularPhotos = photoNetworkKey.map { UserDefaults.standard.bool(forKey: $0) } ?? false
         savePolicy = savePolicyKey.flatMap { UserDefaults.standard.data(forKey: $0) }
@@ -1064,6 +1147,7 @@ final class ImportModel {
                     guard let model else { return false }
                     return id == model.readerID && model.owns(db) && !model.stopped
                 }
+                capture.requireSelection = requireCameraSelection && rerun == nil
                 capture.savePolicy = { [weak model = self] in rerun?.policy ?? model?.savePolicy ?? .reviewFirst }
                 var claimed: String?
                 capture.takeFocusNote = { [weak model = self] in
