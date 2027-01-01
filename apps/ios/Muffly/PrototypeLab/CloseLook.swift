@@ -74,14 +74,7 @@ struct CloseLook: View {
                     .padding(.horizontal, 16).padding(.vertical, 10).background(.bar)
                 }
             }
-            .navigationTitle("Point Reyes")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("Back to Lab", systemImage: "chevron.left") { dismiss() }
-                        .accessibilityIdentifier("look-close")
-                }
-            }
+            .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(for: CutRoute.self) { route in
                 switch route {
                 case .photo:

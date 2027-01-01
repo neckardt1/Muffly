@@ -108,13 +108,14 @@ struct LightTable: View {
                     .font(.footnote).foregroundStyle(.white.opacity(0.9))
             }
             HStack {
-                Button {
-                    if enlarged { enlarged = false } else if mode != .browse { mode = .browse } else { dismiss() }
-                } label: {
-                    Image(systemName: enlarged ? "xmark" : "chevron.left").font(.headline)
-                        .frame(width: 44, height: 44).background(.ultraThinMaterial, in: Circle())
+                if enlarged || mode != .browse {
+                    Button {
+                        if enlarged { enlarged = false } else { mode = .browse }
+                    } label: {
+                        Image(systemName: enlarged ? "xmark" : "chevron.left").font(.headline)
+                            .frame(width: 44, height: 44).background(.ultraThinMaterial, in: Circle())
+                    }.accessibilityLabel(enlarged ? "Collapse" : "All photos")
                 }
-                .accessibilityLabel(enlarged ? "Collapse" : mode == .browse ? "Prototype Lab" : "All photos")
                 Spacer()
                 if comparing, let last = session.previous.last, session.current.look != last.look {
                     Button(showingPrevious ? "After" : "Before") { showingPrevious.toggle() }

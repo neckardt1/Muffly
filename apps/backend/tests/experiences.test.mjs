@@ -286,6 +286,26 @@ test("launcher tiers keep private direct links and built-in positions independen
   assert.equal((await rpc(a,"screen","private-link")).revision,revision);
   await assert.rejects(sql("update muffly_private.apps set tier='bad' where owner_id=$1",a),{code:"23514"});
 });
+test("pipeline feedback preserves stable variant IDs and keeps legacy decisions strict", async t => {
+  const {a,b,sql,asUser,rpc} = await fixture(t);
+  const detail = {decision:"photos.pipeline",revision:"flow-123",build:"8",action:"pick",
+    variant:"proof-sheet",comment_on:"stack",comment:"Synthetic",live:false};
+  const id=randomUUID();
+  const submit=(data=detail,request=id)=>rpc(a,"prototype_feedback",request,data);
+  await assert.rejects(asUser(b,"select public.muffly_prototype_feedback($1,$2,$3)",[a,id,detail]),{code:"42501"});
+  for (const change of [{decision:"camera.review.second-round"},{decision:"unknown"},{variant:"B"},
+    {variant:""},{variant:5},{variant:"third choice"},{variant:"a".repeat(49)},{comment_on:"C"},
+    {action:"comment"},{action:"neither"}])
+    await assert.rejects(submit({...detail,...change}),{code:"22023"});
+  assert.deepEqual(await submit(),{id,sent:false});
+  assert.deepEqual(await submit(),{id,sent:false});
+  await assert.rejects(submit({...detail,variant:"stack"}),{code:"PT409"});
+  assert.deepEqual((await sql("select detail from muffly_private.outcomes where owner_id=$1 and id=$2",a,id))[0].detail,detail);
+  assert.equal((await sql("select * from muffly_private.work")).length,1);
+  await submit({...detail,action:"comment",variant:"stack"},randomUUID());
+  await submit({...detail,action:"neither",variant:null,comment_on:null},randomUUID());
+});
+
 test("native Prototype Lab sends one private outcome per explicit request, including lost acknowledgements", async t => {
   const {a,b,sql,asUser,rpc} = await fixture(t);
   const detail = {decision:"camera.review.second-round",revision:"coast-123",build:"7",action:"pick",

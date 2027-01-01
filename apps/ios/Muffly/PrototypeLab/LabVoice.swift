@@ -5,6 +5,7 @@ import SwiftUI
 /// The only context the trial can contribute is a fixed screen name and a relative time.
 enum LabScreen: String {
     case gallery = "Gallery", score = "Score", time = "Time", changes = "Changes"
+    case source = "Source", importing = "Import", shortlist = "Shortlist", processing = "Processing", results = "Results"
     case photo = "Photo", compare = "Compare", review = "Review", compose = "New round", done = "Finished"
 }
 
@@ -318,18 +319,80 @@ struct LabVoiceBar: View {
     @Bindable var voice: LabVoice
     let decision: CameraDecision
     let running: GalleryVariant?
+    let select: (GalleryVariant) -> Void
     let signedIn: Bool
     let history: [PilotReply]
     let sending: Set<UUID>
     let save: (PilotReply, URL?) -> Bool
     @Environment(\.scenePhase) private var scene
+    @Environment(\.dismiss) private var dismiss
+
+    private func control(_ symbol: String) -> some View {
+        Image(systemName: symbol).font(.headline).foregroundStyle(Color.coastAccent)
+            .frame(width: 38, height: 38).background(Color.coastAccent.opacity(0.15), in: Circle())
+            .frame(width: 44, height: 44).contentShape(Rectangle())
+    }
 
     var body: some View {
         VStack(spacing: 4) {
-            HStack(spacing: 12) {
+            HStack(spacing: 8) {
+                if running != nil {
+                    Button {
+                        voice.interrupt()
+                        dismiss()
+                    } label: { control("chevron.left") }
+                    .buttonStyle(.plain).accessibilityLabel("Back to Prototype Lab")
+                    .accessibilityIdentifier("lab-back")
+                }
                 switch voice.phase {
                 case .idle:
+                    if let running {
+                        LabSwitcher(decision: decision, selected: running, select: select)
+                            .frame(maxWidth: .infinity)
+                        Button { voice.start(running) } label: { control("mic.fill") }
+                            .buttonStyle(.plain).accessibilityLabel("Voice note")
+                            .accessibilityHint("Record feedback on " + decision.title(running))
+                            .accessibilityIdentifier("voice-start")
+                    }
+                case .requesting:
+                    Text("Preparing mic…")
+                    Spacer()
+                    Button("Cancel") { voice.discard() }
+                case .recording:
+                    if let target = voice.variant {
+                        Text(decision.title(target)).lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                    Text(String(format: "%d:%02d", voice.seconds / 60, voice.seconds % 60))
+                        .monospacedDigit().foregroundStyle(.red).fixedSize()
+                    Button("Discard", systemImage: "trash") { voice.discard() }
+                        .labelStyle(.iconOnly).accessibilityIdentifier("voice-cancel")
+                    Button("Stop", systemImage: "stop.fill") { voice.stop() }
+                        .tint(.red).accessibilityIdentifier("voice-stop")
+                case .transcribing:
+                    ProgressView(voice.needsModel ? "Preparing English…" : "Transcribing on iPhone…")
+                    Spacer()
+                    Button("Discard") { voice.discard() }
+                case .review:
+                    if let running {
+                        LabSwitcher(decision: decision, selected: running, select: select)
+                            .frame(maxWidth: .infinity)
+                    } else if let target = voice.variant {
+                        Text(decision.title(target)).foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    Button("Review note", systemImage: "waveform") { voice.editor = true }
+                        .accessibilityIdentifier("voice-review")
+                }
+            }
+            .font(.subheadline.weight(.semibold)).buttonStyle(.bordered).buttonBorderShape(.capsule)
+            .padding(.horizontal, 10).frame(minHeight: 50)
+            if voice.phase == .idle, voice.receipt != nil {
+                HStack {
                     if let id = voice.receipt, let reply = history.first(where: { $0.id == id }) {
+                        if let variant = reply.variant, running != variant {
+                            Text(decision.title(variant)).foregroundStyle(.secondary).lineLimit(1)
+                        }
                         if sending.contains(id) {
                             ProgressView("Sending…")
                         } else if reply.delivery == .failed || reply.delivery == .pending {
@@ -346,40 +409,9 @@ struct LabVoiceBar: View {
                             Label(reply.delivery == .sent ? "Sent with audio" : "Saved here", systemImage: "checkmark.circle.fill")
                                 .foregroundStyle(.green)
                         }
-                    } else if let running {
-                        Text(decision.title(running)).foregroundStyle(.secondary)
                     }
-                    Spacer()
-                    if let running {
-                        Button("Voice note", systemImage: "mic.fill") { voice.start(running) }
-                            .accessibilityIdentifier("voice-start")
-                    }
-                case .requesting:
-                    Text("Preparing mic…")
-                    Spacer()
-                    Button("Cancel") { voice.discard() }
-                case .recording:
-                    Image(systemName: "waveform").foregroundStyle(.red)
-                    Text(String(format: "%d:%02d / 1:30", voice.seconds / 60, voice.seconds % 60))
-                        .monospacedDigit()
-                    Spacer()
-                    Button("Discard", systemImage: "trash") { voice.discard() }
-                        .labelStyle(.iconOnly).accessibilityIdentifier("voice-cancel")
-                    Button("Stop", systemImage: "stop.fill") { voice.stop() }
-                        .tint(.red).accessibilityIdentifier("voice-stop")
-                case .transcribing:
-                    ProgressView(voice.needsModel ? "Preparing English…" : "Transcribing on iPhone…")
-                    Spacer()
-                    Button("Discard") { voice.discard() }
-                case .review:
-                    if let target = voice.variant { Text(decision.title(target)).foregroundStyle(.secondary) }
-                    Spacer()
-                    Button("Review note", systemImage: "waveform") { voice.editor = true }
-                        .accessibilityIdentifier("voice-review")
-                }
+                }.font(.footnote.weight(.medium)).padding(.bottom, 5)
             }
-            .font(.subheadline.weight(.semibold)).buttonStyle(.bordered).buttonBorderShape(.capsule)
-            .padding(.horizontal, 16).frame(minHeight: 46)
             if voice.phase == .idle, let message = voice.message {
                 Text(message).font(.footnote).padding(.horizontal).padding(.bottom, 6)
             }
