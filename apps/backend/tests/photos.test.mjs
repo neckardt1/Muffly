@@ -515,6 +515,60 @@ print(report.batch_sql(*json.load(sys.stdin)))
 `,[owner,batch]))).rows[0]?.json_build_object;
     assert.equal(await diagnostics(b),undefined);
     assert.equal((await diagnostics(a)).waiting,"previews_ready");
+    // A lost acknowledgement must not manufacture another retry or transfer.
+    const submitEvents=async(user,owner,events)=>(await run(user,
+      "select public.photo_record_diagnostics($1,$2::jsonb) as outcomes",[owner,JSON.stringify(events)]))[0].outcomes;
+    const phone=async(owner,batch=card)=>(await db.query(
+      "select * from photos.client_report($1,$2)",[owner,batch])).rows;
+    const event={id:randomUUID(),job:left,batch:card,local:false,stage:"original",code:"http",
+      occurred:Date.now()+0.25,attempt:1,bytes:52428801,http:413};
+    const beforeServer={id:randomUUID(),job:randomUUID(),batch:randomUUID(),local:true,stage:"copy",code:"missing",
+      occurred:Date.now(),attempt:1};
+    assert.deepEqual(await submitEvents(a,a,[beforeServer,event]),["accepted","accepted"]);
+    await submitEvents(a,a,[{...event,code:"ok"}]);
+    const rows=await phone(a);
+    assert.equal(rows.length,1);
+    assert.equal(rows[0].code,"http");
+    assert.equal(rows[0].http,413);
+    assert.equal(rows[0].server_stage,"selecting");
+    const clientReport=async owner=>(await db.query(python(`
+import report,sys,json
+print(report.client_sql(*json.load(sys.stdin)))
+`,[owner,card]))).rows.map(r=>r.row_to_json);
+    assert.equal((await clientReport(a))[0].http,413);
+    assert.deepEqual(await clientReport(b),[]);
+    assert.ok(!JSON.stringify(await clientReport(a)).includes(left));
+    assert.ok(rows[0].occurred && rows[0].recorded);
+    assert.equal((await phone(a,beforeServer.batch))[0].phone_only,true);
+    assert.equal((await phone(a,beforeServer.batch))[0].server_stage,null);
+    assert.deepEqual(await phone(b),[]);
+    await assert.rejects(submitEvents(b,a,[event]),/Invalid owner/);
+    assert.deepEqual(await submitEvents(b,b,[event,{...event,job:randomUUID()}]),["rejected","rejected"]);
+    assert.deepEqual(await submitEvents(a,a,[{...event,batch:randomUUID()},{...event,local:true}]),
+      ["rejected","rejected"]);
+    const mixed=[{...event,id:randomUUID(),job:randomUUID()},null,{...event,id:"bad-uuid"},
+      {...event,id:randomUUID(),occurred:Date.now()-8*86400000},{...beforeServer,id:randomUUID()}];
+    for(let retry=0;retry<2;retry++)
+      assert.deepEqual(await submitEvents(a,a,mixed),["rejected","rejected","rejected","expired","accepted"]);
+    assert.equal((await phone(a,beforeServer.batch)).length,2);
+    assert.deepEqual(await phone(b),[]);
+    for (const user of [a,b]) {
+      await assert.rejects(run(user,"select * from photos.client_report($1,$2)",[a,card]),/permission/);
+      await assert.rejects(run(user,"select * from photos.client_events"),/permission/);
+    }
+    for(const fields of [{name:"sample.dng"},{code:"raw error"},{stage:"url"},{bytes:-1},{http:600},{attempt:0},
+                         {bytes:"123"},{local:null},{occurred:null}])
+      assert.deepEqual(await submitEvents(a,a,[{...event,...fields}]),["rejected"]);
+    await assert.rejects(submitEvents(a,a,Array(33).fill(event)),/Invalid diagnostic page/);
+    await submitEvents(a,a,[{...event,id:randomUUID(),occurred:Date.now()-8*86400000}]);
+    assert.equal((await phone(a)).length,1);
+    await db.query("update photos.client_events set recorded=now()-interval '8 days' where id=$1",[event.id]);
+    assert.deepEqual(await phone(a),[]);
+    await db.query(`insert into photos.client_events(owner_id,id,job,batch,local,stage,code,attempt,occurred)
+      select $1,gen_random_uuid(),$2,$3,false,'queue','queued',1,now() from generate_series(1,4100)`,[a,left,card]);
+    await submitEvents(a,a,[{...event,id:randomUUID()}]);
+    assert.equal((await db.query("select count(*)::int as n from photos.client_events where owner_id=$1",[a])).rows[0].n,4096);
+
     await checkNote();
     await assert.rejects(run(b,"select focus_note from photos.batches where id=$1",[card]),/permission/);
     assert.deepEqual(await open(),["photo.previews.ready"]);

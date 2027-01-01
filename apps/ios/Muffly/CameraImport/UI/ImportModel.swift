@@ -534,6 +534,10 @@ final class ImportModel {
     func retryInterruptedKeep(_ item: PhotoSuggestion) async {
         guard canDecide, let db = history, owns(db), item.pending?.state == .writing else { return }
         do {
+            let trace = PhotoTrace(db, item.id, item.batch, .retry)
+            await trace.log(.tap)
+            await trace.log(.interrupted)
+            guard owns(db), canDecide else { return }
             try await db.markWriting(item.id, writing: false)
             guard owns(db) else { return }
             await decide(item, keep: true)
@@ -557,11 +561,13 @@ final class ImportModel {
         let keep = request.choice == .keep
         do {
             if keep && !verified {
-                if item.originalCopy { try await PhotoProcessor().validateSupplied(edit, original: item.shot.original) }
-                else { try await PhotoProcessor().validateResult(edit) }
+                try await PhotoTrace(db, item.id, item.batch, .cache).run {
+                    if item.originalCopy { try await PhotoProcessor().validateSupplied(edit, original: item.shot.original) }
+                    else { try await PhotoProcessor().validateResult(edit) }
+                }
                 guard owns(db) else { return }
                 if !previewOnly {
-                    try await library.prepare()
+                    try await PhotoTrace(db, item.id, item.batch, .access).run { try await library.prepare() }
                     guard owns(db), !Task.isCancelled else { return }
                     try await db.markWriting(item.id, writing: true)
                     do {
@@ -569,6 +575,7 @@ final class ImportModel {
                         try await library.save(edit, shot: item.shot)
                     } catch {
                         try await db.markWriting(item.id, writing: false)
+                        await PhotoTrace(db, item.id, item.batch, .save).log(.failure(error))
                         throw error
                     }
                 }
@@ -579,7 +586,12 @@ final class ImportModel {
                 samplePreview = (try? Data(contentsOf: item.preview)) ?? (try? Data(contentsOf: edit))
             }
             // Checkpoint even if the originating view or account disappeared during the write.
-            try await db.decide(item.id, keep: keep, verified: verified)
+            do { try await db.decide(item.id, keep: keep, verified: verified) }
+            catch {
+                await PhotoTrace(db, item.id, item.batch, .checkpoint).log(.failure(error))
+                throw error
+            }
+            await PhotoTrace(db, item.id, item.batch, .checkpoint).log(.ok)
             guard owns(db) else { return }
             suggestions.removeAll { $0.id == item.id }
             if suggestions.isEmpty && input != .sample && testService == nil { PushDevice.shared.clearReview() }
@@ -637,13 +649,17 @@ final class ImportModel {
                     guard online, let batch = entry.batch, let request = try await db.reviewRequest(entry.id),
                           owns(db), !request.synced else { continue }
                     do {
-                        let status = try await remote.requestChoice(request.choice, job: entry.id, batch: batch)
+                        let status = try await PhotoTrace(db, entry.id, batch, .receipt).run {
+                            try await remote.requestChoice(request.choice, job: entry.id, batch: batch)
+                        }
                         guard owns(db) else { return }
                         if status == "pending" && request.confirmed {
                             let keep = request.choice == .keep
                             let saved: PhotoAction = request.verified == true ? .verified : .saved
-                            let result = try await remote.action(job: entry.id, action: keep ? saved : .dismissed)
-                            guard result.stage == (keep ? .saved : .cancelled) else { throw PhotoServiceError.invalidResponse }
+                            try await PhotoTrace(db, entry.id, batch, .receipt).run {
+                                let result = try await remote.action(job: entry.id, action: keep ? saved : .dismissed)
+                                guard result.stage == (keep ? .saved : .cancelled) else { throw PhotoServiceError.invalidResponse }
+                            }
                         }
                         if request.confirmed || request.state == .remote { try await db.acknowledge(request) }
                     } catch PhotoServiceError.http(400) where request.choice == .dismiss {
@@ -705,9 +721,24 @@ final class ImportModel {
     }
 
     private func queue(_ owner: UUID) throws -> ImportHistory {
-        if let history, history.owner == owner { return history }
-        let db = try ImportHistory(root: input == .sample ? FileManager.default.temporaryDirectory : root, owner: owner)
-        history = db
+        let db: ImportHistory
+        if let history, history.owner == owner { db = history }
+        else {
+            db = try ImportHistory(root: input == .sample ? FileManager.default.temporaryDirectory : root, owner: owner)
+            history = db
+        }
+        if input != .sample && testService == nil {
+            Task { [weak self, db] in
+                let send = PhotoDiagnostic.scoped(to: owner, active: { [weak self, weak db] in
+                    guard let self, let db, self.owns(db), self.input != .sample, self.testService == nil else { return nil }
+                    return self.account.userID
+                }) { [weak self] events in
+                    guard let self else { throw CancellationError() }
+                    return try await self.photoClient(owner).sendDiagnostics(events)
+                }
+                await db.enableDiagnostics(send)
+            }
+        }
         return db
     }
 
@@ -841,13 +872,39 @@ final class ImportModel {
         }
     }
 
+    private func recordControl(_ stage: PhotoDiagnostic.Stage, _ code: PhotoDiagnostic.Code,
+                               id: UUID?, reason: PhotoJobIssue.Kind? = nil, blocked: Bool = false) {
+        guard let db = history, owns(db) else { return }
+        let occurred = Date()
+        Task {
+            let jobs = try? await db.pending()
+            let job = jobs?.first { id == nil || $0.id == id }
+            let trace = PhotoTrace(db, id ?? job?.id ?? UUID(), job?.batch, stage, local: job?.started != true)
+            await trace.log(code, occurred: occurred)
+            if let reason {
+                switch reason {
+                case .processing: await trace.log(.processing)
+                case .photos: await trace.log(.permission)
+                case .foreground: await trace.log(.foreground)
+                case .interrupted: await trace.log(.interrupted)
+                }
+            }
+            if blocked { await trace.log(.blocked) }
+        }
+    }
+
     private func setPaused(_ value: Bool) {
+        if stopped != value { recordControl(.queue, value ? .paused : .resumed, id: progress.jobID) }
         stopped = value
         if input != .sample, let key = pauseKey { UserDefaults.standard.set(value, forKey: key) }
     }
 
     func resolveIssue(_ issue: PhotoIssue, recovery: CameraImport.Recovery) {
-        guard !isStopping, !stopped, issues.contains(where: { $0.id == issue.id }) else { return }
+        let allowed = !isStopping && !stopped && issues.contains(where: { $0.id == issue.id })
+        if recovery == .retry {
+            recordControl(.retry, .tap, id: issue.id, reason: issue.issue.kind, blocked: !allowed || changingPhotoNetwork)
+        }
+        guard allowed else { return }
         if issue.issue.kind == .interrupted { issues.removeAll { $0.id == issue.id } }
         if processing { consumer?.resolve(issue.id, recovery) }
         else { drain(recovery: recovery, target: issue.id) }
@@ -860,6 +917,7 @@ final class ImportModel {
         do {
             try await db.verifyAutomaticSave(issue.id)
             guard owns(db) else { return }
+            recordControl(.queue, .verified, id: issue.id)
             activity.record("Confirmed in Photos · " + issue.name)
             if testService == nil { PhotoBackground.schedule() }
             if processing { consumer?.addedWork = true }
@@ -870,6 +928,9 @@ final class ImportModel {
     }
 
     func start(_ input: Input, restored: Bool = false, recovery: CameraImport.Recovery? = nil) {
+        if recovery == .retry {
+            recordControl(.retry, .tap, id: progress.jobID, blocked: isStopping || copying || processing || changingPhotoNetwork)
+        }
         guard !isStopping, !copying else { return }
         if input == .sample || self.input == .sample {
             guard !processing, !deciding, !takingInbox else { return }
@@ -1198,7 +1259,9 @@ extension ImportModel {
             for index in 0..<count {
                 try Task.checkCancellation()
                 guard owns(db) else { return }
-                let url = try await copyItem(index, folder)
+                let url = try await PhotoTrace(db, UUID(), token, .copy, local: true).run {
+                    try await copyItem(index, folder)
+                }
                 guard owns(db) else { return }
                 batch.files.append(url.lastPathComponent)
                 inboxProgress = "Copying \(index + 1) of \(count)"

@@ -272,6 +272,7 @@ final class CameraImport {
         // edit even if its parent was replaced after the others were queued.
         if recovery != nil, let recoveryJob {
             guard let index = jobs.firstIndex(where: { $0.id == recoveryJob }) else {
+                if recovery == .retry { await history.diagnose(recoveryJob, nil, .retry, .blocked, local: true) }
                 throw PhotoServiceError.invalidResponse
             }
             let target = jobs.remove(at: index)
@@ -288,7 +289,9 @@ final class CameraImport {
         if let source {
             let known = try await history.catalogState().known
             try Task.checkCancellation()
-            let catalog = try await source.connect(skippingMetadataFor: known)
+            let batch = UUID()
+            let scan = PhotoTrace(history, UUID(), batch, .source, local: true)
+            let catalog = try await scan.run { try await source.connect(skippingMetadataFor: known) }
             try Task.checkCancellation()
             state.sourceName = catalog.name
             state.rawFiles = catalog.files.count(where: \.isRAW)
@@ -301,6 +304,7 @@ final class CameraImport {
             if let reprocess {
                 let found = files.jobs.flatMap { $0.shots.map(\.original.id) }
                 guard found.count == reprocess.count, Set(found) == reprocess else {
+                    await scan.log(.missing)
                     throw ImportFailure.worker("Couldn’t match every selected RAW. Reconnect the original card using the same USB or Files method, or choose fewer shots. No new batch started.")
                 }
             } else if copyOnly {
@@ -309,12 +313,13 @@ final class CameraImport {
             available = files.ids
             state.knownShots = files.known
             try Task.checkCancellation()
+            if files.jobs.isEmpty && jobs.isEmpty { await scan.log(files.known > 0 ? .processed : .noEligible) }
             jobs += files.jobs
             if copyOnly {
-                try await checkSpace(jobs)
+                do { try await checkSpace(jobs) }
+                catch { await scan.log(.failure(error)); throw error }
                 // Reconnected parts keep their own original import. Only new shots
                 // from this scan join the new editorial batch.
-                let batch = UUID()
                 let cutoff = (savePolicy?() ?? (reprocess == nil ? PhotoSavePolicy() : .reviewFirst)).cutoff
                 let firstNew = jobs.count - files.jobs.count
                 let note = files.jobs.isEmpty ? nil : takeFocusNote?()
@@ -328,12 +333,14 @@ final class CameraImport {
                 }
                 do { try await history.enqueue(jobs, source: catalog.name) }
                 catch {
+                    await scan.log(.storage)
                     if note != nil { restoreFocusNote?() }
                     throw error
                 }
             } else {
                 try await history.enqueue(files.jobs)
             }
+            for job in jobs { await PhotoTrace(history, job, .queue).log(.queued) }
         } else if jobs.isEmpty {
             return state
         } else {
@@ -438,6 +445,14 @@ final class CameraImport {
         let error: Error?
     }
 
+    private func download(_ job: PhotoJob, _ path: String, _ url: URL) async throws {
+        let trace = PhotoTrace(history, job, .download)
+        try await trace.run {
+            try await service.download(path: path, to: url)
+            trace.bytes = PhotoTrace.size(url)
+        }
+    }
+
     private func transferWorker(_ pool: TransferPool) async {
         while let work = await pool.next() {
             let error: Error?
@@ -445,14 +460,19 @@ final class CameraImport {
                 try Task.checkCancellation()
                 switch work.kind {
                 case .raw(let url, let path):
-                    try await service.uploadRAW(url, path: path)
+                    try await PhotoTrace(history, work.job, .original, bytes: PhotoTrace.size(url)).run {
+                        try await service.uploadRAW(url, path: path)
+                    }
                 case .previews(let files):
-                    try await service.uploadPreviews(files, uploaded: { [self] in
-                        markPreview(work.job, count: (previewProgress[work.job.id] ?? 0) + 1)
-                    }) {}
+                    let bytes = files.reduce(Int64(0)) { $0 + (PhotoTrace.size($1.url) ?? 0) }
+                    try await PhotoTrace(history, work.job, .preview, bytes: bytes).run {
+                        try await service.uploadPreviews(files, uploaded: { [self] in
+                            markPreview(work.job, count: (previewProgress[work.job.id] ?? 0) + 1)
+                        }) {}
+                    }
                 case .edit(let url, let path):
-                    try await service.download(path: path, to: url)
-                    do { try await processor.validateResult(url) }
+                    try await download(work.job, path, url)
+                    do { try await PhotoTrace(history, work.job, .cache).run { try await processor.validateResult(url) } }
                     catch PhotoProcessor.ProcessingError.invalidResult {
                         try? FileManager.default.removeItem(at: url)
                         throw PhotoProcessor.ProcessingError.invalidResult
@@ -555,6 +575,7 @@ final class CameraImport {
                     } else if retryable(error), let delay = retryWait(error) {
                         // The request may have reached Storage despite a lost
                         // response. Re-enter through photo_status after backoff.
+                        await PhotoTrace(history, result.work.job, .queue).log(.backoff)
                         retries.append((result.work.job, ContinuousClock.now.advanced(by: delay), result.work.isRAW))
                         announce(.offline, detail: error.localizedDescription + " Transfer queued on this iPhone.")
                     } else { throw error }
@@ -620,6 +641,8 @@ final class CameraImport {
                     }
                     jobs.append(blocked)
                     choice = request.value
+                } else if request.value == .retry {
+                    await history.diagnose(request.key, nil, .retry, .blocked, local: true)
                 }
             }
 
@@ -674,6 +697,7 @@ final class CameraImport {
                         // Ordinary status/selection/download failures should not
                         // monopolize the journal consumer. Explicit Retry/Skip
                         // keeps its existing targeted recovery semantics.
+                        await PhotoTrace(history, job, .queue).log(.backoff)
                         retries.append((job, ContinuousClock.now.advanced(by: delay), false))
                         announce(.offline, detail: error.localizedDescription + " Retrying this job automatically.")
                         outcome = .deferred
@@ -824,14 +848,14 @@ final class CameraImport {
 
     private func open(_ job: inout PhotoJob) async throws -> PhotoStatus {
         try Task.checkCancellation()
-        if job.started { return try await service.status(job: job.id) }
-        let status: PhotoStatus
-        if let selected = job.selection {
-            status = try await service.keep(job: selected.parent, pick: selected.choice.pick)
-        } else if let batch = job.batch, let part = job.part {
-            status = try await service.beginBatch(job: job.id, formats: job.formats, batch: batch, part: part)
-        } else {
-            status = try await service.begin(job: job.id, formats: job.formats)
+        if job.started { return try await PhotoTrace(history, job, .status).run { try await service.status(job: job.id) } }
+        let status = try await PhotoTrace(history, job, .manifest).run {
+            if let selected = job.selection {
+                return try await service.keep(job: selected.parent, pick: selected.choice.pick)
+            } else if let batch = job.batch, let part = job.part {
+                return try await service.beginBatch(job: job.id, formats: job.formats, batch: batch, part: part)
+            }
+            return try await service.begin(job: job.id, formats: job.formats)
         }
         job.started = true
         try await history.store(job)
@@ -930,7 +954,11 @@ final class CameraImport {
             }
             status = try await service.action(job: job.id, action: .cancelled)
         } else if recovery == .retry, status.stage == .failed {
-            status = try await service.action(job: job.id, action: .retry)
+            let retry = PhotoTrace(history, job, .retry)
+            await retry.log(.workerRetry)
+            status = try await retry.run { try await service.action(job: job.id, action: .retry) }
+        } else if recovery == .retry {
+            await PhotoTrace(history, job, .retry).log(.localRetry)
         }
         recovery = nil
 
@@ -1011,8 +1039,13 @@ final class CameraImport {
                     let file = picked.original
                     guard path == prefix + "raw/\(index).\(file.fileExtension)" else { throw PhotoServiceError.invalidResponse }
                     let limit = file.isRAW && job.selection != nil ? RawParts.maximum : RawParts.singleLimit
-                    guard file.byteCount <= Int64(limit) else { throw PhotoServiceError.invalidRAW }
+                    let trace = PhotoTrace(history, job, .original, bytes: file.byteCount)
+                    guard file.byteCount <= Int64(limit) else {
+                        await trace.log(.oversized)
+                        throw PhotoServiceError.invalidRAW
+                    }
                     guard let original = await history.staged(job, index) else {
+                        await trace.log(.missing)
                         if file.isPhoneStill { throw InboxError.incomplete }
                         throw ImportFailure.needsCard(file.name)
                     }
@@ -1022,7 +1055,7 @@ final class CameraImport {
                         // Ready child is persisted by open() before transferring.
                         return .transfer(TransferWork(job: job, kind: .raw(original, path)))
                     }
-                    try await service.uploadRAW(original, path: path)
+                    try await trace.run { try await service.uploadRAW(original, path: path) }
                     wait = false
                 } else {
                     announce(.queued, picked.original, detail: "Original received. Waiting for processing.")
@@ -1067,7 +1100,7 @@ final class CameraImport {
                         // compete with the automatic winner.
                         if job.candidate != judged {
                             let file = history.deliveryURL(job.id, format: format)
-                            do { try await processor.validateResult(file) }
+                            do { try await PhotoTrace(history, job, .cache).run { try await processor.validateResult(file) } }
                             catch PhotoProcessor.ProcessingError.invalidResult {
                                 try? FileManager.default.removeItem(at: file)
                                 throw PhotoProcessor.ProcessingError.invalidResult
@@ -1096,20 +1129,26 @@ final class CameraImport {
                 try Task.checkCancellation()
                 announce(.confirming, picked.original)
                 if job.directed == true && !job.saved {
-                    let receipt = try await service.action(job: job.id, action: .available)
-                    guard [.ready, .saved, .cancelled].contains(receipt.stage) else { throw PhotoServiceError.invalidResponse }
+                    let receipt = try await PhotoTrace(history, job, .receipt).run {
+                        let response = try await service.action(job: job.id, action: .available)
+                        guard [.ready, .saved, .cancelled].contains(response.stage) else { throw PhotoServiceError.invalidResponse }
+                        return response
+                    }
                     if let choice = receipt.choice, receipt.stage == .ready {
                         try await history.receiveRemoteChoice(job.id, choice: choice)
                     }
                     if try await history.reviewRequest(job.id)?.state == .queued { requestedReview?() }
                 } else {
                     let verified = job.directed == true && job.verified == true
-                    let receipt = try await service.action(job: job.id, action: verified ? .verified : .saved)
-                    guard receipt.stage == .saved else { throw PhotoServiceError.invalidResponse }
+                    try await PhotoTrace(history, job, .receipt).run {
+                        let receipt = try await service.action(job: job.id, action: verified ? .verified : .saved)
+                        guard receipt.stage == .saved else { throw PhotoServiceError.invalidResponse }
+                    }
                 }
                 return .finished
             case .rejected, .saved:
                 if status.stage == .saved, job.shots.first?.original.isPhoneStill == true, !job.delivered {
+                    await PhotoTrace(history, job, .checkpoint).log(.missing)
                     // A remote terminal flag alone does not prove a local Photos write.
                     throw ImportFailure.photoSave("Missing local save receipt. Check Photos and keep the originals.")
                 }
@@ -1117,6 +1156,7 @@ final class CameraImport {
                 try await history.record(job.ids)
                 return .finished
             case .failed:
+                await PhotoTrace(history, job, .worker).log(.failed)
                 announce(.failed, picked?.original ?? job.shots.first?.original)
                 throw ImportFailure.worker(status.detail ?? "Photo processing failed. Retry or cancel this burst.")
             case .cancelled:
@@ -1130,7 +1170,7 @@ final class CameraImport {
                 try await Task.sleep(for: pollInterval)
                 if addedWork { return .submitted }
             }
-            status = try await service.status(job: job.id)
+            status = try await PhotoTrace(history, job, .status).run { try await service.status(job: job.id) }
         }
     }
 
@@ -1146,14 +1186,17 @@ final class CameraImport {
         let durable = recoverJobFailures ? history.deliveryURL(job.id, format: format) : nil
         let output: URL
         if job.originalCopy == true {
-            guard file.isPhoneStill, let supplied = await history.staged(job, 0) else { throw InboxError.incomplete }
+            guard file.isPhoneStill, let supplied = await history.staged(job, 0) else {
+                await PhotoTrace(history, job, .cache).log(.missing)
+                throw InboxError.incomplete
+            }
             output = supplied
-            try await processor.validateSupplied(output, original: file)
+            try await PhotoTrace(history, job, .cache).run { try await processor.validateSupplied(output, original: file) }
         } else {
             output = durable ?? downloaded
         }
         if job.originalCopy != true && FileManager.default.fileExists(atPath: output.path) {
-            do { try await processor.validateResult(output) }
+            do { try await PhotoTrace(history, job, .cache).run { try await processor.validateResult(output) } }
             catch PhotoProcessor.ProcessingError.invalidResult {
                 try FileManager.default.removeItem(at: output)
                 if durable != nil { throw PhotoProcessor.ProcessingError.invalidResult }
@@ -1161,14 +1204,16 @@ final class CameraImport {
         }
         if job.originalCopy != true && !FileManager.default.fileExists(atPath: output.path) {
             announce(.downloading, file)
-            try await service.download(path: result, to: output)
-            try await processor.validateResult(output)
+            try await download(job, result, output)
+            try await PhotoTrace(history, job, .cache).run { try await processor.validateResult(output) }
         }
         if job.originalCopy != true { try await history.markReceived(job.id) }
         if verdict?.decision == .review {
             let preview = try await processor.preview(output)
             try Task.checkCancellation()
-            try await history.offer(delivered, image: output, preview: preview)
+            try await PhotoTrace(history, job, .cache).run {
+                try await history.offer(delivered, image: output, preview: preview)
+            }
             state.suggestionsAdded += 1
             await refreshReview?()
             announce(.recording, file)
@@ -1179,7 +1224,7 @@ final class CameraImport {
         try Task.checkCancellation()
         if let destination {
             announce(.authorizingPhotos)
-            try await destination.prepare()
+            try await PhotoTrace(history, job, .access).run { try await destination.prepare() }
             announce(.saving, file)
             // An add-only library cannot tell us whether a write completed
             // across process death. Only an explicit check can retry it.
@@ -1191,6 +1236,7 @@ final class CameraImport {
                 try await destination.save(output, shot: shot)
             } catch {
                 try await history.store(job) // Known failure. A normal retry is safe.
+                await PhotoTrace(history, job, .save).log(.failure(error))
                 try Task.checkCancellation()
                 if recoverJobFailures { throw ImportFailure.photoSave(error.localizedDescription) }
                 throw error
@@ -1204,7 +1250,12 @@ final class CameraImport {
             state.previews.append(PickPreview(data: thumbnail, filename: file.name, selection: delivered.selection))
         }
         announce(.recording, file)
-        try await history.store(delivered)
+        do { try await history.store(delivered) }
+        catch {
+            await PhotoTrace(history, job, .checkpoint).log(.failure(error))
+            throw error
+        }
+        await PhotoTrace(history, job, .checkpoint).log(.ok)
         // Never claim a comparison was saved for a simulated result or an
         // unsuccessful PhotoKit write. The save receipt above is independent
         // of best-effort comparison-cache storage.
@@ -1262,6 +1313,7 @@ final class CameraImport {
                     var incomplete = false
                     for i in job.shots.indices where await history.staged(job, i) == nil { incomplete = true }
                     if incomplete {
+                        await PhotoTrace(history, job, .copy).log(.missing)
                         if job.shots.first?.original.isPhoneStill == true {
                             stageIssues[job.id] = PhotoJobIssue(kind: .processing, message: InboxError.incomplete.localizedDescription)
                         } else { missingCards.insert(job.id) }
@@ -1285,11 +1337,14 @@ final class CameraImport {
                         announce(.transferring, shot.original)
                         let scratch = try temporaryDirectory()
                         defer { try? FileManager.default.removeItem(at: scratch) }
-                        let copy = try await read(shot.original, to: scratch)
-                        try Task.checkCancellation()
-                        let start = ProcessInfo.processInfo.systemUptime
-                        original = try await history.stage(copy, from: scratch, job: job, index: i)
-                        state.timing.staging += ProcessInfo.processInfo.systemUptime - start
+                        original = try await PhotoTrace(history, job, .copy, bytes: shot.original.byteCount).run {
+                            let copy = try await read(shot.original, to: scratch)
+                            try Task.checkCancellation()
+                            let start = ProcessInfo.processInfo.systemUptime
+                            let staged = try await history.stage(copy, from: scratch, job: job, index: i)
+                            state.timing.staging += ProcessInfo.processInfo.systemUptime - start
+                            return staged
+                        }
                     }
                     state.copied += 1
                     // Any fallback also needs the camera. Join only after the read.

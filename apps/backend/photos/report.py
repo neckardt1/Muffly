@@ -125,6 +125,16 @@ def batch_sql(owner, batch):
       from photos.batches b where b.owner_id='{UUID(str(owner))}' and b.id='{UUID(str(batch))}'"""
 
 
+def client_sql(owner, batch):
+    # Also works before photo_begin. Do not depend on a worker row for attribution.
+    return f"""select row_to_json(r) from (
+      select dense_rank() over(order by job) as correlation, phone_only, part, frame,
+        server_stage, receipt, confirmed, occurred, recorded, stage, code, attempt, bytes, http
+      from photos.client_report('{UUID(str(owner))}','{UUID(str(batch))}')
+      order by occurred, recorded
+    ) r"""
+
+
 def batch_report(owner, batch, minutes):
     snapshot = db(batch_sql(owner, batch))
     if not snapshot:
@@ -168,7 +178,10 @@ if __name__ == '__main__':
     parser.add_argument('--minutes',type=int,default=15)
     parser.add_argument('--owner',help='Confirmed account email for one private import')
     parser.add_argument('--batch',type=UUID)
+    parser.add_argument('--client',action='store_true',help='Private seven-day phone trace for this owner and batch')
     args = parser.parse_args()
+    if args.client and args.owner is None:
+        parser.error('Supply both --owner and --batch for a client trace.')
     if (args.owner is None) != (args.batch is None):
         parser.error('Supply both --owner and --batch.')
     minutes = args.minutes
@@ -177,7 +190,11 @@ if __name__ == '__main__':
     configure_database()
     os.environ['PGOPTIONS'] = '-c default_transaction_read_only=on -c statement_timeout=5000'
     if args.owner is not None:
-        batch_report(account(args.owner),args.batch,minutes)
+        owner = account(args.owner)
+        if args.client:
+            print(db(client_sql(owner,args.batch)) or 'No retained phone events. Offline or older clients may have none.')
+        else:
+            batch_report(owner,args.batch,minutes)
         raise SystemExit
     print('Queue',json.loads(db(QUEUE)))
     try:
