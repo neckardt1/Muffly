@@ -834,6 +834,9 @@ struct ImportTests {
         }
         #expect(!events.contains { $0.safeToUnplug || $0.canBackground })
         #expect(events.last?.copied == 1)
+        let trace = try await history().diagnostics()
+        #expect(trace.contains { $0.stage == .copy && $0.local && $0.code == .missing })
+        #expect(!String(decoding: try JSONEncoder().encode(trace), as: UTF8.self).contains("winner"))
         #expect(service.events.isEmpty)
         let db = try history()
         let first = try #require(try await db.pending().first)
@@ -941,12 +944,131 @@ struct ImportTests {
         #expect(result.picked == 1)
     }
 
+    @Test func selectedRawRetryChecksTheNewLimitBeforeLookingForItsStagedFile() async throws {
+        defer { clean() }
+        let db = try history()
+        let limit: Int64 = 128 * 1024 * 1024
+        service.onStatus = { [service] id in
+            PhotoStatus(stage: .needRaw, pick: 0, raw: "\(service.userID)/\(id)/raw/0.dng".lowercased())
+        }
+        defer { service.onStatus = nil }
+        for size in [52_428_801, limit, limit + 1] {
+            let choice = PhotoChoice(pick: 0, score: nil, auto: nil, job: UUID())
+            let file = CameraFile(id: UUID().uuidString, name: "sample.dng", folder: "sample",
+                                  byteCount: size, capturedAt: nil)
+            let job = PhotoJob(id: choice.job, shots: [Shot(original: file, companion: nil)], started: true,
+                               selection: RankedFrame(parent: UUID(), rank: 1, choice: choice), batch: UUID())
+            try await db.enqueue([job])
+            let engine = try importer()
+            await #expect(throws: (any Error).self) {
+                try await engine.run(source: nil, recovery: .retry, recoveryJob: job.id) { _ in }
+            }
+            let originals = try await db.diagnostics().filter { $0.job == job.id && $0.stage == .original }
+            #expect(originals.map(\.code) == [size > limit ? .oversized : .missing])
+            #expect(originals.first?.bytes == size && originals.first?.http == nil)
+            try await db.record(job.ids)
+        }
+        #expect(service.rawPaths.isEmpty)
+    }
+
+    @Test func retryCanStopBeforeOriginalUploadWithoutAWorkerRetry() async throws {
+        defer { clean() }
+        let db = try history()
+        for size: Int64 in [52_428_801, 123] {
+            let second = CameraFile(id: "synthetic", name: "sample.dng", folder: "sample",
+                                    byteCount: size, capturedAt: nil)
+            let job = PhotoJob(shots: [Shot(original: file("one.arw", 0), companion: nil),
+                                       Shot(original: second, companion: nil)], started: true, batch: UUID())
+            try await db.enqueue([job])
+            service.steps = [.needRaw]
+            let engine = try importer()
+            await #expect(throws: (any Error).self) {
+                try await engine.run(source: nil, recovery: .retry, recoveryJob: job.id) { _ in }
+            }
+            let trace = try await db.diagnostics().filter { $0.job == job.id }
+            #expect(trace.contains { $0.code == .localRetry })
+            #expect(trace.last?.stage == .original && trace.last?.bytes == size)
+            #expect(trace.last?.code == (size > 52_428_800 ? .oversized : .missing))
+            #expect(trace.last?.http == nil && !service.events.contains("retry") && service.rawPaths.isEmpty)
+            try await db.record(job.ids)
+        }
+    }
+
+    @Test func diagnosticPagesIsolateRejectionsAndStopAcrossAccountChanges() async throws {
+        defer { clean() }
+        let db = try history()
+        for _ in 0..<34 { await db.diagnose(UUID(), nil, .queue, .queued, local: true) }
+        let first = try await db.diagnostics(pendingOnly: true)
+        let owner = db.owner
+        var active = owner
+        var pages = 0
+        let scoped = PhotoDiagnostic.scoped(to: owner, active: { active }) { page in
+            pages += 1
+            active = UUID()
+            return page.map { _ in .accepted }
+        }
+        await #expect(throws: CancellationError.self) { try await db.flushDiagnostics(using: scoped) }
+        await #expect(throws: CancellationError.self) { try await db.flushDiagnostics(using: scoped) }
+        #expect(pages == 1)
+        await #expect(throws: PhotoServiceError.self) {
+            try await db.flushDiagnostics { _ in throw PhotoServiceError.http(403) }
+        }
+        await #expect(throws: PhotoServiceError.self) { try await db.flushDiagnostics { _ in [.accepted] } }
+        #expect(try await db.diagnostics(pendingOnly: true) == first)
+        let all = try await db.diagnostics()
+        var seen = [UUID]()
+        try await db.flushDiagnostics { page in
+            seen.append(contentsOf: page.map(\.id))
+            return page.map { $0.id == first[0].id ? .rejected : $0.id == first[1].id ? .expired : .accepted }
+        }
+        #expect(seen == all.map(\.id))
+        #expect(try await db.diagnostics(pendingOnly: true).isEmpty)
+    }
+
+    @Test func diagnosticOutboxReplaysExactIDsAfterLostReplyAndIsBoundedPerOwner() async throws {
+        defer { clean() }
+        let db = try history()
+        let batch = UUID(), job = UUID()
+        await db.diagnose(job, batch, .queue, .queued, local: true, occurred: Date(timeIntervalSince1970: 1))
+        #expect(try await db.diagnostics().isEmpty)
+        let upload = PhotoTrace(db, job, batch, .original, bytes: 54321)
+        await #expect(throws: PhotoServiceError.self) {
+            try await upload.run { throw PhotoServiceError.http(413) }
+        }
+        let events = try await db.diagnostics()
+        #expect(events.map(\.code) == [.started, .http])
+        #expect(events.last?.http == 413 && events.last?.bytes == 54321)
+        #expect(events.first?.attempt == events.last?.attempt)
+        let other = try ImportHistory(root: root, owner: UUID())
+        #expect(try await other.diagnostics().isEmpty)
+        await #expect(throws: URLError.self) {
+            try await db.flushDiagnostics { sent in
+                #expect(sent == events)
+                throw URLError(.networkConnectionLost)
+            }
+        }
+        let resumed = try history()
+        try await resumed.flushDiagnostics { sent in
+            #expect(sent == events)
+            return [.accepted, .accepted]
+        }
+        #expect(try await resumed.diagnostics(pendingOnly: true).isEmpty)
+        #expect(try await resumed.diagnostics() == events)
+        for _ in 0...1024 { await resumed.diagnose(job, batch, .queue, .queued, local: true) }
+        #expect(try await resumed.diagnostics().count == 1024)
+        #expect(try await resumed.diagnostics(pendingOnly: true).count == 32)
+        #expect(try await other.diagnostics().isEmpty)
+    }
+
     @Test func failedPhotoKitWriteNeverAcknowledgesAndReadyResultResumesWithoutCard() async throws {
         defer { clean() }
         library.fail = true
         await #expect(throws: SaveError.self) { try await importer().run(source: Card()) { _ in } }
         #expect(try await history().processed().isEmpty)
         #expect(!service.events.contains("saved"))
+        let trace = try await history().diagnostics()
+        #expect(trace.contains { $0.stage == .save && $0.code == .failed })
+        #expect(!trace.contains { $0.stage == .receipt })
         library.fail = false
         service.steps = [.ready]
         let result = try await importer().run(source: nil) { _ in }
@@ -958,6 +1080,9 @@ struct ImportTests {
         defer { clean() }
         service.dropReceipt = true
         await #expect(throws: URLError.self) { try await importer().run(source: Card()) { _ in } }
+        let trace = try await history().diagnostics()
+        #expect(trace.contains { $0.stage == .checkpoint && $0.code == .ok })
+        #expect(trace.last?.stage == .receipt && trace.last?.code != .ok)
         #expect(try await history().pending().first?.saved == true)
         service.steps = [.saved]
         let result = try await importer().run(source: nil) { _ in }
@@ -991,6 +1116,9 @@ struct ImportTests {
         #expect(try await history().processed().isEmpty)
         let result = try await importer().run(source: nil, recovery: .retry) { _ in }
         #expect(service.events.suffix(2) == ["status", "retry"])
+        let trace = try await history().diagnostics()
+        #expect(trace.contains { $0.stage == .worker && $0.code == .failed })
+        #expect(trace.contains { $0.stage == .retry && $0.code == .workerRetry })
         #expect(result.reviewed == 2 && result.picked == 0)
         #expect(try await history().processed().count == 4)
         #expect(service.rawPaths.isEmpty)

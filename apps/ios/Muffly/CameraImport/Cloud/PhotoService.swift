@@ -260,9 +260,23 @@ final class SupabasePhotoService: PhotoService {
         self.wifiOrWired = wifiOrWired
     }
 
+    func sendDiagnostics(_ events: [PhotoDiagnostic]) async throws -> [PhotoDiagnostic.Outcome] {
+        guard !PhotoNetworkPolicy.waitsForWiFi(allowsCellular: allowCellular(), wifiOrWired: wifiOrWired())
+        else { throw URLError(.notConnectedToInternet) }
+        struct Payload: Encodable { let p_owner: UUID; let p_events: [PhotoDiagnostic] }
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .millisecondsSince1970
+        let body = try encoder.encode(Payload(p_owner: userID, p_events: events))
+        let data = try await send("rest/v1/rpc/photo_record_diagnostics", type: "application/json", body: body)
+        return try JSONDecoder().decode([PhotoDiagnostic.Outcome].self, from: data)
+    }
+
     // There is intentionally no owner-wide barrier. The background session
     // reconciles only the exact storage request about to be (re)attempted.
     private func waitForNetwork() async throws {
+        if PhotoNetworkPolicy.waitsForWiFi(allowsCellular: allowCellular(), wifiOrWired: wifiOrWired()) {
+            await PhotoTrace.current?.log(.waitingWifi)
+        }
         while PhotoNetworkPolicy.waitsForWiFi(allowsCellular: allowCellular(), wifiOrWired: wifiOrWired()) {
             try await Task.sleep(for: .seconds(1))
         }
@@ -475,6 +489,16 @@ final class SupabasePhotoService: PhotoService {
     private func send(_ path: String, type: String? = nil, body: Data? = nil,
                       upload: URL? = nil, download: URL? = nil, video: UUID? = nil,
                       queued: @MainActor () -> Void = {}) async throws -> Data {
+        if let part = PhotoTrace.current?.partRequest(path, upload: upload) {
+            return try await part.run {
+                try await perform(path, type, body, upload, download, video, queued)
+            }
+        }
+        return try await perform(path, type, body, upload, download, video, queued)
+    }
+
+    private func perform(_ path: String, _ type: String?, _ body: Data?, _ upload: URL?, _ download: URL?,
+                         _ video: UUID?, _ queued: @MainActor () -> Void) async throws -> Data {
         var request = URLRequest(url: PhotoProject.url.appending(path: path), cachePolicy: .reloadIgnoringLocalCacheData)
         request.httpMethod = download == nil ? "POST" : "GET"
         request.setValue(PhotoProject.key, forHTTPHeaderField: "apikey")
@@ -522,6 +546,7 @@ final class SupabasePhotoService: PhotoService {
             guard let code = (response as? HTTPURLResponse)?.statusCode else {
                 throw PhotoServiceError.invalidResponse
             }
+            PhotoTrace.current?.http = code
             if code == 401 && !refresh { continue }
             if code == 400, let error = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                error["error"] as? String == "Duplicate" || error["statusCode"] as? String == "409" {

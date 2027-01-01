@@ -294,3 +294,37 @@ Apply the additive migration first, then the idle worker, then the client.
 For rollback, pause new multipart submissions first. Keep a compatible worker
 through any active multipart edits. A legacy worker sees no single RAW for
 these jobs and cannot drain them. Preserve the manifest, parts and staged file.
+
+For the same authorized import, add `--client` to the private report command
+after deploying the diagnostic migration. This reads the seven-day phone
+timeline instead of the worker journal. For an import that never registered,
+use the owner's opaque batch ID from `photos.client_events` for the authorized
+time window. The private SQL reader `photos.client_report(owner_uuid, batch_uuid)`
+also accepts null for legacy unbatched rows. Never infer the owner from a job ID.
+
+- Read by device `occurred`, checking server `recorded` for late sync. Correlation
+  numbers group one job within this output. Attempts count operations per job
+  and stage in the retained phone history, independent of worker attempts.
+- `phone_only` marks a local observation before a verified job. For a retry,
+  follow `retry/tap` through the issue reason, `blocked`, status failure,
+  `localRetry` or `workerRetry`. Only the last path requests another worker run.
+  `original/missing` or `oversized` without HTTP stopped locally. An HTTP
+  rejection includes its actual status. Preview bytes cover the group. On
+  multipart clients, check the plan and individual part requests separately
+  from the original byte total (`partPlan` and `partUpload`).
+- Match part/frame to the ordinary report for worker failures. Server fields
+  are current snapshots. Check download, cache, Photos access/write failure,
+  local checkpoint and remote receipt separately. An available review is
+  distinct from a save. Never repeat an uncertain Photos write from a trace.
+- Evidence is best effort. The per-account phone outbox keeps the newest 1,024
+  events and prunes on use. Replays reuse event IDs. Hosted storage keeps 4,096
+  per owner and hides expired rows immediately. Verify the hourly pg_cron purge
+  before client rollout. Sample imports stay local. A missing event cannot
+  prove that an action did not occur.
+
+The local SQLite `photo_diagnostics.delivery` column distinguishes pending,
+accepted, rejected and expired events until pruning. A stale or malformed row
+cannot reject its neighbors. Missing and foreign jobs give the same rejection.
+An authentication failure, changed owner or incomplete response leaves the
+page pending. The sender retries with bounded backoff and resumes on a later
+event or foreground entry. Inspect only the authorized owner's database.

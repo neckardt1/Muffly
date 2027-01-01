@@ -196,6 +196,8 @@ struct PhotoJob: Codable, Sendable {
 /// Each sign-in owns a separate database. A manifest is durable before its first network request.
 actor ImportHistory {
     private let database: OpaquePointer
+    private var diagnosticSender: PhotoDiagnostic.Sender?
+    private var flushing = false
     nonisolated let owner: UUID
     nonisolated let directory: URL
 
@@ -209,6 +211,10 @@ actor ImportHistory {
         directory = folder
         var handle: OpaquePointer?
         let schema = """
+            CREATE TABLE IF NOT EXISTS photo_diagnostics (
+                id TEXT PRIMARY KEY, job TEXT, stage TEXT, attempt INTEGER, occurred REAL,
+                delivery TEXT NOT NULL DEFAULT 'pending', event BLOB);
+            CREATE INDEX IF NOT EXISTS diagnostic_attempt ON photo_diagnostics(job,stage,attempt);
             CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS pending (id TEXT PRIMARY KEY, manifest BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS suggestions (id TEXT PRIMARY KEY, captured REAL NOT NULL, manifest BLOB NOT NULL);
@@ -246,6 +252,96 @@ actor ImportHistory {
     }
 
     deinit { sqlite3_close(database) }
+
+    // Best effort: queue health and Photos receipts must never depend on diagnostics.
+    @discardableResult
+    func diagnose(_ job: UUID, _ batch: UUID?, _ stage: PhotoDiagnostic.Stage, _ code: PhotoDiagnostic.Code,
+                  local: Bool = false, bytes: Int64? = nil, http: Int? = nil, attempt: Int? = nil,
+                  occurred: Date = Date()) -> Int? {
+        do {
+            var number = attempt ?? 1
+            if attempt == nil {
+                try query("SELECT coalesce(max(attempt),0)+1 FROM photo_diagnostics WHERE job=? AND stage=?",
+                          [job.uuidString, stage.rawValue]) { number = Int(sqlite3_column_int($0, 0)) }
+            }
+            let event = PhotoDiagnostic(id: UUID(), job: job, batch: batch, local: local, stage: stage, code: code,
+                                        occurred: occurred, attempt: number,
+                                        bytes: bytes.flatMap { (0...1_099_511_627_776).contains($0) ? $0 : nil },
+                                        http: http.flatMap { (100...599).contains($0) ? $0 : nil })
+            try transaction {
+                try query("INSERT INTO photo_diagnostics(id,job,stage,attempt,occurred,event) VALUES(?,?,?,?,?,?)",
+                          [event.id.uuidString, job.uuidString, stage.rawValue, String(number),
+                           String(event.occurred.timeIntervalSince1970)], try JSONEncoder().encode(event))
+                try pruneDiagnostics()
+            }
+            scheduleDiagnostics()
+            return number
+        } catch { return nil }
+    }
+
+    private func pruneDiagnostics() throws {
+        try query("""
+            DELETE FROM photo_diagnostics WHERE occurred < ? OR rowid <=
+              (SELECT rowid FROM photo_diagnostics ORDER BY rowid DESC LIMIT 1 OFFSET 1024)
+            """, [String(Date().timeIntervalSince1970 - 7 * 86400)])
+    }
+
+    func diagnostics(pendingOnly: Bool = false) throws -> [PhotoDiagnostic] {
+        try pruneDiagnostics()
+        let clause = pendingOnly ? "AND delivery='pending' ORDER BY rowid LIMIT 32" : "ORDER BY rowid"
+        while true {
+            var events = [PhotoDiagnostic]()
+            var broken = [String]()
+            try query("SELECT id,event FROM photo_diagnostics WHERE event IS NOT NULL " + clause) { row in
+                let id = String(cString: sqlite3_column_text(row, 0))
+                guard let bytes = sqlite3_column_blob(row, 1) else { broken.append(id); return }
+                let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(row, 1)))
+                guard let event = try? JSONDecoder().decode(PhotoDiagnostic.self, from: data),
+                      event.id.uuidString == id else { broken.append(id); return }
+                events.append(event)
+            }
+            for id in broken {
+                try query("UPDATE photo_diagnostics SET delivery='rejected', event=NULL WHERE id=?", [id])
+            }
+            if !events.isEmpty || broken.isEmpty || !pendingOnly { return events }
+        }
+    }
+
+    func flushDiagnostics(using send: PhotoDiagnostic.Sender) async throws {
+        // At most one retained queue per pass, even if new imports keep arriving.
+        for _ in 0..<32 {
+            let page = try diagnostics(pendingOnly: true)
+            if page.isEmpty { return }
+            let outcomes = try await send(page)
+            guard outcomes.count == page.count else { throw PhotoServiceError.invalidResponse }
+            try transaction {
+                for (event, outcome) in zip(page, outcomes) {
+                    try query("UPDATE photo_diagnostics SET delivery=? WHERE id=?", [outcome.rawValue, event.id.uuidString])
+                }
+            }
+        }
+    }
+
+    func enableDiagnostics(_ sender: @escaping PhotoDiagnostic.Sender) {
+        diagnosticSender = sender
+        scheduleDiagnostics()
+    }
+
+    private func scheduleDiagnostics() {
+        guard let sender = diagnosticSender, !flushing else { return }
+        flushing = true
+        Task {
+            defer { flushing = false }
+            for seconds in [1, 5, 30] {
+                do {
+                    try await Task.sleep(for: .seconds(seconds))
+                    try await PhotoTrace.$current.withValue(nil) { try await flushDiagnostics(using: sender) }
+                    if try diagnostics(pendingOnly: true).isEmpty { return }
+                } catch is CancellationError { return }
+                catch { continue } // Next event or foreground resume also drains the persisted outbox.
+            }
+        }
+    }
 
     func processed() throws -> Set<String> {
         var ids = Set<String>()

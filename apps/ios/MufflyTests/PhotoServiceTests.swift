@@ -24,6 +24,28 @@ struct PhotoServiceTests {
                                     allowCellular: allowCellular, wifiOrWired: wifiOrWired, token: token)
     }
 
+    @Test func diagnosticsRespectWiFiAndUseAnAuthenticatedTypedEnvelope() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var wifi = false
+        let client = service(wifiOrWired: { wifi })
+        let db = try ImportHistory(root: root, owner: client.userID)
+        await db.diagnose(job, nil, .source, .noEligible, local: true)
+        let events = try await db.diagnostics()
+        await #expect(throws: URLError.self) { try await client.sendDiagnostics(events) }
+        let trace = PhotoTrace(db, job, nil, .manifest, local: true)
+        let waiting = Task { try await trace.run { try await client.begin(job: job, formats: ["arw","dng"]) } }
+        for _ in 0..<100 {
+            if try await db.diagnostics().last?.code == .waitingWifi { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(try await db.diagnostics().last?.code == .waitingWifi)
+        wifi = true
+        _ = try await waiting.value
+        #expect(try await db.diagnostics().last?.http == 200)
+        #expect(try await client.sendDiagnostics(events) == [.accepted])
+    }
+
     @Test func matchesEditFormatAndEditionBeforeReplacingAnExistingFile() async throws {
         let client = service()
         let file = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString + ".heic")
@@ -176,17 +198,32 @@ struct PhotoServiceTests {
 
         let path = child + "/raw/0.arw"
         var calls = 0
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try ImportHistory(root: root, owner: UUID(uuidString: owner)!)
+        let batch = UUID()
+        func upload(_ client: SupabasePhotoService) async throws {
+            let trace = PhotoTrace(db, UUID(uuidString: keeper)!, batch, .original, bytes: PhotoTrace.size(file))
+            try await trace.run { try await client.uploadRAW(file, path: path) }
+        }
         let first = service(token: { _ in calls += 1; return "parts-\(calls)" })
         do {
-            try await first.uploadRAW(file, path: path)
+            try await upload(first)
             Issue.record("First response should have been lost")
         } catch PhotoServiceError.http(503) {}
         #expect(calls == 2)
         let resumed = service(token: { _ in calls += 1; return "parts-\(calls)" })
-        try await resumed.uploadRAW(file, path: path)
+        try await upload(resumed)
         #expect(calls == 5)
+        let events = try await db.diagnostics()
+        let parts = events.filter { $0.stage == .partUpload && $0.code != .started }
+        #expect(parts.map(\.http) == [503, 200])
+        #expect(parts.map(\.bytes) == [33_554_432, 18_874_369])
+        #expect(parts.map(\.attempt) == [1, 2])
+        #expect(events.filter { $0.stage == .partPlan && $0.code == .ok }.map(\.http) == [200, 200, 200])
+        #expect(events.filter { $0.stage == .original && $0.code == .ok }.map(\.bytes) == [52_428_801])
         #expect(resumed.usage.rawUploaded == 18 * 1024 * 1024 + 1)
-        try await resumed.uploadRAW(file, path: path)
+        try await upload(resumed)
         #expect(calls == 6)
         for invalid in [child + "/raw/0.heic", child + "/raw/1.arw", path + ".part0",
                         path.replacingOccurrences(of: owner, with: suggestion)] {
@@ -195,16 +232,18 @@ struct PhotoServiceTests {
         #expect(calls == 6)
         let legacy = service(token: { _ in "parts-legacy" })
         do {
-            try await legacy.uploadRAW(file, path: path)
+            try await upload(legacy)
             Issue.record("Missing multipart support must block this job")
         } catch PhotoServiceError.rawPartsUnavailable {}
         let mismatch = service(token: { _ in "parts-mismatch" })
         do {
-            try await mismatch.uploadRAW(file, path: path)
+            try await upload(mismatch)
             Issue.record("Changed parts must not be uploaded")
         } catch ImportFailure.worker(let reason) {
             #expect(reason.contains("Verify the original") && reason.contains("Reprocess photos"))
         }
+        let failedPlans = try await db.diagnostics().filter { $0.stage == .partPlan && $0.code == .http }
+        #expect(failedPlans.map(\.http) == [404, 422])
         let plan = try await RawParts.inspect(file, size: RawParts.singleLimit + 1)
         let temp = try RawParts.temporaryFile()
         defer { try? FileManager.default.removeItem(at: temp) }
@@ -367,6 +406,16 @@ private final class PhotoProtocol: URLProtocol {
         default: return respond(403)
         }
         switch (request.httpMethod, request.url?.path) {
+        case ("POST", "/rest/v1/rpc/photo_record_diagnostics"):
+            guard let fields = try? JSONSerialization.jsonObject(with: body()) as? [String: Any],
+                  (fields["p_owner"] as? String)?.lowercased() == owner,
+                  let events = fields["p_events"] as? [[String: Any]], events.count == 1,
+                  let event = events.first,
+                  Set(event.keys) == ["id", "job", "local", "stage", "code", "attempt", "occurred"],
+                  let stamp = event["occurred"] as? Double, abs(stamp/1000 - Date().timeIntervalSince1970) < 60,
+                  (event["job"] as? String)?.lowercased() == burst,
+                  event["code"] as? String == "noEligible" else { return respond(400) }
+            respond(200, #"["accepted"]"#)
         case ("POST", "/rest/v1/rpc/photo_begin_with_policy")
             where matches(["p_job": burst, "p_batch": keeper, "p_formats": ["arw"], "p_part": 1, "p_count": 3,
                            "p_auto_save_tenths": 0, "p_focus_note": "Top 3 only"]):
