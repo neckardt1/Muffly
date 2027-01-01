@@ -196,14 +196,20 @@ Both renderers export upright 16-bit sRGB PNG from darktable, then use
 with x265, quality 82, 10-bit 4:2:0. This is a high-quality SDR setting specific to
 that encoder. The worker checks dimensions, profile, orientation, bit depth and
 size before publishing. It copies capture and camera information and available
-GPS tags. An invalid or oversized render fails the job. Existing JPEG paths and
+GPS tags. If the tagged HEIC exceeds 50 MiB, the local worker encodes from
+the same full-resolution PNG at quality 76, then 70 if needed. It records
+each oversized attempt as `heic_oversize`. Remote exports retain one attempt
+and the existing local fallback. A still-oversized file (`HeicSizeError`) or
+an invalid render fails before upload. Existing JPEG paths and
 unchanged stills remain valid. Proofs, previews, review images and catalogs stay JPEG.
 
 The worker runs up to three independent jobs, each in its own temporary folder.
 Each burst can fetch two previews at a time. Up to two Codex calls can overlap with one
 two-thread darktable render. The 1120-pixel proofs use early downsampling. The full export
 keeps the full developed dimensions. A stage update renews the active
-30-minute ticket. Cancelled, expired and replaced tickets cannot renew. Codex receives stripped previews and rendered proofs. It returns ranked choices, a legacy
+30-minute ticket. This includes each five minutes spent waiting for the shared render
+slot, acquiring the slot and starting each local HEIC encode. Cancelled, expired and
+replaced tickets cannot renew. Codex receives stripped previews and rendered proofs. It returns ranked choices, a legacy
 frame index or bounded edit values. Local RAW decoding and rendering run in bubblewrap.
 
 ### Local Sony compatibility

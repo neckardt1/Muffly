@@ -1,4 +1,5 @@
 """Bounded, image-only Codex decisions and darktable renders on the Linux VPS."""
+from contextlib import contextmanager
 import json
 from decimal import Decimal
 import math
@@ -153,15 +154,29 @@ def sidecar(ev, vibrance):
 </rdf:Seq></darktable:history></rdf:Description></rdf:RDF></x:xmpmeta>'''
 
 
-def render(folder, raw, name, settings, full=False):
+@contextmanager
+def render_turn(progress, label):
+    # A busy slot can outlast a waiting job's lease. The existing progress
+    # update only renews a matching, unexpired ticket and raises on cancellation.
+    while not render_slot.acquire(timeout=300):
+        progress('Waiting for renderer')
+    try:
+        progress(label)
+        yield
+    finally:
+        render_slot.release()
+
+
+def render(folder, raw, name, settings, progress, full=False):
     (folder/'edit.xmp').write_text(sidecar(*settings))
     if full and name=='result.heic':
-        with timed('darktable_export', render_slot):
-            render_heic(folder, raw, folder/name, sandbox(folder))
+        with timed('darktable_export', render_turn(progress, 'Exporting HEIC')):
+            render_heic(folder, raw, folder/name, sandbox(folder), progress=progress)
         return
     # Keep the original full-size JPEG 95 pipeline for pre-HEIC imports.
     size = [] if full else ['--width','1120','--height','1120','--hq','false']
-    with timed('darktable_export' if full else 'darktable_proof', render_slot):
+    with timed('darktable_export' if full else 'darktable_proof',
+               render_turn(progress, 'Exporting JPEG' if full else 'Rendering proof')):
         darktable(folder,raw,name,sandbox(folder),[*size,'--core','--disable-opencl',
             '--library',':memory:','--conf','plugins/imageio/format/jpeg/quality=95'])
     image = folder/name
@@ -179,7 +194,7 @@ def develop(folder, raw, progress, direction=None, export=None, *, legacy_jpeg=F
         if Path(raw).suffix in ('.jpg','.jpeg'):
             shutil.copyfile(folder/raw,result)
         else:
-            with timed('still_export', render_slot):
+            with timed('still_export', render_turn(progress, 'Preparing original comparison')):
                 subprocess.run(sandbox(folder)+['convert','-limit','memory','256MiB','-limit','disk','768MiB',
                     f'heic:{raw}[0]','-auto-orient','-quality','95',result.name],
                     check=True,capture_output=True,timeout=120)
@@ -192,7 +207,7 @@ def develop(folder, raw, progress, direction=None, export=None, *, legacy_jpeg=F
     for step in range(passes):
         progress(f'Rendering proof {step+1}')
         proof = f'proof-{step}.jpg'
-        render(folder,raw,proof,settings)
+        render(folder,raw,proof,settings,progress)
         progress(f'Inspecting proof {step+1}')
         if phone:
             subprocess.run(sandbox(folder)+['convert',f'jpeg:{proof}[0]','-strip','inspection.jpg'],
@@ -222,5 +237,5 @@ def develop(folder, raw, progress, direction=None, export=None, *, legacy_jpeg=F
         xmp.write_text(sidecar(*settings))
         if export(folder/raw,xmp,target):
             return target
-    render(folder,raw,target.name,settings,full=True)
+    render(folder,raw,target.name,settings,progress,full=True)
     return target

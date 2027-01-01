@@ -642,7 +642,7 @@ def storage(job,path,method='GET',data=None):
             assert data==(b'input' if job['raw'].endswith(('.jpg','.jpeg')) else b'full comparison')
         uploads.append(path)
     return b'input'
-def render(folder,raw,name,settings,full=False):
+def render(folder,raw,name,settings,progress,full=False):
     assert not unchanged and (folder/raw).read_bytes()==b'input'
     if full:
         d=job['direction']
@@ -1242,7 +1242,7 @@ def ask(folder,pictures,*args):
     proofs.wait()
     return dict(ev=.5,vibrance=0)
 
-def full(folder,source,target,sandbox):
+def full(folder,source,target,sandbox,*,progress):
     assert develop.render_slot.locked() and target.name=='result.heic'
     ticket=(folder/source).read_text()[0]
     renders.append(ticket)
