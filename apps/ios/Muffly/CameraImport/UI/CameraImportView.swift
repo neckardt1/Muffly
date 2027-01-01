@@ -129,6 +129,7 @@ struct CameraImportView: View {
             .scrollBounceBehavior(.basedOnSize)
         }
         .background(backdrop.ignoresSafeArea())
+        .modifier(PhotoDisplay(visible: presented && !presenting, preparing: model.preparingLocalPhotos))
         .onChange(of: command, initial: true) {
             guard let action = command else { return }
             command = nil
@@ -332,7 +333,7 @@ struct CameraImportView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("Camera connection details")
             }
-            expandable("Originals", detail: copy.timing.breakdown + "\n\(copy.knownShots) previously imported. Copied RAWs stay on this iPhone until saved or rejected.") {
+            expandable("Originals", detail: copy.timing.breakdown + "\n\(copy.knownShots) previously imported. Copied RAWs stay on this iPhone, including skipped shots. Keep your card as a backup.") {
                 meter("Originals", copy.copied, copy.total, "tray.and.arrow.down", "photos",
                       empty: reading ? "Counting" : (copy.stage == .checking ? "No new RAWs" : "Waiting"),
                       rate: dataRate(copy.liveRates(running: reading && !model.stopped).copy), color: copy.safeToUnplug ? doneColor : .secondary)
@@ -358,9 +359,13 @@ struct CameraImportView: View {
                     get: { model.allowsCellularPhotos }, set: { model.setAllowsCellularPhotos($0) }
                 ))
                 .font(.subheadline).disabled(model.changingPhotoNetwork)
-                expandable("Transfer data", detail: "Photo payload bytes measured this run, including observed partial transfers. Estimates exclude protocol overhead and can grow as the shortlist arrives. Downloads use an estimated 8 MB per pending edit until a measured average is available. Rejected edits need no download.") {
+                expandable("Transfer data", detail: "Sent includes partial attempts. Confirmed counts only uploads acknowledged by photo storage this run. Time uses recent confirmations on this connection. Time covers known missing files and parts. New requests can change it. Downloads assume 8 MB per edit until measured.") {
                     VStack(spacing: 5) {
-                        row("Sent", "\(bytes(state.usage.uploaded))", "arrow.up", color: uploadColor)
+                        row("Sent", bytes(state.usage.uploaded), "arrow.up", color: uploadColor)
+                        row("Confirmed", bytes(state.usage.confirmed.bytes), "checkmark.circle", color: uploadColor)
+                        if let estimate = uploadEstimate {
+                            row("Upload estimate", estimate, "clock")
+                        }
                         row("Known upload", "\(bytes(state.plannedUploadBytes))\(state.burstsDone < state.bursts ? " +" : "")", "chart.bar")
                         row("Received", "\(bytes(state.usage.downloaded))", "arrow.down", color: downloadColor)
                         row("Est. download", state.edits == 0 && state.burstsDone < state.bursts ? "Awaiting shortlist" : "~" + bytes(state.estimatedDownloadBytes), "chart.bar")
@@ -465,6 +470,16 @@ struct CameraImportView: View {
         guard let value = rate.perSecond() else { return nil }
         return value >= 100_000 ? String(format: "~%.1f MB/s", value / 1_000_000) :
             String(format: "~%.1f KB/s", value / 1_000)
+    }
+
+    private var uploadEstimate: String? {
+        guard let remaining = state.remainingUploadBytes, model.processing, !model.stopped, !model.isStopping, !model.waitingForWiFi,
+              state.stage != .offline, state.rawUploadsInFlight + state.previewBurstsInFlight > 0,
+              remaining > 0, let rate = state.usage.confirmed.perSecond(route: PhotoConnectivity.shared.revision)
+        else { return nil }
+        let seconds = Double(remaining) / rate
+        let time = seconds < 60 ? "\(Int(ceil(seconds)))s" : "\(Int(ceil(seconds / 60))) min"
+        return String(format: "~%.1f Mbps · %@", rate * 8 / 1_000_000, time)
     }
 
     private func countRate(_ rate: RollingRate) -> String? {

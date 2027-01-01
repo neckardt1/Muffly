@@ -141,7 +141,8 @@ struct MufflyShell: View {
                         .visible(screen == .work(.books))
                 }
                 if cameraOpened {
-                    CameraImportView(model: camera, command: $photoCommand, presented: screen == .work(.photos))
+                    CameraImportView(model: camera, command: $photoCommand, presented: screen == .work(.photos) &&
+                                     !showApps && !showAccount && browser == nil && !replayingIntro)
                         .visible(screen == .work(.photos))
                 }
                 foreground

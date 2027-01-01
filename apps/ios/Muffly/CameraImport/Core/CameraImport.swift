@@ -34,6 +34,7 @@ struct ImportProgress {
     var rawUploadsInFlight = 0
     var rawUploadsQueued = 0
     var usage = PhotoTransferUsage()
+    var remainingUploadBytes: Int64?
     var plannedUploadBytes: Int64 = 0
     var plannedPreviewBytes: Int64 = 0
     var plannedRAWBytes: Int64 = 0
@@ -136,10 +137,10 @@ enum ImportFailure: LocalizedError {
         case .needsCard(let file): "Reconnect the original card to read \(file)."
         case .worker(let detail), .photoSave(let detail): detail
         case .storage(let required, let available):
-            "Not enough iPhone storage for this copy. Need " +
-            ByteCountFormatter.string(fromByteCount: required, countStyle: .file) + ", have " +
+            "Not enough iPhone storage. Remaining originals need " +
+            ByteCountFormatter.string(fromByteCount: required, countStyle: .file) + " plus room for previews. " +
             ByteCountFormatter.string(fromByteCount: available, countStyle: .file) +
-            ". Free space or choose a smaller folder. Your camera originals are untouched."
+            " free. Free space and reconnect. Copied RAWs stay in Muffly and camera originals are untouched."
         }
     }
 }
@@ -179,7 +180,10 @@ final class CameraImport {
     private var missingCards = Set<UUID>()
     private var previewProgress = [UUID: Int]()
     private var editResults = Set<UUID>()
-    private var uploadPlan = [String: Int64]()
+    private var usageBaseline = PhotoTransferUsage()
+    private var pendingPreviews = [URL: Int64]()
+    private var pendingOriginals = [UUID: Int64]()
+    private var checkingOriginals = Set<UUID>()
     private var releasedCopies = Set<UUID>()
     private var completeCopyReads = [UUID: PhotoJob]()
     private var lastUsagePublish: TimeInterval = 0
@@ -222,7 +226,10 @@ final class CameraImport {
         missingCards.removeAll()
         previewProgress.removeAll()
         editResults.removeAll()
-        uploadPlan.removeAll()
+        usageBaseline = service.usage
+        pendingPreviews.removeAll()
+        pendingOriginals.removeAll()
+        checkingOriginals.removeAll()
         releasedCopies.removeAll()
         completeCopyReads.removeAll()
         lastUsagePublish = 0
@@ -231,7 +238,10 @@ final class CameraImport {
         service.onUsage = { [weak self] in
             guard let self else { return }
             let now = ProcessInfo.processInfo.systemUptime
-            if now - lastUsagePublish >= 0.5 {
+            // The upload callback reconciles the matching pending object
+            // immediately after its acknowledgement. Publish both together.
+            if now - lastUsagePublish >= 0.5,
+               service.usage.confirmed.bytes - usageBaseline.confirmed.bytes == state.usage.confirmed.bytes {
                 lastUsagePublish = now
                 publish()
             }
@@ -366,7 +376,17 @@ final class CameraImport {
         // manifest (including later bursts) before promising it can go away.
         if recovery?.discards != true {
             let start = ProcessInfo.processInfo.systemUptime
-            try await stage(jobs, releaseDuringCopy: copyOnly)
+            do {
+                try await stage(jobs, releaseDuringCopy: copyOnly)
+            } catch {
+                // Another app or the preview cache can consume the headroom
+                // after admission. Recount only slots that still need a copy.
+                if copyOnly, (error as? CocoaError)?.code == .fileWriteOutOfSpace ||
+                    (error as? POSIXError)?.code == .ENOSPC {
+                    try await checkSpace(jobs, interrupted: true)
+                }
+                throw error
+            }
             try Task.checkCancellation()
             for i in jobs.indices {
                 if let issue = stageIssues[jobs[i].id] {
@@ -477,12 +497,12 @@ final class CameraImport {
                 switch work.kind {
                 case .raw(let url, let path):
                     try await PhotoTrace(history, work.job, .original, bytes: PhotoTrace.size(url)).run {
-                        try await service.uploadRAW(url, path: path)
+                        try await uploadOriginal(url, path: path, id: work.job.id)
                     }
                 case .previews(let files):
                     let bytes = files.reduce(Int64(0)) { $0 + (PhotoTrace.size($1.url) ?? 0) }
                     try await PhotoTrace(history, work.job, .preview, bytes: bytes).run {
-                        try await service.uploadPreviews(files, uploaded: { [self] in
+                        try await uploadPreviews(files, uploaded: { [self] in
                             markPreview(work.job, count: (previewProgress[work.job.id] ?? 0) + 1)
                         }) {}
                     }
@@ -767,10 +787,14 @@ final class CameraImport {
     }
 
     private func publish() {
-        state.usage = service.usage
-        state.plannedRAWBytes = uploadPlan.filter { $0.key.hasPrefix("raw:") }.values.reduce(0, +)
-        state.plannedPreviewBytes = uploadPlan.filter { !$0.key.hasPrefix("raw:") }.values.reduce(0, +)
-        state.plannedUploadBytes = state.plannedRAWBytes + state.plannedPreviewBytes
+        state.usage = service.usage.since(usageBaseline)
+        let raw = pendingOriginals.values.reduce(0, +)
+        let previews = pendingPreviews.values.reduce(0, +)
+        let confirmed = state.usage.confirmed
+        state.remainingUploadBytes = checkingOriginals.isEmpty ? raw + previews : nil
+        state.plannedRAWBytes = raw + confirmed.rawBytes
+        state.plannedPreviewBytes = previews + confirmed.bytes - confirmed.rawBytes
+        state.plannedUploadBytes = raw + previews + confirmed.bytes
         let average = state.usage.completedEdits > 0 ?
             state.usage.completedEditBytes / Int64(state.usage.completedEdits) : 8_000_000
         state.estimatedDownloadBytes = state.usage.downloaded + Int64(max(0, state.edits - state.editsDone)) * average
@@ -779,34 +803,42 @@ final class CameraImport {
         update(state)
     }
 
+    // Only schedule objects the server still needs. On an ambiguous failure,
+    // remove the attempt and let the next status check reconstruct the plan.
     private func planPreview(_ files: [PreviewUpload]) {
         for file in files {
-            if let size = try? file.url.resourceValues(forKeys: [.fileSizeKey]).fileSize {
-                uploadPlan[file.url.path] = Int64(size)
-            }
+            pendingPreviews[file.url] = PhotoTrace.size(file.url)
         }
     }
 
-    private func planRAW(_ job: PhotoJob, file: CameraFile) {
-        uploadPlan["raw:" + job.id.uuidString] = max(0, file.byteCount)
+    private func uploadPreviews(_ files: [PreviewUpload], uploaded: @escaping @MainActor () -> Void,
+                                queued: @escaping @MainActor () -> Void) async throws {
+        defer { for file in files { pendingPreviews[file.url] = nil } }
+        try await service.uploadPreviews(files, uploaded: { [self] file in
+            pendingPreviews[file.url] = nil
+            uploaded()
+        }, queued: queued)
+    }
+
+    private func uploadOriginal(_ url: URL, path: String, id: UUID) async throws {
+        defer {
+            checkingOriginals.remove(id)
+            pendingOriginals[id] = nil
+        }
+        try await service.uploadRAW(url, path: path) { [self] remaining in
+            checkingOriginals.remove(id)
+            pendingOriginals[id] = remaining
+            publish()
+        }
     }
 
     private func count(_ jobs: [PhotoJob]) {
         for job in jobs {
             if job.saved { state.picked += 1 }
-            if job.selection != nil {
-                state.edits += 1
-                if !job.started, let file = job.shots.first?.original { planRAW(job, file: file) }
-            }
+            if job.selection != nil { state.edits += 1 }
             else {
                 state.bursts += 1
                 state.previewTotal += job.shots.count
-                for index in job.shots.indices {
-                    let url = previewURL(job, index)
-                    if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize {
-                        uploadPlan[url.path] = Int64(size)
-                    }
-                }
             }
         }
     }
@@ -862,7 +894,7 @@ final class CameraImport {
                 Set(catalog.files.map(\.id)), resume)
     }
 
-    private func checkSpace(_ jobs: [PhotoJob]) async throws {
+    private func checkSpace(_ jobs: [PhotoJob], interrupted: Bool = false) async throws {
         guard let available = capacity(history.directory) else { return }
         var required: Int64 = 0
         for job in jobs {
@@ -870,7 +902,7 @@ final class CameraImport {
                 required += max(0, job.shots[i].original.byteCount)
             }
         }
-        if required > available { throw ImportFailure.storage(required, available) }
+        if interrupted || required > available { throw ImportFailure.storage(required, available) }
     }
 
     private func jobIssue(_ error: Error) -> PhotoJobIssue? {
@@ -964,7 +996,7 @@ final class CameraImport {
             planPreview(files)
             state.current = try Data(contentsOf: files[0].url)
             announce(.uploadingPreview, detail: "\(files.count) previews")
-            try await service.uploadPreviews(files, uploaded: { [self] in
+            try await uploadPreviews(files, uploaded: { [self] in
                 state.previewsSent += 1
                 publish()
             }) { [self] in
@@ -1107,7 +1139,7 @@ final class CameraImport {
                         return .transfer(TransferWork(job: job, kind: .previews(files)))
                     }
                     state.previewsSent = state.previewTotal - files.count
-                    try await service.uploadPreviews(files, uploaded: { [self] in
+                    try await uploadPreviews(files, uploaded: { [self] in
                         state.previewsSent += 1
                         publish()
                     }) {}
@@ -1124,9 +1156,6 @@ final class CameraImport {
                 }
                 let children = try await history.rank(job, choices: choices, shortlist: status.shortlist == true,
                                                       singleAutoPerBurst: recoverJobFailures, directed: status.directed == true)
-                for child in children {
-                    if let file = child.shots.first?.original { planRAW(child, file: file) }
-                }
                 state.suggestionsAdded += choices.count - children.count
                 return .children(children)
             case .needRaw:
@@ -1146,13 +1175,18 @@ final class CameraImport {
                         if file.isPhoneStill { throw InboxError.incomplete }
                         throw ImportFailure.needsCard(file.name)
                     }
-                    planRAW(job, file: file)
+                    // A large file can have any subset of parts outstanding.
+                    // Avoid a speculative ETA until storage returns its manifest.
+                    if file.byteCount > 0 && file.byteCount <= Int64(RawParts.singleLimit) {
+                        pendingOriginals[job.id] = file.byteCount
+                    } else { checkingOriginals.insert(job.id) }
                     announce(.uploadingRAW, file, detail: job.selection?.label)
                     if job.shortlisted {
                         // Ready child is persisted by open() before transferring.
                         return .transfer(TransferWork(job: job, kind: .raw(original, path)))
                     }
-                    try await trace.run { try await service.uploadRAW(original, path: path) }
+                    let jobID = job.id
+                    try await trace.run { try await uploadOriginal(original, path: path, id: jobID) }
                     wait = false
                 } else {
                     announce(.queued, picked.original, detail: "Original received. Waiting for processing.")

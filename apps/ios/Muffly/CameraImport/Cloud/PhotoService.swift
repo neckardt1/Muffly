@@ -15,13 +15,69 @@ enum PhotoResultFormat: String, Codable, Sendable, CaseIterable {
     }
 }
 
+/// Payload acknowledged by this run's photo storage endpoint. Keep attempted
+/// wire bytes separate. Concurrent requests share one wall-clock interval.
+struct ConfirmedUploads: Sendable, Equatable {
+    private struct Sample: Sendable, Equatable {
+        let bytes: Int64
+        let start: TimeInterval
+        let end: TimeInterval
+    }
+
+    private(set) var bytes: Int64 = 0
+    private(set) var rawBytes: Int64 = 0
+    private var revision: UInt?
+    private var samples: [Sample] = []
+
+    mutating func received(_ count: Int64, start: TimeInterval, end: TimeInterval,
+                           startedOn: UInt, finishedOn: UInt, raw: Bool = false) {
+        guard count > 0 else { return }
+        bytes += count
+        if raw { rawBytes += count }
+        if revision != finishedOn {
+            samples.removeAll()
+            revision = finishedOn
+        }
+        guard startedOn == finishedOn, start < end else { return }
+        samples.removeAll { $0.end < end - 60 }
+        if samples.count == 128 { samples.removeFirst() }
+        samples.append(Sample(bytes: count, start: start, end: end))
+    }
+
+    func since(_ baseline: Self) -> Self {
+        var current = self
+        current.bytes -= baseline.bytes
+        current.rawBytes -= baseline.rawBytes
+        return current
+    }
+
+    func perSecond(route: UInt, at now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Double? {
+        guard route == revision else { return nil }
+        let recent = samples.filter { $0.end >= now - 60 && $0.end <= now }
+        guard let last = recent.last, let start = recent.map(\.start).min(), last.end - start >= 0.5 else { return nil }
+        return Double(recent.reduce(0) { $0 + $1.bytes }) / (last.end - start)
+    }
+}
+
 struct PhotoTransferUsage: Sendable, Equatable {
+    var confirmed = ConfirmedUploads()
     var previewUploaded: Int64 = 0
     var rawUploaded: Int64 = 0
     var uploaded: Int64 { previewUploaded + rawUploaded }
     var downloaded: Int64 = 0
     var completedEdits = 0
     var completedEditBytes: Int64 = 0
+
+    // ImportModel can drain twice with one service. Keep fresh rate evidence,
+    // but scope every byte counter to the same interval as the pending work.
+    func since(_ baseline: Self) -> Self {
+        PhotoTransferUsage(confirmed: confirmed.since(baseline.confirmed),
+                           previewUploaded: previewUploaded - baseline.previewUploaded,
+                           rawUploaded: rawUploaded - baseline.rawUploaded,
+                           downloaded: downloaded - baseline.downloaded,
+                           completedEdits: completedEdits - baseline.completedEdits,
+                           completedEditBytes: completedEditBytes - baseline.completedEditBytes)
+    }
 }
 
 enum PhotoNetworkPolicy {
@@ -40,13 +96,17 @@ enum PhotoNetworkPolicy {
 final class PhotoConnectivity {
     static let shared = PhotoConnectivity()
     private(set) var wifiOrWired: Bool?
+    private(set) var revision: UInt = 0
     #if canImport(Network)
     private let monitor = NWPathMonitor()
     private init() {
         monitor.pathUpdateHandler = { [weak self] path in
             let available = path.status == .satisfied &&
                 (path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet))
-            Task { @MainActor in self?.wifiOrWired = available }
+            Task { @MainActor in
+                self?.wifiOrWired = available
+                self?.revision &+= 1
+            }
         }
         monitor.start(queue: DispatchQueue(label: "muffly.photo-connectivity"))
     }
@@ -92,9 +152,9 @@ protocol PhotoService: AnyObject {
     func action(job: UUID, action: PhotoAction) async throws -> PhotoStatus
     func retry(job: UUID, beforeSend: @escaping @MainActor () async throws -> Void) async throws -> PhotoStatus
     func uploadPreview(_ data: Data, job: UUID, index: Int) async throws
-    func uploadPreviews(_ files: [PreviewUpload], uploaded: @escaping @MainActor () -> Void,
+    func uploadPreviews(_ files: [PreviewUpload], uploaded: @escaping @MainActor (PreviewUpload) -> Void,
                         queued: @escaping @MainActor () -> Void) async throws
-    func uploadRAW(_ url: URL, path: String) async throws
+    func uploadRAW(_ url: URL, path: String, remaining: @MainActor (Int64) -> Void) async throws
     func download(path: String, to: URL) async throws
 }
 
@@ -116,12 +176,12 @@ extension PhotoService {
         throw PhotoServiceError.invalidResponse
     }
 
-    func uploadPreviews(_ files: [PreviewUpload], uploaded: @escaping @MainActor () -> Void,
+    func uploadPreviews(_ files: [PreviewUpload], uploaded: @escaping @MainActor (PreviewUpload) -> Void,
                         queued: @escaping @MainActor () -> Void) async throws {
         for file in files {
             try Task.checkCancellation()
             try await uploadPreview(Data(contentsOf: file.url), job: file.job, index: file.index)
-            uploaded()
+            uploaded(file)
         }
     }
 }
@@ -398,7 +458,7 @@ final class SupabasePhotoService: PhotoService {
         try await send(previewPath(job, index, size: data.count), type: "image/jpeg", body: data)
     }
 
-    func uploadPreviews(_ files: [PreviewUpload], uploaded: @escaping @MainActor () -> Void,
+    func uploadPreviews(_ files: [PreviewUpload], uploaded: @escaping @MainActor (PreviewUpload) -> Void,
                         queued: @escaping @MainActor () -> Void) async throws {
         var remaining = Set(files.map(\.url))
         try await withThrowingTaskGroup(of: Void.self) { group in
@@ -409,19 +469,21 @@ final class SupabasePhotoService: PhotoService {
                     try await send(path, type: "image/jpeg", upload: file.url, queued: {
                         if remaining.remove(file.url) != nil && remaining.isEmpty { queued() }
                     })
-                    uploaded()
+                    uploaded(file)
                 }
             }
             try await group.waitForAll()
         }
     }
 
-    func uploadRAW(_ url: URL, path: String) async throws {
+    func uploadRAW(_ url: URL, path: String, remaining: @MainActor (Int64) -> Void = { _ in }) async throws {
         try validate(path, raw: true)
         guard url.isFileURL, let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
               (1...RawParts.maximum).contains(size) else { throw PhotoServiceError.invalidRAW }
         if size <= RawParts.singleLimit {
+            remaining(Int64(size))
             try await send("storage/v1/object/photos/\(path)", type: "application/octet-stream", upload: url)
+            remaining(0)
             return
         }
         guard path.hasSuffix("/raw/0.arw") || path.hasSuffix("/raw/0.dng") else {
@@ -448,12 +510,19 @@ final class SupabasePhotoService: PhotoService {
             return indices
         }
         let indices = try await missing()
+        // A prior process or a lost reply may already account for some parts.
+        // The manifest is authoritative, including the short last part.
+        func partBytes(_ index: Int) -> Int64 { Int64(min(RawParts.chunk, size - index * RawParts.chunk)) }
+        var pending = indices.reduce(Int64(0)) { $0 + partBytes($1) }
+        remaining(pending)
         guard !indices.isEmpty else { return }
         for index in indices {
             let temporary = try RawParts.temporaryFile()
             defer { try? FileManager.default.removeItem(at: temporary) }
             try await plan.stage(index, from: url, to: temporary)
             try await send("storage/v1/object/photos/\(path).part\(index)", type: "application/octet-stream", upload: temporary)
+            pending -= partBytes(index)
+            remaining(pending)
         }
         guard try await missing().isEmpty else { throw PhotoServiceError.transferSettled }
     }
@@ -536,6 +605,10 @@ final class SupabasePhotoService: PhotoService {
             PhotoNetworkPolicy.apply(&request, allowsCellular: allowCellular())
             var data = Data()
             let response: URLResponse
+            // Multipart scratch can be gone by the time URLSession replies.
+            let payload = upload.flatMap { try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize } ?? body?.count ?? 0
+            let route = PhotoConnectivity.shared.revision
+            let started = ProcessInfo.processInfo.systemUptime
             var temporary: URL?
             defer { if let temporary { try? FileManager.default.removeItem(at: temporary) } }
             if let upload, let transfers {
@@ -573,6 +646,11 @@ final class SupabasePhotoService: PhotoService {
                 throw PhotoServiceError.http(409)
             }
             guard (200...299).contains(code) else { throw PhotoServiceError.http(code) }
+            if download == nil, path.hasPrefix("storage/v1/object/photos/"), response.url == request.url {
+                usage.confirmed.received(Int64(payload), start: started, end: ProcessInfo.processInfo.systemUptime,
+                                         startedOn: route, finishedOn: PhotoConnectivity.shared.revision,
+                                         raw: path.contains("/raw/"))
+            }
             if let download {
                 guard let format = PhotoResultFormat(rawValue: request.url?.pathExtension ?? ""),
                       response.mimeType == format.mimeType else { throw PhotoServiceError.invalidResponse }

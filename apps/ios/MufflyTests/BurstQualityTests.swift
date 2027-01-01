@@ -146,8 +146,9 @@ struct BurstQualityTests {
         let jpeg = BurstFixtures.jpeg(BurstFixtures.render(.motion, 0, 0))
         try BurstFixtures.embedded(jpeg).write(to: file)
         let raw = CameraFile(id: "private-id", name: file.lastPathComponent, folder: "", byteCount: 0, capturedAt: nil)
-        let digest = try RAWFingerprint.read(file, file: raw).sha256
-        let frame = CameraInventory.Frame(parent: scope.parent, slot: scope.slot, source: raw.id, sha256: digest,
+        let (bytes, digest) = try RAWFingerprint.read(file, file: raw)
+        let frame = CameraInventory.Frame(parent: scope.parent, slot: scope.slot, source: raw.id,
+                                          bytes: bytes, sha256: digest,
                                           local: file, curation: .pending, edit: nil, edition: nil, exported: nil)
         let inventory = CameraInventory(owner: scope.owner, batch: scope.batch, expected: 1, frames: [frame])
         let other = CameraInventory(owner: UUID(), batch: scope.batch, expected: 1, frames: [frame])

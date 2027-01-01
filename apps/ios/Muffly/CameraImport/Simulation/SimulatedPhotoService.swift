@@ -53,9 +53,11 @@ final class SimulatedPhotoService: PhotoService {
         missing.removeAll { $0 == index }
     }
 
-    func uploadRAW(_ url: URL, path: String) async throws {
+    func uploadRAW(_ url: URL, path: String, remaining: @MainActor (Int64) -> Void) async throws {
+        remaining(PhotoTrace.size(url) ?? 0)
         try await Task.sleep(for: .milliseconds(180))
         received.insert(path)
+        remaining(0)
     }
 
     func download(path: String, to destination: URL) async throws {
