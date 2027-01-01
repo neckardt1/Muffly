@@ -57,8 +57,8 @@ extension PilotReply {
     var detail: [String: Any] {
         [
             "decision": decisionID, "revision": revisionID, "build": build,
-            "action": action.rawValue.lowercased(), "variant": variant?.letter as Any? ?? NSNull(),
-            "comment": note, "comment_on": commentOn?.letter as Any? ?? NSNull(), "live": live
+            "action": action.rawValue.lowercased(), "variant": variant?.wireID as Any? ?? NSNull(),
+            "comment": note, "comment_on": commentOn?.wireID as Any? ?? NSNull(), "live": live
         ]
     }
 

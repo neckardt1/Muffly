@@ -49,10 +49,6 @@ struct CutView: View {
     }
 
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
-        ToolbarItem(placement: .topBarLeading) {
-            Button("Back to Lab", systemImage: "chevron.left") { dismiss() }
-                .accessibilityIdentifier("cut-close")
-        }
         ToolbarItem(placement: .principal) { order }
     }
 

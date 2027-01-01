@@ -15,18 +15,11 @@ struct GalleryTrial: View {
         ZStack {
             Color.coastPaper.ignoresSafeArea()
             VStack(spacing: 0) {
-                HStack {
-                    Button {
-                        if roll.comparing != nil { roll.comparing = nil } else { dismiss() }
-                    } label: {
-                        Label(roll.comparing == nil ? "Lab" : "Gallery", systemImage: "chevron.left")
-                            .frame(minHeight: 44)
-                    }.accessibilityIdentifier("back")
-                    Spacer()
-                    Text("\(variant.rawValue)  ·  Sample only").font(.subheadline.weight(.medium)).foregroundStyle(
-                        .secondary)
-                }.padding(.horizontal, 18)
                 if roll.comparing != nil {
+                    Button { roll.comparing = nil } label: {
+                        Label("Gallery", systemImage: "chevron.left").frame(minHeight: 44)
+                    }.accessibilityIdentifier("back").frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 18)
                     ScrollView { compare }
                 } else {
                     gallery

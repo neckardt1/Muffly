@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import Testing
 @testable import Muffly
 
@@ -244,5 +245,60 @@ extension PrototypeLabTests {
         #expect(replies.filter(CameraDecision.inspection.contains) == [a, b])
         #expect(PilotReply.current(in: replies, decision: .inspection) == a)
         #expect(PilotReply.current(in: replies, decision: .pair) == earlier)
+    }
+}
+
+extension PrototypeLabTests {
+    private func pipeline(_ names: [String], revision: String = "trial-01") -> CameraDecision {
+        .experiment(LabExperiment(id: "photos.pipeline", revision: revision, heading: "Trial",
+                                  question: "Which flow?", task: "Inspect the same samples.",
+                                  variants: names.map { .init(id: $0, title: $0.capitalized) }) { Text($0) })
+    }
+
+    @Test func stableVariantKeysRemainIndependentOfOrderAndLetter() throws {
+        let names = ["contact", "stack", "proof", "shelf", "roll"]
+        let three = pipeline(Array(names.prefix(3)))
+        let five = pipeline(names, revision: "trial-02")
+        let proof = three.variants[2]
+        let roll = five.variants[4]
+        #expect(three.badge(proof) == "C")
+        #expect(five.badge(roll) == "E")
+        #expect(three.id != five.id)
+        let reply = PilotReply(.pick, variant: roll, note: "Sample", live: false, decision: five, commentOn: proof)
+        #expect(reply.detail["decision"] as? String == "photos.pipeline")
+        #expect(reply.detail["revision"] as? String == "trial-02")
+        #expect(reply.detail["variant"] as? String == "roll")
+        #expect(reply.detail["comment_on"] as? String == "proof")
+        #expect(reply.title == "Pick · Roll")
+        let stored = try JSONEncoder().encode(reply)
+        #expect(try JSONDecoder().decode(PilotReply.self, from: stored) == reply)
+        #expect(PilotReply.current(in: [reply], decision: three) == nil)
+        #expect(PilotReply.current(in: [reply], decision: .inspection) == nil)
+        let more = pipeline(["roll", "proof", "one", "two", "three", "four"])
+        #expect(more.variants.first == roll)
+        #expect(more.badge(roll) == "A")
+        #expect(more.badge(more.variants[5]) == "F")
+        #expect(more.variants[0].wireID == "roll")
+        let none = PilotReply(.neither, variant: roll, note: "", live: false, decision: five)
+        #expect(none.detail["variant"] is NSNull)
+        #expect(PilotReply.current(in: [reply, none], decision: five) == none)
+    }
+
+    @Test func voiceContextAndLegacyDeliveryRemainDistinct() throws {
+        let flow = pipeline(["start", "contact", "proof"])
+        var trace = LabTrace()
+        trace.visit(.source, seconds: 0)
+        trace.visit(.review, seconds: 4)
+        let reply = PilotReply(.comment, variant: flow.variants[2], note: try #require(trace.comment("Sample")),
+                               live: false, decision: flow)
+        #expect(reply.detail["variant"] as? String == "proof")
+        #expect(reply.detail["comment_on"] as? String == "proof")
+        #expect(reply.note == "Sample\n\n0:00 Source → 0:04 Review")
+        let original = try JSONDecoder().decode(GalleryVariant.self, from: Data(#""The Cut""#.utf8))
+        #expect(original == .cut)
+        for decision in [CameraDecision.inspection, .pair, .rounds, .marks] {
+            #expect(decision.variants.map(\.wireID) == ["A", "B"])
+            #expect(!decision.contains(reply))
+        }
     }
 }
