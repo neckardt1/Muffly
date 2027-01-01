@@ -240,3 +240,9 @@ CPU and memory, completed edits per minute, stage times, slot waits, transfer vo
 The rate counts worker decisions over the requested window. The phone reports decisions it observed
 over the last minute. Journal events use a fresh random tag per attempt and omit image content,
 filenames, credentials, account identifiers, prompts and answers.
+
+For local HEIC failures, read the error on `darktable_export` or `edit`. Explicit
+decoder errors appear as `RawDecodeError` or `UnsupportedCameraError`. An
+unclassified darktable failure stays `DarktableError`. Later failures distinguish
+`PngExportError` (16-bit intermediate), `HeicEncodeError`, `HeicMetadataError`,
+`HeicProfileError` and `HeicValidationError`. Subprocess output stays private.
