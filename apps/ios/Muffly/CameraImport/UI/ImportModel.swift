@@ -23,8 +23,8 @@ final class ImportModel {
     private var usb: USBCameraSource?
     private var consumer: CameraImport?
     private(set) var processing = false
-    var isRunning: Bool { processing || copying }
-    var canSwitchApps: Bool { processing && !copying && progress.canBackground && consumer?.addedWork != true }
+    var isRunning: Bool { processing || copying || queuingRetries }
+    var canSwitchApps: Bool { processing && !copying && !queuingRetries && progress.canBackground && consumer?.addedWork != true }
     private(set) var manualKeeps = 0
     private(set) var workload = ImportWorkload()
     private(set) var editRate = RollingRate()
@@ -41,6 +41,10 @@ final class ImportModel {
         return true
     }
     private(set) var issues: [PhotoIssue] = []
+    private(set) var queuingRetries = false
+    var retriesDisabled: Bool {
+        queuingRetries || stopped || isStopping || changingPhotoNetwork || (processing && consumer == nil)
+    }
     private(set) var lastReceipt: ImportReceipt?
     private(set) var inbox = [InboxReceipt]()
     private(set) var videos: VideoInbox?
@@ -159,6 +163,7 @@ final class ImportModel {
         syncing = nil
         reviewPins = [:]
         issues = []
+        queuingRetries = false
         lastReceipt = nil
         workingBytes = 0
         reviewError = nil
@@ -899,10 +904,36 @@ final class ImportModel {
         if input != .sample, let key = pauseKey { UserDefaults.standard.set(value, forKey: key) }
     }
 
+    func retryAll(in group: UUID) {
+        guard !retriesDisabled, let db = history, owns(db) else { return }
+        let targets = issues.filter { $0.retryGroup == group && $0.canRetryTogether }
+        guard !targets.isEmpty else { return }
+        queuingRetries = true
+        let occurred = Date()
+        let ids = Set(targets.map(\.id))
+        Task {
+            guard owns(db) else { return }
+            defer { if db === history { queuingRetries = false } }
+            guard !stopped, !isStopping, !changingPhotoNetwork else { return }
+            do {
+                let queued = try await db.queueRetries(group: group, ids: ids, occurred: occurred)
+                guard owns(db) else { return }
+                issues.removeAll { queued.contains($0.id) }
+                guard !queued.isEmpty else { await refreshSuggestions(runID); return }
+                guard !stopped, !isStopping, !changingPhotoNetwork else { return }
+                if processing { consumer?.addedWork = true }
+                else { drain() }
+                activity.record("\(queued.count) of \(ids.count) queued on this iPhone for retry")
+            } catch {
+                if owns(db) { self.error = "Couldn’t queue retries. " + error.localizedDescription }
+            }
+        }
+    }
+
     func resolveIssue(_ issue: PhotoIssue, recovery: CameraImport.Recovery) {
-        let allowed = !isStopping && !stopped && issues.contains(where: { $0.id == issue.id })
+        let allowed = !retriesDisabled && issues.contains(where: { $0.id == issue.id })
         if recovery == .retry {
-            recordControl(.retry, .tap, id: issue.id, reason: issue.issue.kind, blocked: !allowed || changingPhotoNetwork)
+            recordControl(.retry, .tap, id: issue.id, reason: issue.issue.kind, blocked: !allowed)
         }
         guard allowed else { return }
         if issue.issue.kind == .interrupted { issues.removeAll { $0.id == issue.id } }

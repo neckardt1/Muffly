@@ -187,6 +187,78 @@ struct PhotoServiceTests {
         #expect(Set(try files.contentsOfDirectory(atPath: folder.path)) == [new, "original.arw"])
     }
 
+    @Test func cancellationFetchingRetryTokenKeepsIntentButAnInterruptedDispatchOnlyPolls() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var calls = 0
+        let client = service(token: { _ in
+            calls += 1
+            if calls == 2 { withUnsafeCurrentTask { $0?.cancel() } } // Cancel during token lookup, after status.
+            return "retry-both"
+        })
+        let db = try ImportHistory(root: root, owner: client.userID)
+        let batch = UUID()
+        let original = CameraFile(id: keeper, name: "1.ARW", folder: "Fixture", byteCount: 42, capturedAt: nil)
+        let edit = PhotoJob(id: UUID(uuidString: keeper)!, shots: [Shot(original: original, companion: nil)],
+                            started: true, batch: batch, issue: PhotoJobIssue(kind: .processing, message: "Synthetic"))
+        try await db.enqueue([edit])
+        _ = try await db.queueRetries(group: batch, ids: [edit.id])
+        let first = CameraImport(service: client, destination: nil, history: db, retryDelay: nil)
+        let run = Task { _ = try await first.run(source: nil) { _ in } }
+        await #expect(throws: CancellationError.self) { try await run.value }
+        let reopened = try ImportHistory(root: root, owner: client.userID)
+        #expect(try await reopened.pending().first?.retryIntent == .pending)
+        let cancelled = Task {
+            try await client.retry(job: edit.id) {
+                try await reopened.transitionRetry(edit.id, to: .dispatching)
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+        }
+        await #expect(throws: RetryCancelledBeforeSend.self) { _ = try await cancelled.value }
+        try await reopened.transitionRetry(edit.id, to: .pending)
+        try await reopened.transitionRetry(edit.id, to: .dispatching) // Simulate process death at the handoff.
+        let journal = try ImportHistory(root: root, owner: client.userID)
+        #expect(try await journal.pending().first?.retryIntent == .dispatching)
+        let next = CameraImport(service: client, destination: nil, history: journal, retryDelay: nil)
+        _ = try await next.run(source: nil) { _ in }
+        #expect(calls == 4) // Only the status check on relaunch.
+        #expect(try await journal.issues().first?.canRetryTogether == true)
+    }
+
+    @Test func retryAllReopensSingleAndMultipartUploadsWithoutReplacingDamagedParts() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let client = service(token: { _ in "retry-both" })
+        let db = try ImportHistory(root: root, owner: client.userID)
+        let batch = UUID()
+        var edits = [PhotoJob]()
+        for (index, id) in [suggestion, keeper].enumerated() {
+            let size = index == 0 ? 128 : RawParts.singleLimit + 1
+            let original = CameraFile(id: id, name: "\(index).ARW", folder: "Fixture", byteCount: Int64(size), capturedAt: nil)
+            let choice = PhotoChoice(pick: index, score: nil, auto: nil, job: UUID(uuidString: id)!)
+            let edit = PhotoJob(id: choice.job, shots: [Shot(original: original, companion: nil)], started: true,
+                                selection: RankedFrame(parent: job, rank: index + 1, choice: choice), batch: batch,
+                                issue: PhotoJobIssue(kind: .processing, message: "Synthetic failure"))
+            let copy = root.appending(path: original.name)
+            try Data(repeating: 1, count: size).write(to: copy)
+            _ = try await db.stage(copy, from: root, job: edit, index: 0)
+            edits.append(edit)
+        }
+        try await db.enqueue(edits, source: "Fixture")
+        let ids = Set(edits.map(\.id))
+        #expect(try await db.queueRetries(group: batch, ids: ids) == ids)
+        let pipeline = CameraImport(service: client, destination: nil, history: db, pollInterval: .zero, retryDelay: nil)
+        _ = try await pipeline.run(source: nil) { _ in }
+        let events = try await db.diagnostics()
+        #expect(events.filter { $0.stage == .retry && $0.code == .workerRetry }.count == 2)
+        #expect(events.contains { $0.stage == .original && $0.http == 413 })
+        #expect(events.contains { $0.stage == .partPlan && $0.http == 422 })
+        #expect(!events.contains { $0.stage == .partUpload })
+        #expect(try await db.issues().count == 2)
+        #expect(try await db.issues().contains { $0.issue.damagedParts && !$0.canRetryTogether })
+        for edit in edits { #expect(await db.staged(edit, 0) != nil) }
+    }
+
     @Test func selectedRawResumesOnlyMissingPartsAndConfirmsTheSeal() async throws {
         let file = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: file) }
@@ -389,6 +461,19 @@ private final class PhotoProtocol: URLProtocol {
             if token == "Bearer parts-2", request.url?.path == raw + ".part0" { return respond(503) }
             if token == "Bearer parts-4", request.url?.path == raw + ".part1" { return respond(200) }
             return respond(422)
+        case "Bearer retry-both":
+            guard request.httpMethod == "POST" else { return respond(403) }
+            if request.url?.path == "/storage/v1/object/photos/\(owner)/\(suggestion)/raw/0.arw" { return respond(413) }
+            if request.url?.path == "/rest/v1/rpc/photo_raw_parts" { return respond(422) }
+            guard let fields = try? JSONSerialization.jsonObject(with: body()) as? [String: String],
+                  let id = fields["p_job"], [suggestion, keeper].contains(id) else { return respond(403) }
+            if request.url?.path == "/rest/v1/rpc/photo_status", fields == ["p_job": id] {
+                return respond(200, #"{"stage":"failed","missing":[]}"#)
+            }
+            if request.url?.path == "/rest/v1/rpc/photo_action", fields == ["p_job": id, "p_action": "retry"] {
+                return respond(200, #"{"stage":"need_raw","missing":[],"pick":0,"raw":"\#(owner)/\#(id)/raw/0.arw"}"#)
+            }
+            return respond(403)
         case "Bearer expired": return respond(401)
         case "Bearer duplicate": return respond(400, #"{"statusCode":"409","message":"private"}"#)
         case "Bearer redirect":

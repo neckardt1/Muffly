@@ -1678,6 +1678,142 @@ struct ImportTests {
         #expect(try await db.pending().isEmpty)
     }
 
+    private func failedEdit(_ i: Int, batch: UUID, bytes: Int64 = 123) -> PhotoJob {
+        let original = CameraFile(id: "\(i)", name: "\(i).DNG", folder: "Fixture", byteCount: bytes, capturedAt: nil)
+        return PhotoJob(shots: [Shot(original: original, companion: nil)], started: true, batch: batch,
+                        issue: PhotoJobIssue(kind: .processing, message: "Synthetic failure"))
+    }
+
+    @Test func retryAllIsBatchScopedAndOnlyUnresolvedRowsReturn() async throws {
+        defer { clean() }
+        let db = try history()
+        let batch = UUID()
+        let jobs = (0..<11).map { failedEdit($0, batch: batch, bytes: $0.isMultiple(of: 2) ? 62_000_000 : 123) }
+        let other = failedEdit(12, batch: UUID())
+        try await db.enqueue(jobs + [other], source: "Fixture")
+        let model = ImportModel(service: service, library: library, root: root)
+        defer { model.stop(); service.onStatus = nil; service.onRetry = nil }
+        var requests = [UUID]()
+        service.onStatus = { _ in PhotoStatus(stage: .failed) }
+        service.onRetry = { id in
+            requests.append(id)
+            if id == jobs[1].id { throw PhotoServiceError.http(400) }
+            return PhotoStatus(stage: id == jobs[2].id ? .failed : .rejected)
+        }
+        await model.resumeSaved()
+        let row = try #require(model.issues.first)
+        model.retryAll(in: batch)
+        model.retryAll(in: batch)
+        model.resolveIssue(row, recovery: .retry)
+        try await until { !model.isRunning }
+        #expect(requests.count == 11 && Set(requests) == Set(jobs.map(\.id)))
+        #expect(Set(model.issues.map(\.id)) == [other.id, jobs[1].id, jobs[2].id])
+        #expect(model.error == nil && library.saved.isEmpty && service.cancelled.isEmpty)
+        service.onRetry = { id in requests.append(id); return PhotoStatus(stage: .rejected) }
+        model.retryAll(in: batch)
+        try await until { !model.isRunning }
+        #expect(requests.count == 13 && model.issues.map(\.id) == [other.id])
+    }
+
+    @Test func retryAllRechecksJournalAndResumesOnlyUnsentWorkForOwner() async throws {
+        defer { clean() }
+        let db = try history()
+        let group = UUID()
+        var jobs = (0..<9).map { failedEdit($0, batch: group) }
+        jobs[2].issue = .interruptedSave
+        jobs[3].issue = PhotoJobIssue(kind: .photos, message: "Denied")
+        jobs[4].issue = PhotoJobIssue(kind: .foreground, message: "Locked")
+        jobs[5].issue = PhotoJobIssue(kind: .processing, message: "RAW parts differ. Retry cannot replace them.")
+        jobs[6].issue = PhotoJobIssue(kind: .processing, message: "RAW verification failed. Retry cannot replace damaged parts.")
+        jobs[7].issue = PhotoJobIssue(kind: .processing, message: "Missing local save receipt. Check Photos and keep the originals.")
+        jobs[8].batch = UUID()
+        try await db.enqueue(jobs, source: "Fixture")
+        let ids = Set(jobs.map(\.id))
+        let other = try ImportHistory(root: root, owner: UUID())
+        #expect(try await other.queueRetries(group: group, ids: ids).isEmpty)
+        #expect(try await db.queueRetries(group: group, ids: ids) == [jobs[0].id, jobs[1].id])
+        #expect(try await db.queueRetries(group: group, ids: ids).isEmpty)
+        let reopened = try history()
+        #expect(try await reopened.pending().count(where: { $0.retryIntent == .pending }) == 2)
+        var requests = [UUID]()
+        service.onStatus = { id in PhotoStatus(stage: id == jobs[0].id ? .rejected : .failed) }
+        service.onRetry = { id in requests.append(id); return PhotoStatus(stage: .rejected) }
+        defer { service.onStatus = nil; service.onRetry = nil }
+        let pipeline = CameraImport(service: service, destination: library, history: reopened)
+        _ = try await pipeline.run(source: nil) { _ in }
+        #expect(requests == [jobs[1].id])
+        #expect(try await reopened.issues().count == 7)
+        #expect(library.saved.isEmpty && service.cancelled.isEmpty)
+    }
+
+    @Test func setupWindowKeepsIndividualRowsAndDoesNotRedirectSkip() async throws {
+        defer { clean(); service.onStatus = nil }
+        let db = try history()
+        let group = UUID()
+        let jobs = (0..<3).map { failedEdit($0, batch: group) }
+        try await db.enqueue(jobs)
+        let model = ImportModel(service: service, library: library, root: root)
+        defer { model.stop() }
+        service.onStatus = { _ in PhotoStatus(stage: .failed) }
+        await model.resumeSaved()
+        let rows = model.issues
+        try #require(rows.count == 3)
+        model.resolveIssue(rows[0], recovery: .skip)
+        #expect(model.processing && model.retriesDisabled)
+        model.resolveIssue(rows[1], recovery: .retry)
+        model.retryAll(in: group)
+        #expect(model.issues.contains { $0.id == rows[1].id })
+        try await until { !model.isRunning }
+        #expect(service.cancelled == [rows[0].id])
+        #expect(model.issues.count == 2 && !model.retriesDisabled)
+        model.retryAll(in: group)
+        try await until { !model.isRunning }
+        #expect(model.issues.isEmpty && service.events.count { $0 == "retry" } == 2)
+    }
+
+    @Test func lostRetryResponseChecksStatusWithoutRepeatingTheAction() async throws {
+        defer { clean(); service.onStatus = nil; service.onRetry = nil }
+        let db = try history()
+        let group = UUID()
+        let jobs = [failedEdit(0, batch: group), failedEdit(1, batch: group)]
+        try await db.enqueue(jobs)
+        _ = try await db.queueRetries(group: group, ids: Set(jobs.map(\.id)))
+        var attempts = [UUID]()
+        service.onStatus = { _ in PhotoStatus(stage: .failed) }
+        service.onRetry = { id in
+            attempts.append(id)
+            if attempts.count == 1 { throw URLError(.networkConnectionLost) }
+            return PhotoStatus(stage: .rejected)
+        }
+        let pipeline = CameraImport(service: service, destination: library, history: db,
+                                    pollInterval: .zero, retryDelay: .milliseconds(1))
+        _ = try await pipeline.run(source: nil) { _ in }
+        #expect(attempts.count == 2 && Set(attempts).count == 2)
+        #expect(try await db.issues().first?.id == attempts.first)
+    }
+
+    @Test func retryAllStopsBeforeDispatchAndNeverCrossesAccountChange() async throws {
+        defer { clean() }
+        let db = try history()
+        let group = UUID()
+        try await db.enqueue([failedEdit(0, batch: group), failedEdit(1, batch: group)], source: "Fixture")
+        let model = ImportModel(service: service, library: library, root: root)
+        await model.resumeSaved()
+        model.retryAll(in: group)
+        model.stop()
+        try await until { !model.isRunning }
+        #expect(model.stopped && service.events.isEmpty)
+        model.retryAll(in: group)
+        #expect(!model.isRunning)
+        model.accountChanged(openCamera: false)
+        await model.resumeSaved()
+        model.retryAll(in: group)
+        model.accountChanged(openCamera: false)
+        await Task.yield()
+        #expect(service.events.isEmpty && model.issues.isEmpty)
+        #expect(try await db.issues().count == 2)
+    }
+
     @Test func retryBatchComparisonWhileOtherPartsWaitForIt() async throws {
         defer { clean() }
         let model = ImportModel(service: service, library: library, root: root)
@@ -2265,7 +2401,7 @@ private final class Server: PhotoService {
     var usage = PhotoTransferUsage()
     var onDownload: ((String) async throws -> Void)?
     var onReceipt: (() async throws -> Void)?
-    var onRetry: ((UUID) -> PhotoStatus)?
+    var onRetry: ((UUID) throws -> PhotoStatus)?
 
     func resumeTransfers() async throws {
         resumeCalls += 1
@@ -2362,7 +2498,7 @@ private final class Server: PhotoService {
             try await onReceipt?()
             if dropReceipt { throw URLError(.networkConnectionLost) }
             return PhotoStatus(stage: receiptStage)
-        case .retry: return onRetry?(job) ?? PhotoStatus(stage: .rejected)
+        case .retry: return try onRetry?(job) ?? PhotoStatus(stage: .rejected)
         case .cancelled:
             cancelled.append(job)
             return PhotoStatus(stage: .cancelled)
