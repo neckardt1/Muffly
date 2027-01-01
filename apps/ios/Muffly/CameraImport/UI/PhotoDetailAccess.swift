@@ -10,18 +10,32 @@ final class PhotoDetailAccess {
     let filename: String
     private(set) var phase = Phase.available
     private let client: SupabasePhotoService?
+    private let journal: EvidenceStopJournal?
     private weak var pipeline: CameraImport?
     private let current: () -> Bool
     private var offer: SupabasePhotoService.EvidenceOffer?
     private var trial: PhotoEvidenceTrial?
     var sample: Bool { client == nil }
 
-    init(batch: UUID, filename: String, client: SupabasePhotoService, pipeline: CameraImport, current: @escaping () -> Bool) {
+    init(batch: UUID, filename: String, client: SupabasePhotoService, pipeline: CameraImport,
+         history: ImportHistory, current: @escaping () -> Bool) {
+        journal = EvidenceStopJournal(history)
         self.batch = batch
         self.filename = filename
         self.client = client
         self.pipeline = pipeline
         self.current = current
+    }
+
+    init(recovering pending: SupabasePhotoService.EvidenceOffer, client: SupabasePhotoService,
+         journal: EvidenceStopJournal) {
+        batch = pending.batch
+        filename = ""
+        self.client = client
+        self.journal = journal
+        offer = pending
+        phase = .retryStop
+        current = { false }
     }
 
     #if DEBUG && targetEnvironment(simulator)
@@ -30,12 +44,24 @@ final class PhotoDetailAccess {
         batch = UUID()
         filename = "DSC00001.DNG"
         client = nil
+        journal = nil
         current = { true }
     }
     #endif
 
     func windowClosed() {
-        if phase == .available { phase = .closed }
+        if phase == .available || (phase == .requesting && offer == nil) { phase = .closed }
+    }
+
+    // Queue completion may race approval. A server-side revoke in either
+    // lock order prevents a late success from re-enabling this offer.
+    func finishImport() {
+        guard phase != .stopping && phase != .retryStop else { return }
+        guard offer != nil, phase == .allowed || phase == .requesting else { invalidate(); return }
+        phase = .retryStop
+        trial?.retire()
+        trial = nil
+        Task { await self.stop() }
     }
 
     func invalidate() {
@@ -49,8 +75,14 @@ final class PhotoDetailAccess {
         phase = .requesting
         guard let client else { phase = .allowed; return }
         do {
+            guard let journal, journal.owner == client.userID, try journal.pending() == nil else {
+                phase = .closed
+                return
+            }
             let pending = try await client.prepareEvidence(batch: batch)
-            guard phase == .requesting, current() else { invalidate(); return }
+            guard phase == .requesting, current() else { return }
+            // No approval may leave this process without its withdrawal identity on disk.
+            try journal.remember(pending)
             offer = pending
             let grant = try await client.approveEvidence(pending) { [weak self] in
                 guard let self else { return false }
@@ -65,7 +97,7 @@ final class PhotoDetailAccess {
                 return phase == .allowed && current() && client.userID == owner && self.batch == batch
             }
             inspector.onRetire = { [weak self] in
-                if self?.phase == .allowed { self?.phase = .closed }
+                if self?.phase == .allowed { self?.finishImport() }
             }
             phase = .allowed
             trial = inspector
@@ -83,6 +115,7 @@ final class PhotoDetailAccess {
         guard let client, let offer else { phase = .stopped; return }
         do {
             try await client.withdrawEvidence(offer)
+            try journal?.confirmed(offer)
             if phase == .stopping { phase = .stopped }
         } catch {
             if phase == .stopping { phase = .retryStop }
@@ -111,14 +144,14 @@ struct PhotoDetailRow: View {
                         .accessibilityIdentifier("photo.detail.stop")
                 case .retryStop:
                     Button("Retry stop") { Task { await access.stop() } }
-                case .stopped: Text("Stopped")
-                case .closed: Text("Off")
+                case .stopped: Text(access.sample ? "Stopped" : "Stop confirmed")
+                case .closed: Text("Unavailable")
                 }
             }
             .buttonStyle(.bordered)
             .font(.subheadline)
             if access.phase == .retryStop {
-                Text("Off on this iPhone. Retry to confirm the server stopped sharing.")
+                Text("Stopped on this iPhone. Server confirmation pending.")
                     .font(.caption).foregroundStyle(.secondary)
             } else if access.sample {
                 Text("Sample only. Nothing leaves this iPhone.")

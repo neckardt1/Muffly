@@ -225,6 +225,24 @@ final class ImportModel {
         resumeAgain = false
     }
 
+    #if DEBUG || MUFFLY_EVIDENCE_CANARY
+    // A fresh login or foreground wake must reconcile even an empty queue.
+    // Only the original account can retry a stop. Never replay an approval.
+    private func reconcileDetailStop(_ history: ImportHistory) {
+        guard let client = try? service() as? SupabasePhotoService,
+              client.userID == history.owner, client.canExchangeEvidence else { return }
+        if let access = detailAccess, !access.sample {
+            if access.phase == .retryStop { Task { await access.stop() } }
+            if [.requesting, .allowed, .retryStop, .stopping].contains(access.phase) { return }
+        }
+        let journal = EvidenceStopJournal(history)
+        guard let pending = try? journal.pending() else { return }
+        let access = PhotoDetailAccess(recovering: pending, client: client, journal: journal)
+        detailAccess = access
+        Task { await access.stop() }
+    }
+    #endif
+
     private func resumeSavedOnce() async {
         let id = runID
         guard !deciding, input != .sample,
@@ -232,6 +250,9 @@ final class ImportModel {
         restorePause()
         do {
             let db = try queue(owner)
+            #if DEBUG || MUFFLY_EVIDENCE_CANARY
+            reconcileDetailStop(db)
+            #endif
             if testService == nil { resumeVideos() }
             if !takingInbox, testService == nil {
                 PhoneInbox.setOwner(owner)
@@ -1260,6 +1281,7 @@ final class ImportModel {
                 if id == runID {
                     #if DEBUG || MUFFLY_EVIDENCE_CANARY
                     if !sample {
+                        detailAccess?.finishImport()
                         consumer?.evidenceTrial = nil
                         if detailAccess?.phase != .retryStop && detailAccess?.phase != .stopping {
                             detailAccess?.invalidate()
@@ -1281,15 +1303,9 @@ final class ImportModel {
                 let pipeline = CameraImport(service: service, destination: previewOnly ? nil : library, history: db,
                     pollInterval: sample ? .milliseconds(650) : (testService == nil ? .seconds(3) : .milliseconds(10)))
                 consumer = pipeline
-                #if MUFFLY_EVIDENCE_CANARY || DEBUG
-                // Only an explicitly configured canary build or an injected
-                // test service can offer this path. Ordinary builds do nothing.
-                #if MUFFLY_EVIDENCE_CANARY
-                let enabled = true
-                #else
-                let enabled = testService != nil
-                #endif
-                if enabled, !sample, let client = service as? SupabasePhotoService {
+                #if DEBUG || MUFFLY_EVIDENCE_CANARY
+                if !sample, let client = service as? SupabasePhotoService, client.canExchangeEvidence {
+                    reconcileDetailStop(db)
                     pipeline.detailWindow = { [weak model = self, weak pipeline] batch, filename, open in
                         guard let model, let pipeline, id == model.runID, model.consumer === pipeline else { return }
                         if model.detailAccess?.batch == batch {
@@ -1297,7 +1313,8 @@ final class ImportModel {
                             return
                         }
                         guard open, model.detailAccess == nil else { return }
-                        model.detailAccess = PhotoDetailAccess(batch: batch, filename: filename, client: client, pipeline: pipeline) {
+                        model.detailAccess = PhotoDetailAccess(batch: batch, filename: filename, client: client,
+                                                               pipeline: pipeline, history: db) {
                             [weak model, weak pipeline] in
                             guard let model, let pipeline else { return false }
                             return model.runID == id && model.consumer === pipeline &&

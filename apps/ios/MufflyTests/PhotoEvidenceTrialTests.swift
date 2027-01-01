@@ -7,7 +7,7 @@ import Testing
 @testable import Muffly
 
 // Intercept the entire ephemeral session, including unexpected destinations.
-private final class EvidenceWire: URLProtocol {
+private final class EvidenceWire: URLProtocol, SyntheticEvidenceTransport {
     struct State: Sendable {
         var page: Data
         var sent = [Data]()
@@ -18,6 +18,8 @@ private final class EvidenceWire: URLProtocol {
         var transfer = false, uploaded = false
         var ttl = 600
         var lose: String?
+        var nonce = EvidenceWire.nonce
+        var committed = false
     }
     static let nonce = UUID(), epoch = UUID()
     static let state = OSAllocatedUnfairLock(initialState: State(page: Data()))
@@ -63,11 +65,15 @@ private final class EvidenceWire: URLProtocol {
            let action = json["p_action"] as? String {
             let code = Self.state.withLock { s in s.permissions.append(action); return s.code }
             let payload: [String: Any]
+            let nonce = Self.state.withLock { $0.nonce.uuidString }
             switch action {
-            case "prepare": payload = ["nonce":Self.nonce.uuidString]
-            case "approve" where json["p_nonce"] as? String == Self.nonce.uuidString:
+            case "prepare": payload = ["nonce":nonce]
+            case "approve" where json["p_nonce"] as? String == nonce:
+                if code == 200 { Self.state.withLock { $0.committed = true } }
                 payload = ["epoch":Self.epoch.uuidString, "ttl":Self.state.withLock { $0.ttl }]
-            case "revoke" where json["p_nonce"] as? String == Self.nonce.uuidString: payload = ["revoked":true]
+            case "revoke" where json["p_nonce"] as? String == nonce:
+                if code == 200 { Self.state.withLock { $0.committed = false } }
+                payload = ["revoked":true]
             default: return respond(400,Data())
             }
             if Self.state.withLock({ $0.lose == action }) {
@@ -143,11 +149,12 @@ struct PhotoEvidenceTrialTests {
         #expect(access.phase == .allowed)
         #expect(wire.withLock { $0.permissions == ["prepare", "approve"] })
         for _ in 0..<150 where access.phase == .allowed { try await Task.sleep(for: .milliseconds(15)) }
-        #expect(access.phase == .closed)
+        for _ in 0..<100 where access.phase != .stopped { try await Task.sleep(for: .milliseconds(15)) }
+        #expect(access.phase == .stopped)
         release = true
         for _ in 0..<200 where wire.withLock({ $0.status < 2 }) { try await Task.sleep(for: .milliseconds(15)) }
         await access.allow()
-        #expect(wire.withLock { $0.uploaded && $0.status >= 2 && $0.polls == 0 && $0.permissions.count == 2 })
+        #expect(wire.withLock { $0.uploaded && $0.status >= 2 && $0.polls == 0 && $0.permissions == ["prepare","approve","revoke"] })
         model.stop()
         for _ in 0..<100 where model.processing { try await Task.sleep(for: .milliseconds(15)) }
         #expect(!model.processing)
@@ -166,7 +173,7 @@ struct PhotoEvidenceTrialTests {
         let pipeline = CameraImport(service: client, destination: nil, history: history)
         var current = false
         func control() -> PhotoDetailAccess {
-            PhotoDetailAccess(batch: batch, filename: "test.arw", client: client, pipeline: pipeline) { current }
+            PhotoDetailAccess(batch: batch, filename: "test.arw", client: client, pipeline: pipeline, history: history) { current }
         }
         let wire = EvidenceWire.state
         wire.withLock { $0 = .init(page: Data("{}".utf8), lose: "approve") }
@@ -198,6 +205,133 @@ struct PhotoEvidenceTrialTests {
         await next.stop()
         #expect(next.phase == .stopped && wire.withLock { $0.polls == 0 })
     }
+
+    @Test func onlyInterceptedOrIsolatedEvidenceTransport() async throws {
+        let plain = SupabasePhotoService(userID: UUID()) { _ in
+            Issue.record("Requested a token for a disabled transport")
+            throw CancellationError()
+        }
+        try #require(!plain.canExchangeEvidence)
+        await #expect(throws: CancellationError.self) { _ = try await plain.prepareEvidence(batch: UUID()) }
+    }
+
+    @Test func withdrawalSurvivesAccountAndQueueChanges() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let owner = UUID(), batch = UUID()
+        let history = try ImportHistory(root: root, owner: owner)
+        let journal = EvidenceStopJournal(history)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [EvidenceWire.self]
+        let connection = URLSession(configuration: config)
+        defer { connection.invalidateAndCancel() }
+        let wire = EvidenceWire.state
+        wire.withLock { $0 = .init(page: Data(), lose: "approve") }
+        var duringApproval: (() -> Void)?
+        let client = SupabasePhotoService(userID: owner, session: connection) { _ in
+            if wire.withLock({ $0.permissions == ["prepare"] }) {
+                let recorded = try journal.pending()?.nonce
+                #expect(recorded == EvidenceWire.nonce)
+                duringApproval?()
+            }
+            return "synthetic"
+        }
+        let pipeline = CameraImport(service: client, destination: nil, history: history)
+        func control() -> PhotoDetailAccess {
+            PhotoDetailAccess(batch: batch, filename: "test.arw", client: client,
+                              pipeline: pipeline, history: history) { true }
+        }
+        let lost = control()
+        await lost.allow()
+        #expect(lost.phase == .retryStop && wire.withLock { $0.committed })
+        lost.invalidate()
+        let pending = try #require(try journal.pending())
+        #expect(try JSONSerialization.jsonObject(with: Data(contentsOf: journal.path)) is [String: String])
+        let other = SupabasePhotoService(userID: UUID(), session: connection) { _ in "synthetic" }
+        let foreign = ImportModel(service: other, root: root)
+        await foreign.resumeSaved()
+        #expect(foreign.detailAccess == nil && wire.withLock { $0.permissions.count == 2 })
+        #expect(try journal.pending() == pending)
+        // No import remains. Sign back in with the right owner and lose
+        // the first revoke acknowledgement, then retry on the next wake.
+        let model = ImportModel(service: client, root: root)
+        wire.withLock { $0.lose = "revoke" }
+        await model.resumeSaved()
+        for _ in 0..<100 where model.detailAccess?.phase != .retryStop { try await Task.sleep(for: .milliseconds(15)) }
+        #expect(model.detailAccess?.phase == .retryStop && wire.withLock { !$0.committed })
+        #expect(try journal.pending() == pending)
+        #if targetEnvironment(simulator)
+        // Run the actual sign-out callback on the dedicated signed-out
+        // simulator. It clears the view and starts a new synthetic wake.
+        model.accountChanged(openCamera: false)
+        #expect(model.detailAccess == nil)
+        #expect(try journal.pending() == pending)
+        #endif
+        wire.withLock { $0.lose = nil }
+        await model.resumeSaved()
+        for _ in 0..<100 where model.detailAccess?.phase != .stopped { try await Task.sleep(for: .milliseconds(15)) }
+        #expect(model.detailAccess?.phase == .stopped && wire.withLock {
+            $0.permissions == ["prepare", "approve", "revoke", "revoke"]
+        })
+        #expect(try journal.pending() == nil)
+        let newer = SupabasePhotoService.EvidenceOffer(owner: owner, batch: batch, nonce: UUID())
+        try journal.remember(newer)
+        try journal.confirmed(pending)
+        #expect(try journal.pending() == newer)
+        #expect(throws: CancellationError.self) { try journal.remember(pending) }
+        try journal.confirmed(newer)
+
+        // Queue completion after preparing, just before sending approval.
+        wire.withLock { $0 = .init(page: Data()) }
+        let finishing = control()
+        duringApproval = { finishing.finishImport() }
+        await finishing.allow()
+        duringApproval = nil
+        for _ in 0..<100 where finishing.phase != .stopped { try await Task.sleep(for: .milliseconds(15)) }
+        #expect(finishing.phase == .stopped && wire.withLock { $0.permissions == ["prepare", "revoke"] })
+        #expect(try journal.pending() == nil)
+        #expect(pipeline.evidenceTrial == nil)
+    }
+
+    #if targetEnvironment(simulator)
+    // Explicit, signed-out process-death probe. The harness kills the test
+    // host after the synthetic server commits and before the owner can retry.
+    @Test func interruptedApprovalProbe() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let mode = env["MUFFLY_RECOVERY_PROBE"], ["interrupt","resume"].contains(mode),
+              let owner = env["MUFFLY_RECOVERY_OWNER"].flatMap(UUID.init(uuidString:)) else { return }
+        let root = URL.applicationSupportDirectory.appendingPathComponent("fixture-" + owner.uuidString)
+        let proof = root.appendingPathComponent("mock-server.json")
+        let history = try ImportHistory(root: root, owner: owner)
+        let journal = EvidenceStopJournal(history)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [EvidenceWire.self]
+        let connection = URLSession(configuration: config)
+        defer { connection.invalidateAndCancel() }
+        let wire = EvidenceWire.state
+        let client = SupabasePhotoService(userID: owner, session: connection) { _ in "synthetic" }
+        if mode == "interrupt" {
+            wire.withLock { $0 = .init(page: Data(), lose: "approve") }
+            let pipeline = CameraImport(service: client, destination: nil, history: history)
+            let access = PhotoDetailAccess(batch: UUID(), filename: "synthetic.arw", client: client,
+                                           pipeline: pipeline, history: history) { true }
+            await access.allow()
+            try #require(access.phase == .retryStop && wire.withLock { $0.committed })
+            try JSONEncoder().encode(try #require(try journal.pending())).write(to: proof, options: .atomic)
+            try await Task.sleep(for: .seconds(90))
+            Issue.record("Harness did not terminate the test host")
+        } else {
+            let committed = try JSONDecoder().decode(SupabasePhotoService.EvidenceOffer.self, from: Data(contentsOf: proof))
+            try #require(try journal.pending() == committed && committed.owner == owner)
+            wire.withLock { $0 = .init(page: Data(), nonce: committed.nonce, committed: true) }
+            let model = ImportModel(service: client, root: root)
+            await model.resumeSaved()
+            for _ in 0..<150 where model.detailAccess?.phase != .stopped { try await Task.sleep(for: .milliseconds(15)) }
+            #expect(model.detailAccess?.phase == .stopped && wire.withLock { !$0.committed && $0.permissions == ["revoke"] })
+            #expect(try journal.pending() == nil)
+        }
+    }
+    #endif
 
     @Test func ownerCatalogAndStagedBytes() async throws {
         try await exercise()

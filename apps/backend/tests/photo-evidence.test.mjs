@@ -59,6 +59,7 @@ test('optional evidence on the active directed preview catalog', async t => {
     'select public.photo_evidence_consent_v1($1,$2,$3,$4) data',[owner,card,action,nonce]);
   await assert.rejects(consent('prepare',null,other),/owner/);
   await assert.rejects(consent('prepare',null,owner,uuid()),/unavailable/);
+  assert.deepEqual(await consent('revoke',uuid(),owner,uuid()),{revoked:true});
   await assert.rejects(consent('approve',uuid()),/consent/);
   await assert.rejects(auth(owner,'select photos.bind_evidence(null,null,null)'),/permission/);
   const first=(await consent('prepare')).nonce;
@@ -113,44 +114,7 @@ test('optional evidence on the active directed preview catalog', async t => {
   };
   // Capture the grant lookup and single guarded write. The ordinary worker
   // must ignore unset or invalid scopes, races and unavailable trial SQL.
-  const [lookup,record] = JSON.parse(execFileSync('python3',['-B','-c',String.raw`
-import json, os, sys, tempfile, subprocess
-from pathlib import Path
-import editorial as e
-job,epoch = json.load(sys.stdin)
-def render(folder,entries,storage):
-    for n,m,path in entries:
-        (folder/f'{n}.jpg').write_bytes(storage(m,path))
-    return []
-e.catalog=render
-with tempfile.TemporaryDirectory() as temp:
-    folder=Path(temp)
-    e.CATALOGS=folder/'catalogs'
-    name = 'MUFFLY_TRIAL_CATALOG'
-    active = job['owner']+'/'+job['batch']
-    def run(scope,phase='ok'):
-        queries=[]
-        if scope is None: os.environ.pop(name,None)
-        else: os.environ[name]=scope
-        def db(sql):
-            queries.append(sql)
-            if 'catalog_ready' in sql: return 't'
-            if phase=='race': raise FileNotFoundError()
-            if 'bind_evidence' in sql: return '' if phase=='expired' else epoch
-            if phase=='write': raise subprocess.TimeoutExpired('synthetic',1)
-        e.process(job,folder,lambda m,path:b'synthetic',db)
-        assert not list(e.CATALOGS.rglob('*.json'))
-        assert all('fail_batch' not in query for query in queries)
-        return queries
-    for scope in [None,'invalid',active[::-1]]:
-        out=run(scope)
-        assert len(out)==1 and 'catalog_ready' in out[0]
-    assert len(run(active,'race'))==2 and len(run(active,'expired'))==2
-    assert len(run(active,'write'))==3
-    fetch,ready,record=run(active)
-    assert 'catalog_ready' in ready
-    print(json.dumps([fetch,record]))
-`],{cwd:new URL('../photos/',import.meta.url),input:JSON.stringify([lease,epoch]),encoding:'utf8'}));
+  const [lookup,record] = JSON.parse(execFileSync('python3',['-B','-c',await readFile(new URL('./photo-evidence-worker.py',import.meta.url),'utf8')],{cwd:new URL('../photos/',import.meta.url),input:JSON.stringify([lease,epoch]),encoding:'utf8'}));
   assert.equal((await db.query(lookup)).rows[0].bind_evidence,epoch);
   await db.query('select photos.catalog_ready($1)',[lease.ticket]);
   assert.equal(await bind(lease.ticket),null);

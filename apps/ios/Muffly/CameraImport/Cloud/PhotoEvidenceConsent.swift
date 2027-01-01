@@ -1,8 +1,47 @@
 #if DEBUG || MUFFLY_EVIDENCE_CANARY
 import Foundation
 
+// The only persistent detail-check state is the identity required to
+// withdraw one offer. No credentials, observations, previews or grant epoch.
+// The account directory is already excluded from backup by ImportHistory.
+@MainActor
+struct EvidenceStopJournal {
+    let owner: UUID
+    let path: URL
+
+    init(_ history: ImportHistory) {
+        owner = history.owner
+        path = history.directory.appendingPathComponent("pending-detail-stop.json")
+    }
+
+    func pending() throws -> SupabasePhotoService.EvidenceOffer? {
+        let data: Data
+        do { data = try Data(contentsOf: path) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
+        let offer = try JSONDecoder().decode(SupabasePhotoService.EvidenceOffer.self, from: data)
+        guard offer.owner == owner else { throw CancellationError() }
+        return offer
+    }
+
+    func remember(_ offer: SupabasePhotoService.EvidenceOffer) throws {
+        guard owner == offer.owner, try pending() == nil else { throw CancellationError() }
+        try JSONEncoder().encode(offer).write(to: path, options: [.atomic, .completeFileProtection])
+    }
+
+    func confirmed(_ offer: SupabasePhotoService.EvidenceOffer) throws {
+        // A late reply from an old model cannot remove another retry.
+        guard try pending() == offer else { return }
+        try FileManager.default.removeItem(at: path)
+    }
+}
+
+#if DEBUG
+/// Only intercepted test sessions may exercise this protocol in ordinary Debug builds.
+protocol SyntheticEvidenceTransport: AnyObject {}
+#endif
+
 extension SupabasePhotoService {
-    struct EvidenceOffer {
+    struct EvidenceOffer: Codable, Equatable {
         let owner, batch, nonce: UUID
     }
 
