@@ -14,6 +14,7 @@ struct ImportProgress {
     var detail: String?
     var rawFiles = 0
     var knownShots = 0
+    var recovered = 0
     var total = 0
     var copied = 0
     var timing = CopyTiming()
@@ -164,6 +165,7 @@ final class CameraImport {
     var refreshReview: (() async -> Void)?
     var requestedReview: (() -> Void)?
     var copiedWork: (() -> Void)?
+    var readerIsCurrent: (() -> Bool)?
     var savePolicy: (() -> PhotoSavePolicy)?
     var takeFocusNote: (() -> String?)?
     var restoreFocusNote: (() -> Void)?
@@ -322,7 +324,7 @@ final class CameraImport {
             }
             let index = try await history.rawIndex(known: snapshot.known)
             let files = try await Self.prepare(catalog, source: source, known: snapshot.known,
-                                              index: index, reprocess: reprocess) { [self] file in
+                                              index: index, history: history, reprocess: reprocess) { [self] file in
                 announce(.preparing, file)
             }
             if let reprocess {
@@ -343,7 +345,11 @@ final class CameraImport {
             resumedSources = files.resume
             available = files.ids
             state.knownShots = files.known
-            try Task.checkCancellation()
+            if reprocess == nil {
+                do { try await recover(files.matches, index: index) }
+                catch { await scan.log(.failure(error)); throw error }
+            }
+            try checkReader()
             if files.jobs.isEmpty && jobs.isEmpty { await scan.log(files.known > 0 ? .processed : .noEligible) }
             jobs += files.jobs
             if copyOnly {
@@ -416,7 +422,7 @@ final class CameraImport {
                 if !remaining.isEmpty { copiedWork?() }
             }
             state.timing.elapsed = ProcessInfo.processInfo.systemUptime - start
-            state.safeToUnplug = state.total > 0 && state.copied == state.total
+            state.safeToUnplug = (state.total > 0 || state.recovered > 0) && state.copied == state.total
             state.jobID = nil
             state.selected = nil
             if state.safeToUnplug || copyOnly { announce(.checking) }
@@ -852,12 +858,14 @@ final class CameraImport {
     }
 
     private nonisolated static func prepare(_ catalog: CameraCatalog, source: CameraSource, known: Set<String>,
-                                            index: RAWIndex, reprocess: Set<String>?,
+                                            index: RAWIndex, history: ImportHistory, reprocess: Set<String>?,
                                             checking: @MainActor (CameraFile) -> Void) async throws
-        -> (jobs: [PhotoJob], known: Int, ids: Set<String>, resume: [String: Shot]) {
+        -> (jobs: [PhotoJob], known: Int, ids: Set<String>, resume: [String: Shot], matches: [String: CameraFile]) {
         let paired = Shot.selection(catalog.files, excluding: []).shots
         let counts = Dictionary(grouping: paired, by: \.original.byteCount)
         var digests = index.digests
+        var matches = [String: CameraFile]()
+        var legacySizes = [Int64: Bool]()
         var resume = [String: Shot]()
         var shots = [Shot]()
         let requested = Dictionary(grouping: reprocess ?? [], by: RAWFingerprint.sourceID)
@@ -881,12 +889,24 @@ final class CameraImport {
                 file.fingerprint = RAWFingerprint(id: version, sha256: digest)
             } else {
                 let legacy = known.contains(file.id) && !index.sources.contains(file.id)
-                if legacy && index.resume.isEmpty { continue }
+                if legacy && index.resume.isEmpty {
+                    // A metadata-only key may now name a renamed original. Only
+                    // probe when its bytes could repair a separate, bound slot.
+                    let size = file.byteCount
+                    if legacySizes[size] == nil {
+                        legacySizes[size] = false
+                        for slot in index.retained.values.joined() where size <= 0 || size == slot.file.byteCount {
+                            if try await history.needsRepair(slot) { legacySizes[size] = true; break }
+                        }
+                    }
+                    guard legacySizes[size] == true else { continue }
+                }
                 if file.byteCount <= 0 || counts[0] != nil || index.sizes.contains(0) ||
                     index.sizes.contains(file.byteCount) || (counts[file.byteCount]?.count ?? 0) > 1 ||
                     index.sources.contains(file.id) {
                     await checking(file)
                     let digest = try await source.rawDigest(file)
+                    if index.retained[digest] != nil { matches[digest] = file }
                     if let pending = index.resume[digest] {
                         for id in pending { resume[id] = shot }
                         continue
@@ -899,7 +919,37 @@ final class CameraImport {
             shots.append(Shot(original: file, companion: shot.companion))
         }
         return (Shot.bursts(shots).map { PhotoJob(shots: $0) }, reprocess == nil ? paired.count - shots.count : 0,
-                Set(catalog.files.map(\.id)), resume)
+                Set(catalog.files.map(\.id)), resume, matches)
+    }
+
+    private func recover(_ matches: [String: CameraFile], index: RAWIndex) async throws {
+        var repairs = [(RetainedRAW, CameraFile)]()
+        for (digest, file) in matches {
+            for slot in index.retained[digest] ?? [] {
+                try checkReader()
+                announce(.preparing, file, detail: "Checking retained original")
+                if try await history.needsRepair(slot) { repairs.append((slot, file)) }
+            }
+        }
+        var remaining = repairs.reduce(Int64(0)) { $0 + $1.0.file.byteCount }
+        for (slot, file) in repairs {
+            try checkReader()
+            if let free = capacity(history.directory), remaining > free {
+                throw ImportFailure.storage(remaining, free)
+            }
+            announce(.transferring, file, detail: "Recovering retained original")
+            let scratch = try temporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: scratch) }
+            let copy = try await read(file, to: scratch)
+            try checkReader()
+            if try await history.restore(slot, from: copy, in: scratch) { state.recovered += 1 }
+            remaining -= slot.file.byteCount
+        }
+    }
+
+    private func checkReader() throws {
+        try Task.checkCancellation()
+        guard service.userID == history.owner, readerIsCurrent?() != false else { throw CancellationError() }
     }
 
     private func checkSpace(_ jobs: [PhotoJob], interrupted: Bool = false) async throws {

@@ -338,6 +338,9 @@ struct CameraImportView: View {
                       empty: reading ? "Counting" : (copy.stage == .checking ? "No new RAWs" : "Waiting"),
                       rate: dataRate(copy.liveRates(running: reading && !model.stopped).copy), color: copy.safeToUnplug ? doneColor : .secondary)
             }
+            if copy.recovered > 0 {
+                row("Recovered", "\(copy.recovered) on this iPhone", "checkmark.shield", color: doneColor)
+            }
             row("Camera copy", copy.safeToUnplug && !sample ? "Safe to unplug" :
                 (reading ? "Keep connected" : (model.copyError != nil ? "Interrupted" : "Idle")), "cable.connector")
                 .foregroundStyle(copy.safeToUnplug && !sample ? doneColor : Color.primary)

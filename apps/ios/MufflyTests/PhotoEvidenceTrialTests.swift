@@ -307,7 +307,11 @@ struct PhotoEvidenceTrialTests {
         queue.evidenceTrial = nil
         #expect(trial.retired)
         let inventory = try await history.cameraInventory(batch)
-        #expect(inventory.frames.count == 2 && inventory.frames.allSatisfy { $0.local != nil && $0.curation == .pending })
+        try #require(inventory.frames.count == 2)
+        #expect(inventory.frames.allSatisfy { $0.curation == .pending })
+        // No edit or discard on a changed original. The retained slot needs recovery.
+        #expect(inventory.frames[0].local == nil && inventory.frames[1].local != nil)
+        #expect(!inventory.complete)
     }
 }
 #endif

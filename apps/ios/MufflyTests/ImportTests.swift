@@ -205,6 +205,123 @@ struct ImportTests {
         #expect(service.parts.values.compactMap(\.part.autoSaveTenths).sorted() == [0,90,90])
     }
 
+    @Test func reconnectVerifiesEveryOccurrenceWithoutReplacingDamagedBytesOrRepeatingWork() async throws {
+        defer { clean() }
+        let card = root.appendingPathComponent("DCIM")
+        let files = FileManager.default
+        try files.createDirectory(at: card, withIntermediateDirectories: true)
+        let original = card.appendingPathComponent("one.dng")
+        let alias = card.appendingPathComponent("other.dng")
+        let fixture = try #require(Bundle.main.url(forResource: "Sailboat", withExtension: "dng"))
+        let bytes = try Data(contentsOf: fixture)
+        try bytes.write(to: original)
+        let preview = try #require(Bundle.main.url(forResource: "Sailboat", withExtension: "jpg"))
+        try files.copyItem(at: preview, to: card.appendingPathComponent("one.jpg"))
+        let db = try history()
+        func scan(_ rerun: Set<String>? = nil) async throws -> ImportProgress {
+            try await importer().run(source: FolderSource(directory: card), copyOnly: true, reprocess: rerun) { _ in }
+        }
+        service.onStatus = { _ in PhotoStatus(stage: .rejected) }
+        _ = try await scan()
+        _ = try await importer().run(source: nil) { _ in }
+        let key = try #require(try await db.archive().raws.first?.id)
+        _ = try await scan([key])
+        _ = try await importer().run(source: nil) { _ in }
+        let batches = try await db.archive().batches.map(\.id)
+        try #require(batches.count == 2)
+        let first = try #require(try await db.cameraInventory(batches[0]).frames.first)
+        let second = try #require(try await db.cameraInventory(batches[1]).frames.first)
+        let missing = try #require(first.local)
+        let corrupt = try #require(second.local)
+        try files.moveItem(at: missing, to: root.appendingPathComponent("held"))
+        let damaged = Data(repeating: 98, count: bytes.count)
+        try damaged.write(to: corrupt)
+        try files.moveItem(at: original, to: alias)
+        #expect(try await db.cameraInventory(batches[1]).frames.first?.local == nil)
+        let restored = try await scan()
+        #expect(restored.copied == 0 && restored.knownShots == 1 && restored.recovered == 2 && restored.safeToUnplug)
+        #expect(try Data(contentsOf: corrupt) == damaged)
+        #expect(try Data(contentsOf: alias) == bytes)
+        for prior in [first, second].enumerated() {
+            let frame = try #require(try await history().cameraInventory(batches[prior.offset]).frames.first)
+            #expect(frame.curation == prior.element.curation && frame.source == key)
+            #expect(frame.edit == nil && frame.exported == nil && frame.sha256 == first.sha256)
+            let recovered = try #require(frame.local)
+            #expect(try Data(contentsOf: recovered) == bytes)
+            _ = try await scan()
+            #expect(try await db.cameraInventory(batches[prior.offset]).frames.first?.local == recovered)
+        }
+        #expect(try await db.archive().batches.map(\.id) == batches)
+        #expect(try await db.pending().isEmpty)
+        #expect(library.saved.isEmpty && service.receipts.isEmpty)
+    }
+
+    @Test func failedInterruptedAndForeignRecoveriesLeaveTheQueueAndEveryByteAlone() async throws {
+        defer { clean() }
+        let db = try history()
+        let card = Card()
+        let file = CameraFile(id: "usb|fixture|DCIM|one.DNG|123|10", name: "one.DNG", folder: "DCIM",
+                              byteCount: 123, capturedAt: nil)
+        card.files = [file, CameraFile(id: "usb|fixture|DCIM|one.JPG|123|10", name: "one.JPG", folder: "DCIM",
+                                       byteCount: 123, capturedAt: nil)]
+        _ = try await importer().run(source: card, copyOnly: true) { _ in }
+        let job = try #require(try await db.pending().first)
+        let url = try #require(await db.staged(job, 0))
+        let damaged = Data(repeating: 77, count: 123)
+        let timestamp = try url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        try damaged.write(to: url)
+        if let timestamp {
+            try FileManager.default.setAttributes([.modificationDate: timestamp], ofItemAtPath: url.path)
+        }
+        #expect(await db.staged(job, 0) == nil)
+        let alias = CameraFile(id: "usb|fixture|DCIM|alias.DNG|123|10", name: "alias.DNG", folder: "DCIM",
+                               byteCount: 123, capturedAt: nil)
+        card.files = [alias]
+        let foreign = try ImportHistory(root: root, owner: UUID())
+        let wrong = CameraImport(service: service, destination: nil, history: foreign)
+        await #expect(throws: PhotoServiceError.self) { try await wrong.run(source: card, copyOnly: true) { _ in } }
+        let tight = CameraImport(service: service, destination: nil, history: db, capacity: { _ in 122 })
+        do {
+            _ = try await tight.run(source: card, copyOnly: true) { _ in }
+            Issue.record("Recovery must check space")
+        } catch ImportFailure.storage(let needed, let free) { #expect(needed == 123 && free == 122) }
+        var reads = 0
+        card.beforeRead = { _ in
+            reads += 1
+            if reads == 2 { card.fixture[alias.name] = url } // changed after catalog comparison
+        }
+        defer { card.beforeRead = nil }
+        await #expect(throws: USBError.self) { try await importer().run(source: card, copyOnly: true) { _ in } }
+        card.fixture = [:]
+        reads = 0
+        card.beforeRead = { _ in
+            reads += 1
+            if reads == 2 { throw USBError.disconnected }
+        }
+        await #expect(throws: USBError.self) { try await importer().run(source: card, copyOnly: true) { _ in } }
+        reads = 0
+        let late = try importer()
+        card.beforeRead = { _ in reads += 1 }
+        late.readerIsCurrent = { reads < 2 }
+        await #expect(throws: CancellationError.self) { try await late.run(source: card, copyOnly: true) { _ in } }
+        #expect(try await foreign.pending().isEmpty)
+        #expect(await db.staged(job, 0) == nil)
+        #expect(try Data(contentsOf: url) == damaged)
+        #expect(try await db.pending().map(\.id) == [job.id])
+        #expect(try await db.processed().isEmpty)
+        let after = try await importer().run(source: card, copyOnly: true) { _ in }
+        #expect(after.recovered == 1 && after.total == 0 && after.safeToUnplug)
+        #expect(try await db.pending().map(\.id) == [job.id])
+        let recovered = try #require(try await history().staged(job, 0))
+        #expect(try Data(contentsOf: recovered) == Data(repeating: 21, count: 123))
+        #expect(try Data(contentsOf: url) == damaged)
+        try damaged.write(to: recovered)
+        #expect(try await importer().run(source: card, copyOnly: true) { _ in }.recovered == 1)
+        #expect(try Data(contentsOf: recovered) == damaged)
+        #expect(try await importer().run(source: card, copyOnly: true) { _ in }.recovered == 0)
+        #expect(service.jobs.isEmpty && service.rawPaths.isEmpty && library.saved.isEmpty)
+    }
+
     @Test func syntheticUSBAndFilesShareContentAfterAnAutomaticSave() async throws {
         defer { clean() }
         let card = Card()
@@ -1168,6 +1285,19 @@ struct ImportTests {
         #expect(library.saved.count == 1 && service.receipts.isEmpty)
         #expect(try rawFiles().count == 3)
         try await db.markWriting(second.id, writing: true) // Death after entering PhotoKit.
+        // A renamed replug can repair both RAWs without turning a writing
+        // marker into a receipt, clearing a confirmed receipt or resaving.
+        let priorReceipt = try #require(try await db.cameraInventory(batch).frames[0].exported)
+        for frame in [a, b] {
+            let url = try #require(frame.local)
+            try Data(repeating: 71, count: 123).write(to: url)
+        }
+        let recovered = try await importer().run(source: card, copyOnly: true) { _ in }
+        #expect(recovered.recovered == 2 && recovered.total == 0)
+        let repaired = try await db.cameraInventory(batch)
+        #expect(repaired.frames[0].exported == priorReceipt && repaired.frames[1].exported == nil)
+        #expect(try await db.reviewRequest(second.id)?.state == .writing)
+        #expect(try await replay.outcomes(batch) == partial)
         let restart = ImportModel(service: service, library: library, root: root)
         defer { restart.stop() }
         library.fail = false

@@ -220,6 +220,7 @@ actor ImportHistory {
     private let database: OpaquePointer
     private var diagnosticSender: PhotoDiagnostic.Sender?
     private var flushing = false
+    private var verification = RAWVerification()
     nonisolated let owner: UUID
     nonisolated let directory: URL
 
@@ -374,13 +375,24 @@ actor ImportHistory {
 
     func rawIndex(known: Set<String>) throws -> RAWIndex {
         var index = RAWIndex()
+        // Each detected connection verifies matched bytes again, including
+        // mount cycles within the same app process.
+        verification = RAWVerification()
+        index.retained = try retainedSlots(known: known)
+        let journaled = Set(index.retained.values.joined().map(\.file.id))
         var proven = try processed()
         var missing = [CameraFile]()
         for job in try pending() {
             for (i, shot) in job.shots.enumerated() where shot.original.isRAW {
                 let file = shot.original
-                if staged(job, i) != nil { proven.insert(file.historyID) }
-                else if job.copying == true { missing.append(file) }
+                if job.copying == true {
+                    if staged(job, i) == nil { missing.append(file) }
+                    else { proven.insert(file.historyID) }
+                } else if journaled.contains(file.historyID) || staged(job, i) != nil {
+                    // This manifest has already left the copy queue. Reconnect
+                    // restores its bound slot without creating a second job.
+                    proven.insert(file.historyID)
+                }
             }
         }
         try query("SELECT id,bytes,sha256 FROM raw_content") { row in
@@ -403,6 +415,62 @@ actor ImportHistory {
             index.resume[digest, default: []].insert(file.historyID)
         }
         return index
+    }
+
+    private func retainedSlots(known: Set<String>) throws -> [String: [RetainedRAW]] {
+        var slots = [String: [RetainedRAW]]()
+        try query("""
+            SELECT f.parent,f.slot,f.source,f.format,r.bytes,r.sha256,f.bytes
+            FROM camera_frames f JOIN raw_content r ON f.source=r.id
+            """) { row in
+            let id = String(cString: sqlite3_column_text(row, 2))
+            guard known.contains(id) else { return }
+            let type = String(cString: sqlite3_column_text(row, 3))
+            let size = sqlite3_column_int64(row, 4)
+            let planned = sqlite3_column_int64(row, 6)
+            let slot = Int(sqlite3_column_int64(row, 1))
+            let hash = String(cString: sqlite3_column_text(row, 5))
+            guard let parent = UUID(uuidString: String(cString: sqlite3_column_text(row, 0))),
+                  slot >= 0, CameraFile.rawExtensions.contains(type), PreviousRAW(id) != nil,
+                  size > 0, planned <= 0 || planned == size, hash.count == 64 else { throw HistoryError() }
+            let file = CameraFile(id: id, name: "source." + type, folder: "", byteCount: size, capturedAt: nil)
+            slots[hash, default: []].append(RetainedRAW(owner: owner, parent: parent, slot: slot,
+                                                        file: file, sha256: hash))
+        }
+        return slots
+    }
+
+    func needsRepair(_ slot: RetainedRAW) throws -> Bool {
+        try Task.checkCancellation()
+        guard slot.owner == owner else { throw HistoryError() }
+        return verification.verified(slot.location(in: directory), slot.file, slot.sha256) == nil
+    }
+
+    /// Publish a new verified copy under this account. Never overwrite or move
+    /// an existing slot, even when corrupt. Never move a camera source.
+    func restore(_ slot: RetainedRAW, from copy: URL, in scratch: URL) throws -> Bool {
+        guard try needsRepair(slot) else { return false }
+        guard copy.isFileURL, RAWVerification.safeDirectory(scratch),
+              copy.deletingLastPathComponent().standardizedFileURL.path == scratch.standardizedFileURL.path,
+              try RAWFingerprint.read(copy, file: slot.file).sha256 == slot.sha256 else {
+            throw USBError.incomplete(slot.file.name)
+        }
+        var bound = false
+        try query("""
+            SELECT 1 FROM camera_frames f JOIN raw_content r ON f.source=r.id
+            WHERE f.parent=? AND f.slot=? AND f.source=? AND f.format=? AND r.bytes=? AND r.sha256=?
+            """, [slot.parent.uuidString, String(slot.slot), slot.file.id, slot.file.fileExtension,
+                  String(slot.file.byteCount), slot.sha256]) { _ in bound = true }
+        guard bound else { throw HistoryError() }
+        let folder = slot.location(in: directory).appendingPathExtension("repairs")
+        let files = FileManager.default
+        try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        guard RAWVerification.safeDirectory(folder) else { throw HistoryError() }
+        let url = folder.appendingPathComponent(UUID().uuidString).appendingPathExtension(slot.file.fileExtension)
+        try Task.checkCancellation()
+        try files.moveItem(at: copy, to: url)
+        guard verification.matches(url, slot.file, slot.sha256) else { throw HistoryError() }
+        return true
     }
 
     private func indexRAW(_ copy: URL, file: CameraFile) throws {
@@ -534,6 +602,7 @@ actor ImportHistory {
 
     func hasLocalRAW(_ job: PhotoJob) throws -> Bool {
         for i in job.shots.indices where job.shots[i].original.isRAW {
+            if staged(job, i) != nil { return true }
             do {
                 _ = try original(job, i).resourceValues(forKeys: [.isRegularFileKey])
                 return true
@@ -544,7 +613,20 @@ actor ImportHistory {
 
     func staged(_ job: PhotoJob, _ index: Int) -> URL? {
         let url = original(job, index)
-        return validCopy(url, of: job.shots[index].original) ? url : nil
+        let file = job.shots[index].original
+        if file.isRAW, PreviousRAW(file.historyID) != nil {
+            var digest: String?
+            do {
+                try query("SELECT sha256 FROM raw_content WHERE id=?", [file.historyID]) {
+                    digest = String(cString: sqlite3_column_text($0, 0))
+                }
+            } catch { return nil }
+            if let digest {
+                guard file.fingerprint == nil || file.fingerprint?.sha256 == digest else { return nil }
+                return verification.verified(url, file, digest)
+            }
+        }
+        return validCopy(url, of: file) ? url : nil
     }
 
     private func validCopy(_ url: URL, of file: CameraFile) -> Bool {
@@ -643,9 +725,12 @@ actor ImportHistory {
             let url = directory.appendingPathComponent("\(parent.uuidString.lowercased())-\(slot).\(type)")
             let file = CameraFile(id: source, name: "source." + type, folder: "",
                                   byteCount: sqlite3_column_int64(row, 4), capturedAt: nil)
+            let local: URL?
+            if let hash = value(9) { local = verification.verified(url, file, hash) }
+            else { local = validCopy(url, of: file) ? url : nil }
             frames.append(.init(parent: parent, slot: slot, source: source, bytes: file.byteCount,
                                 sha256: value(9),
-                                local: validCopy(url, of: file) ? url : nil, curation: curation,
+                                local: local, curation: curation,
                                 edit: value(6).flatMap(UUID.init(uuidString:)), edition: value(7).flatMap(Int.init),
                                 exported: sqlite3_column_type(row, 8) == SQLITE_NULL ? nil :
                                     Date(timeIntervalSince1970: sqlite3_column_double(row, 8))))

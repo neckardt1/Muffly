@@ -149,7 +149,9 @@ struct ImportActivity {
                 record(speed)
                 record(new.timing.breakdown)
             }
-            record("\(new.copied) originals copied" + (new.sourceName == "Saved queue" ? "" : " · Safe to unplug"))
+            let count = new.recovered == 0 ? "\(new.copied) originals copied" :
+                "\(new.copied) new · \(new.recovered) recovered"
+            record(count + (new.sourceName == "Saved queue" ? "" : " · Safe to unplug"))
         }
         if !reading && !old.canBackground && new.canBackground { record("You can switch apps") }
         if new.suggestionsAdded > old.suggestionsAdded {
