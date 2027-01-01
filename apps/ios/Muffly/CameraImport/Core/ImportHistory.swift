@@ -198,6 +198,7 @@ struct PhotoJob: Codable, Sendable {
     var originalCopy: Bool?
     // Old pending and review manifests contain JPEGs.
     var resultFormat: PhotoResultFormat?
+    var resultEdition: Int?
     var singleAutoPerBurst: Bool?
     var candidate: EditVerdict?
     var shortlisted: Bool { selection != nil && selection?.choice.auto == nil }
@@ -238,6 +239,12 @@ actor ImportHistory {
             CREATE INDEX IF NOT EXISTS diagnostic_attempt ON photo_diagnostics(job,stage,attempt);
             CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS raw_content (id TEXT PRIMARY KEY, bytes INTEGER NOT NULL, sha256 TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS camera_frames (
+                parent TEXT NOT NULL, slot INTEGER NOT NULL, batch TEXT NOT NULL, source TEXT NOT NULL,
+                format TEXT NOT NULL, bytes INTEGER NOT NULL, curation TEXT NOT NULL,
+                edit TEXT, edition INTEGER, exported REAL, PRIMARY KEY(parent,slot)
+            );
+            CREATE INDEX IF NOT EXISTS frame_batch ON camera_frames(batch);
             CREATE TABLE IF NOT EXISTS pending (id TEXT PRIMARY KEY, manifest BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS suggestions (id TEXT PRIMARY KEY, captured REAL NOT NULL, manifest BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS review_choices (id TEXT PRIMARY KEY, request BLOB NOT NULL);
@@ -564,15 +571,95 @@ actor ImportHistory {
         return verified
     }
 
-    private func release(_ job: PhotoJob, except kept: Set<Int> = []) {
-        if let batch = job.batch, job.shots.first?.original.isPhoneStill == true {
-            let folder = phoneDirectory(batch)
-            for shot in job.shots {
-                try? FileManager.default.removeItem(at: folder.appendingPathComponent(shot.original.name + ".preview"))
-            }
+    // Camera custody outlives the queue,
+    // remote cleanup, automatic picks, skips and review decisions. Never
+    // synthesize missing slots from a pre-upgrade parent's remaining children.
+    private func trackCamera(_ job: PhotoJob) throws {
+        let parent = job.selection?.parent ?? job.id
+        let batch = job.batch ?? parent
+        for (i, shot) in job.shots.enumerated() where shot.original.isRAW {
+            let file = shot.original
+            let slot = job.selection?.choice.pick ?? i
+            try query("""
+                INSERT INTO camera_frames(parent,slot,batch,source,format,bytes,curation,edit)
+                VALUES (?,?,?,?,?,?,?,nullif(?,''))
+                ON CONFLICT(parent,slot) DO UPDATE SET edit=coalesce(edit,excluded.edit)
+                WHERE batch=excluded.batch AND source=excluded.source AND format=excluded.format
+                  AND bytes=excluded.bytes AND (edit IS NULL OR excluded.edit IS NULL OR edit=excluded.edit)
+                """, [parent.uuidString, String(slot), batch.uuidString, file.historyID, file.fileExtension,
+                      String(file.byteCount), job.selection == nil ? "pending" : "selected",
+                      job.selection == nil ? "" : job.id.uuidString])
+            guard sqlite3_changes(database) == 1 else { throw HistoryError() }
         }
-        for index in job.shots.indices where !kept.contains(index) {
-            try? FileManager.default.removeItem(at: original(job, index))
+    }
+
+    // Record which result the phone actually received, separately from the
+    // successful Photos callback. A manual check or sample preview proves no write.
+    private func received(_ job: PhotoJob, index: Int, saved: Date? = nil) throws {
+        guard job.shots.indices.contains(index) else { throw HistoryError() }
+        guard job.shots[index].original.isRAW else { return }
+        try trackCamera(job)
+        try query("""
+            UPDATE camera_frames SET curation='selected',edit=?,edition=nullif(?,''),
+                exported=coalesce(exported,nullif(?,''))
+            WHERE parent=? AND slot=? AND (edit IS NULL OR edit=?)
+                AND (exported IS NULL OR edition IS CAST(nullif(?,'') AS INTEGER))
+            """, [job.id.uuidString, job.resultEdition.map(String.init) ?? "",
+                  saved.map { String($0.timeIntervalSince1970) } ?? "",
+                  (job.selection?.parent ?? job.id).uuidString, String(job.selection?.choice.pick ?? index),
+                  job.id.uuidString, job.resultEdition.map(String.init) ?? ""])
+        guard sqlite3_changes(database) == 1 else { throw HistoryError() }
+    }
+
+    func checkpointExport(_ job: PhotoJob, index: Int) throws {
+        guard job.saved, job.verified != true, let saved = job.savedAt else { throw HistoryError() }
+        try transaction {
+            guard let writing = try jobs("SELECT manifest FROM pending WHERE id=?", [job.id.uuidString.lowercased()]).first,
+                  writing.issue?.kind == .interrupted, writing.batch == job.batch, writing.ids == job.ids,
+                  writing.resultEdition == job.resultEdition, !writing.delivered else { throw HistoryError() }
+            try received(job, index: index, saved: saved)
+            try store(job)
+        }
+    }
+
+    func cameraInventory(_ batch: UUID) throws -> CameraInventory {
+        var expected = 0
+        try query("SELECT sum(count) FROM import_facts WHERE batch=? AND kind='planned'", [batch.uuidString]) {
+            expected = Int(sqlite3_column_int($0, 0))
+        }
+        var frames = [CameraInventory.Frame]()
+        try query("""
+            SELECT f.parent,f.slot,f.source,f.format,f.bytes,f.curation,f.edit,f.edition,f.exported,r.sha256
+            FROM camera_frames f LEFT JOIN raw_content r ON r.id=f.source
+            JOIN import_files i ON i.batch=f.batch AND i.id=f.source
+            WHERE f.batch=? ORDER BY f.parent,f.slot
+            """, [batch.uuidString]) { row in
+            func value(_ n: Int32) -> String? { sqlite3_column_text(row, n).map { String(cString: $0) } }
+            guard let parent = value(0).flatMap(UUID.init(uuidString:)), let source = value(2),
+                  let type = value(3), CameraFile.rawExtensions.contains(type),
+                  let curation = value(5).flatMap(CameraInventory.Frame.Curation.init(rawValue:))
+            else { throw HistoryError() }
+            let slot = Int(sqlite3_column_int(row, 1))
+            let url = directory.appendingPathComponent("\(parent.uuidString.lowercased())-\(slot).\(type)")
+            let file = CameraFile(id: source, name: "source." + type, folder: "",
+                                  byteCount: sqlite3_column_int64(row, 4), capturedAt: nil)
+            frames.append(.init(parent: parent, slot: slot, source: source, sha256: value(9),
+                                local: validCopy(url, of: file) ? url : nil, curation: curation,
+                                edit: value(6).flatMap(UUID.init(uuidString:)), edition: value(7).flatMap(Int.init),
+                                exported: sqlite3_column_type(row, 8) == SQLITE_NULL ? nil :
+                                    Date(timeIntervalSince1970: sqlite3_column_double(row, 8))))
+        }
+        return CameraInventory(owner: owner, batch: batch, expected: expected, frames: frames)
+    }
+
+    private func releasePhoneInputs(_ job: PhotoJob, except kept: Set<Int> = []) {
+        guard let batch = job.batch, job.shots.allSatisfy({ $0.original.isPhoneStill }) else { return }
+        let folder = phoneDirectory(batch)
+        for (index, shot) in job.shots.enumerated() {
+            try? FileManager.default.removeItem(at: folder.appendingPathComponent(shot.original.name + ".preview"))
+            if !kept.contains(index) {
+                try? FileManager.default.removeItem(at: folder.appendingPathComponent(shot.original.name))
+            }
         }
     }
 
@@ -648,6 +735,7 @@ actor ImportHistory {
             for job in jobs {
                 try include(job)
                 try store(job)
+                if !copied { try trackCamera(job) }
                 if let source, let batch = job.batch, job.selection == nil {
                     try query("INSERT OR IGNORE INTO import_batches VALUES (?, ?, ?)",
                               [batch.uuidString, String(Date().timeIntervalSince1970), source])
@@ -895,7 +983,11 @@ actor ImportHistory {
         var copies = [URL]()
         do {
             try transaction {
+                try trackCamera(job)
+                try query("UPDATE camera_frames SET curation='omitted' WHERE parent=?", [job.id.uuidString])
                 for (index, choice) in choices.enumerated() {
+                    try query("UPDATE camera_frames SET curation='selected', edit=? WHERE parent=? AND slot=?",
+                              [choice.job.uuidString, job.id.uuidString, String(choice.pick)])
                     let id = choice.job.uuidString.lowercased()
                     try query("SELECT id FROM pending WHERE id=? UNION ALL SELECT id FROM suggestions WHERE id=?",
                               [id, id]) { _ in throw PhotoServiceError.invalidResponse }
@@ -920,7 +1012,7 @@ actor ImportHistory {
                 try deletePending(job)
                 guard sqlite3_changes(database) == 1 else { throw HistoryError() }
             }
-            release(job, except: Set(choices.map(\.pick)))
+            releasePhoneInputs(job, except: Set(choices.map(\.pick)))
             return keepers
         } catch {
             for url in copies { try? FileManager.default.removeItem(at: url) }
@@ -1022,6 +1114,7 @@ actor ImportHistory {
             try Data(contentsOf: image, options: .mappedIfSafe).write(to: edit, options: .atomic)
             try preview.write(to: thumbnail, options: .atomic)
             try transaction {
+                try received(job, index: 0)
                 try store(job)
                 try query("INSERT INTO suggestions SELECT id, ?, manifest FROM pending WHERE id=?", [captured, id])
                 if var request = try reviewRequest(job.id), request.batch == job.batch, request.state == .remote {
@@ -1105,13 +1198,14 @@ actor ImportHistory {
         try transaction {
             try storeReview(current)
             if current.state == .dismissed {
+                if let item { try trackCamera(item) }
                 try query("DELETE FROM suggestions WHERE id=?", [current.id.uuidString.lowercased()])
             }
         }
         if current.state == .dismissed {
             try? FileManager.default.removeItem(at: previewURL(current.id))
             if let item {
-                release(item)
+                releasePhoneInputs(item)
                 try? FileManager.default.removeItem(at: editURL(item))
             }
         }
@@ -1133,13 +1227,19 @@ actor ImportHistory {
         return true
     }
 
-    func decide(_ id: UUID, keep: Bool, verified: Bool = false) throws {
+    func decide(_ id: UUID, keep: Bool, verified: Bool = false, exported: Bool = false) throws {
         let key = [id.uuidString.lowercased()]
         var dismissed: PhotoJob?
         try transaction {
             guard let job = try jobs("SELECT manifest FROM suggestions WHERE id=?", key).first else { return }
             let pending = try reviewRequest(id)
             if verified && (!keep || pending?.state != .writing) { throw HistoryError() }
+            if exported {
+                guard keep, job.delivered, !verified, pending?.state == .writing else { throw HistoryError() }
+                try received(job, index: 0, saved: Date())
+            } else {
+                try trackCamera(job)
+            }
             if var request = pending {
                 guard request.choice == (keep ? .keep : .dismiss) else { throw HistoryError() }
                 request.state = keep ? .saved : .dismissed
@@ -1163,7 +1263,7 @@ actor ImportHistory {
         }
         if dismissed == nil && !keep { return }
         if let dismissed {
-            release(dismissed)
+            releasePhoneInputs(dismissed)
             try? pruneBurstReference(dismissed)
         }
         try? FileManager.default.removeItem(at: previewURL(id))
@@ -1203,10 +1303,24 @@ actor ImportHistory {
             """, [job.id.uuidString.lowercased()], data)
     }
 
-    func remove(_ job: PhotoJob, discarded: Bool = false) throws {
-        var retainedForReview = false
+    func remove(_ job: PhotoJob, discarded: Bool = false, rememberCopied: Bool = false) throws {
         try transaction {
+            try trackCamera(job)
+            if rememberCopied {
+                // Skip may race an interrupted card copy. A never-published
+                // slot must still be eligible on the next connection.
+                for (index, shot) in job.shots.enumerated() where !shot.original.isRAW || staged(job, index) != nil {
+                    try record(shot.ids)
+                }
+            }
             if discarded {
+                if let selection = job.selection {
+                    try query("UPDATE camera_frames SET curation='skipped' WHERE parent=? AND slot=? AND edit=?",
+                              [selection.parent.uuidString, String(selection.choice.pick), job.id.uuidString])
+                } else {
+                    try query("UPDATE camera_frames SET curation='skipped' WHERE parent=? AND curation='pending'",
+                              [job.id.uuidString])
+                }
                 try fact(job, kind: "skipped", count: job.shots.count)
                 try query("DELETE FROM current_import WHERE id=?", [job.id.uuidString.lowercased()])
             }
@@ -1219,15 +1333,12 @@ actor ImportHistory {
             try deletePending(job)
             // A stale parent must never release slots already handed to children.
             guard sqlite3_changes(database) == 1 else { throw HistoryError() }
-            // Check durable ownership even if the caller predates offer().
-            // Only decide() or an acknowledged dismissal releases a review RAW.
-            if job.shots.first?.original.isRAW == true {
-                try query("SELECT 1 FROM suggestions WHERE id=?", [job.id.uuidString.lowercased()]) { _ in
-                    retainedForReview = true
-                }
+            if job.selection == nil && !job.saved {
+                try query("UPDATE camera_frames SET curation='omitted' WHERE parent=? AND curation='pending'",
+                          [job.id.uuidString])
             }
         }
-        if !retainedForReview { release(job) }
+        releasePhoneInputs(job)
         for format in PhotoResultFormat.allCases {
             try? FileManager.default.removeItem(at: deliveryURL(job.id, format: format))
         }

@@ -223,7 +223,7 @@ struct ImportTests {
         service.steps = [.ranked, .childReady]
         _ = try await importer().run(source: card, copyOnly: true) { _ in }
         _ = try await importer().run(source: nil) { _ in }
-        #expect(try rawFiles().isEmpty)
+        #expect(try rawFiles().count == 1)
         #expect(library.saved.count == 1 && service.receipts == [pick.job])
         let usb = try await importer().run(source: card, copyOnly: true) { _ in }
         #expect(usb.copied == 0 && usb.knownShots == 1)
@@ -269,7 +269,7 @@ struct ImportTests {
         #expect(try await db.pending().map(\.id) == [job.id])
         service.onStatus = { _ in PhotoStatus(stage: .rejected) }
         _ = try await importer().run(source: nil) { _ in }
-        #expect(try rawFiles().isEmpty)
+        #expect(try rawFiles().count == 1)
         let prior = try #require(try await db.archive().raws.first?.id)
         #expect(try await scan().copied == 0)
         try write(first, 2)
@@ -402,7 +402,7 @@ struct ImportTests {
         service.onStatus = { _ in PhotoStatus(stage: .rejected) }
         _ = try await pipeline.run(source: nil, recovery: .retry, recoveryJob: id) { _ in }
         #expect(service.jobs == [id] && service.cancelled.isEmpty)
-        #expect(try rawFiles().isEmpty)
+        #expect(try rawFiles().count == 2)
     }
 
     @Test func quotaErrorsAndMissingPreviewNeverReleaseTheSelectedRAW() async throws {
@@ -459,7 +459,7 @@ struct ImportTests {
         service.onStatus = { _ in PhotoStatus(stage: .cancelled) }
         _ = try await importer().run(source: nil, recovery: .skip, recoveryJob: job.id) { _ in }
         #expect(try await db.pending().isEmpty)
-        #expect(await db.staged(job, 0) == nil)
+        #expect(await db.staged(job, 0) != nil)
         #expect(try await db.processed() == Set(job.ids))
     }
 
@@ -510,13 +510,13 @@ struct ImportTests {
         selected = true
         try await until { model.progress.detail == "Waiting for Dot’s final picks" }
         #expect(service.rawPaths.count == 1 && service.receipts.isEmpty && model.suggestions.isEmpty)
-        // The submitted shortlist rejects the omitted frame. Keep the selected RAW through review.
-        let raw = try #require(try rawFiles().first)
-        #expect(try rawFiles().count == 1)
+        // The shortlist affects uploads only. Both frames remain in custody.
+        let raw = try #require(try rawFiles().first { $0.pathExtension == "arw" })
+        #expect(try rawFiles().count == 2)
         let original = try Data(contentsOf: raw)
         final = true
         try await until { !model.processing }
-        #expect(try rawFiles() == [raw])
+        #expect(try rawFiles().contains(raw) && rawFiles().count == 2)
         #expect(model.error == nil && service.receipts.isEmpty && service.events.contains("available"))
         let item = try #require(model.suggestions.first)
         let batch = try #require(item.batch)
@@ -542,7 +542,7 @@ struct ImportTests {
         let relaunched = ImportModel(service: service, library: library, root: root)
         await relaunched.resumeSaved()
         #expect(library.saved == [edit] && service.receipts.isEmpty)
-        #expect(try rawFiles().isEmpty)
+        #expect(try rawFiles().count == 2)
         #expect(try await db.reviewRequest(id)?.state == .saved)
         #expect(try await db.pendingReviews().count == 1)
         service.offline = false
@@ -665,7 +665,7 @@ struct ImportTests {
         service.offline = false
         await model.resumeSaved()
         #expect(service.receipts == [id] && service.dismissals.isEmpty && library.saved == [item.edit])
-        #expect(try rawFiles().isEmpty)
+        #expect(try rawFiles().count == 1)
         _ = try await offered(uncertain, batch: batch)
         try await db.request(uncertain, choice: .keep)
         try await db.markWriting(uncertain, writing: true)
@@ -673,7 +673,7 @@ struct ImportTests {
         await relaunched.resumeSaved()
         #expect(library.saved.count == 1 && service.receipts.count == 1)
         #expect(relaunched.suggestions.first?.pending?.state == .writing)
-        #expect(try rawFiles().count == 1)
+        #expect(try rawFiles().count == 2)
         let other = try ImportHistory(root: root, owner: UUID())
         #expect(try await other.pendingReviews().isEmpty)
     }
@@ -731,7 +731,7 @@ struct ImportTests {
         #expect(try await !db.receiveRemoteChoice(id, choice: .keep))
         #expect(try await db.reviewRequest(id)?.receipt == "dismissed")
         #expect(service.dismissals == [id] && library.saved.isEmpty)
-        #expect(try rawFiles().isEmpty)
+        #expect(try rawFiles().count == 1)
     }
 
     @Test func interruptedAutomaticWriteRequiresCheckingPhotosBeforeAnotherAttempt() async throws {
@@ -942,7 +942,7 @@ struct ImportTests {
         let copies = try FileManager.default.contentsOfDirectory(atPath: db.directory.path).filter {
             $0.hasSuffix(".arw") || $0.hasSuffix(".dng")
         }
-        #expect(copies.count == 1 && copies.first?.hasSuffix("-1.dng") == true)
+        #expect(copies.count == 3 && copies.contains { $0.hasSuffix("-1.dng") })
         #expect(try Data(contentsOf: suggestion.preview).starts(with: [0xff, 0xd8]))
         let stranger = try ImportHistory(root: root, owner: UUID())
         #expect(try await stranger.suggestions().isEmpty)
@@ -959,9 +959,7 @@ struct ImportTests {
         #expect(service.events == before)
         #expect(try await db.suggestions().isEmpty)
         #expect(!FileManager.default.fileExists(atPath: suggestion.preview.path))
-        #expect(try FileManager.default.contentsOfDirectory(atPath: db.directory.path).allSatisfy {
-            !$0.hasSuffix(".arw") && !$0.hasSuffix(".dng")
-        })
+        #expect(try rawFiles().count == 4)
     }
 
     @Test func automaticPickInspectorPairsOriginalFilenamesWithFinalScores() async throws {
@@ -1027,13 +1025,13 @@ struct ImportTests {
         library.fail = true
         await model.decide(item, keep: true)
         #expect(model.reviewError != nil && FileManager.default.fileExists(atPath: edit.path))
-        #expect(try rawFiles().count == 1)
+        #expect(try rawFiles().count == 4)
         library.fail = false
         await model.decide(item, keep: true)
         await model.decide(item, keep: true)
         #expect(library.dates == [card.files[2].capturedAt, card.files[4].capturedAt])
         #expect(library.saved.last == edit && service.events == events)
-        #expect(try rawFiles().isEmpty)
+        #expect(try rawFiles().count == 4)
         #expect(try await db.pending().isEmpty)
         #expect(try await db.suggestions().isEmpty)
         #expect(!FileManager.default.fileExists(atPath: edit.path))
@@ -1085,12 +1083,160 @@ struct ImportTests {
         #expect(try await !db.takeReviewAlert())
     }
 
-    @Test func emptyRankingDiscardsStagedCopiesWithoutUploadingAnOriginal() async throws {
+    @Test func cameraSelectionCoversOmissionsRestartPartialSaveAndRenamedReplug() async throws {
+        defer { clean() }
+        let db = try history()
+        let card = Card()
+        card.files = []
+        for i in 0..<3 {
+            for ext in ["DNG", "JPG"] {
+                let name = "frame\(i)." + ext
+                card.files.append(CameraFile(id: "usb|fixture|DCIM|\(name)|123|10", name: name, folder: "DCIM",
+                                             byteCount: 123, capturedAt: Date(timeIntervalSince1970: 10)))
+                if ext == "DNG" {
+                    let file = root.appendingPathComponent(name)
+                    try Data(repeating: UInt8(i + 20), count: 123).write(to: file)
+                    card.fixture[name] = file
+                }
+            }
+        }
+        let choices = (0..<2).map { PhotoChoice(pick: $0, score: nil, auto: nil, job: UUID()) }
+        service.choices = choices
+        service.shortlist = true
+        service.onStatus = { [service] id in
+            if id == service.jobs.first {
+                return PhotoStatus(stage: .ranked, choices: choices, shortlist: true, directed: true)
+            }
+            return PhotoStatus(stage: .ready, pick: 0, result: "\(service.userID)/\(id)/result-2.jpg".lowercased(),
+                               verdict: EditVerdict(decision: .review, score: 8), directed: true, edition: 2)
+        }
+        defer { service.onStatus = nil }
+        let copied = try await importer().run(source: card, copyOnly: true) { _ in }
+        #expect(copied.copied == 3 && copied.safeToUnplug)
+        let batch = try #require(try await db.archive().batches.first?.id)
+        let before = try await db.cameraInventory(batch)
+        #expect(before.complete && before.frames.allSatisfy { $0.curation == .pending })
+        _ = try await importer().run(source: nil) { _ in }
+        let current = try await history().cameraInventory(batch)
+        #expect(current.complete && current.frames.map(\.curation) == [.selected, .selected, .omitted])
+        #expect(current.frames.compactMap(\.edition) == [2, 2] && service.rawPaths.count == 2)
+        let a = current.frames[0], b = current.frames[1], omitted = current.frames[2]
+        let trial = CameraSelectionTrial(db: db)
+        let plan: [String: CameraSelectionTrial.Choice] = [a.source: .keep, b.source: .keep, omitted.source: .reject]
+        let other = CameraSelectionTrial(db: try ImportHistory(root: root, owner: UUID()))
+        await #expect(throws: CameraSelectionTrial.Failure.self) { try await other.commit(current, choices: plan) }
+        await #expect(throws: CameraSelectionTrial.Failure.self) { try await trial.commit(before, choices: plan) }
+        await #expect(throws: CameraSelectionTrial.Failure.self) {
+            try await trial.commit(current, choices: [a.source: .keep, b.source: .keep])
+        }
+        await #expect(throws: CameraSelectionTrial.Failure.self) {
+            try await trial.commit(current, choices: plan, interrupt: true)
+        }
+        #expect(try await trial.outcomes(batch).values.allSatisfy { $0 == .unlocked })
+        try await trial.commit(current, choices: plan)
+        let replay = CameraSelectionTrial(db: try history())
+        try await replay.commit(current, choices: plan)
+        let conflict = plan.merging([a.source: .reject]) { _, next in next }
+        await #expect(throws: CameraSelectionTrial.Failure.self) { try await replay.commit(current, choices: conflict) }
+        #expect(try await replay.outcomes(batch) == [a.source: .waitingForSave, b.source: .waitingForSave, omitted.source: .rejected])
+
+        let model = ImportModel(service: service, library: library, root: root)
+        defer { model.stop() }
+        await model.resumeSaved()
+        let first = try #require(model.suggestions.first { $0.id == a.edit })
+        let second = try #require(model.suggestions.first { $0.id == b.edit })
+        service.offline = true
+        try await db.request(first.id, choice: .keep)
+        await model.syncReviews(pull: false)
+        library.fail = true
+        try await db.request(second.id, choice: .keep)
+        await model.syncReviews(pull: false)
+        #expect(try await db.reviewRequest(second.id)?.state == .queued)
+        let partial = try await replay.outcomes(batch)
+        #expect(partial[a.source] == .saved && partial[b.source] == .waitingForSave)
+        try await replay.commit(current, choices: plan) // Lost reply after one export.
+        #expect(library.saved.count == 1 && service.receipts.isEmpty)
+        #expect(try rawFiles().count == 3)
+        try await db.markWriting(second.id, writing: true) // Death after entering PhotoKit.
+        let restart = ImportModel(service: service, library: library, root: root)
+        defer { restart.stop() }
+        library.fail = false
+        await restart.resumeSaved()
+        let interrupted = try #require(restart.suggestions.first { $0.id == second.id })
+        #expect(interrupted.pending?.state == .writing)
+        await restart.verifyInterruptedKeep(interrupted)
+        #expect(try await replay.outcomes(batch) == partial)
+        #expect(library.saved.count == 1)
+        service.offline = false
+        await restart.resumeSaved()
+        try await until { !restart.reviewsPending }
+        #expect(try await db.pendingReviews().isEmpty)
+        #expect(try await replay.outcomes(batch) == partial)
+
+        let copy = try #require(omitted.local)
+        let alias = CameraFile(id: "usb|fixture|DCIM|renamed.DNG|123|10", name: "renamed.DNG", folder: "DCIM",
+                               byteCount: 123, capturedAt: nil)
+        card.files = [alias]
+        card.fixture[alias.name] = copy
+        let digest = try await card.rawDigest(alias)
+        let replug = try await importer().run(source: card, copyOnly: true) { _ in }
+        #expect(replug.copied == 0 && replug.knownShots == 1)
+        #expect(try await replay.reconnect(digest) == .rejected)
+        #expect(try await other.reconnect(digest) == .recovery)
+        #expect(try rawFiles().count == 3)
+        // Same-size damage must block even a previously committed reject.
+        try Data(repeating: 99, count: 123).write(to: copy)
+        #expect(try await replay.reconnect(digest) == .recovery)
+    }
+
+    @Test func skippingAnInterruptedCopyOnlyRemembersTheOriginalsActuallyHeld() async throws {
+        defer { clean() }
+        let db = try history()
+        let card = Card()
+        card.truncate = "winner.DNG"
+        await #expect(throws: USBError.self) {
+            try await importer().run(source: card, copyOnly: true) { _ in }
+        }
+        let job = try #require(try await db.pending().first)
+        #expect(await db.staged(job, 0) != nil && job.copying == true)
+        #expect(await db.staged(job, 1) == nil)
+        _ = try await importer().run(source: nil, recovery: .skip, recoveryJob: job.id) { _ in }
+        #expect(try await db.processed() == Set(job.shots[0].ids))
+        card.truncate = nil
+        let resumed = try await importer().run(source: card, copyOnly: true) { _ in }
+        #expect(resumed.copied == 1 && resumed.knownShots == 1 && resumed.safeToUnplug)
+        #expect(card.downloads == ["first.ARW", "winner.DNG", "winner.DNG"])
+        #expect(try rawFiles().count == 2)
+    }
+
+    @Test func skippingOneEditDoesNotChangeAnOmittedSiblingOrAuthorizeAStaleExport() async throws {
+        defer { clean() }
+        let db = try history()
+        _ = try await importer().run(source: Card(), copyOnly: true) { _ in }
+        let parent = try #require(try await db.pending().first)
+        let batch = try #require(parent.batch)
+        let candidate = PhotoChoice(pick: 1, score: nil, auto: nil, job: UUID())
+        let children = try await db.rank(parent, choices: [candidate], shortlist: true)
+        let child = try #require(children.first)
+        try await db.remove(child, discarded: true, rememberCopied: true)
+        var stale = child
+        stale.saved = true
+        stale.savedAt = Date()
+        let delivered = stale
+        await #expect(throws: ImportHistory.HistoryError.self) { try await db.checkpointExport(delivered, index: 0) }
+        let inventory = try await history().cameraInventory(batch)
+        #expect(inventory.frames.map(\.curation) == [.omitted, .skipped])
+        #expect(inventory.frames.allSatisfy { $0.local != nil && $0.exported == nil })
+        #expect(try await db.pending().isEmpty)
+    }
+
+    @Test func emptyRankingRetainsEveryOriginalWithoutUploadingOne() async throws {
         defer { clean() }
         service.steps = [.ranked]
         let card = Card()
         let result = try await importer().run(source: card) { _ in }
         #expect(result.reviewed == 2 && result.picked == 0 && result.pending == 0)
+        #expect(try rawFiles().count == 2)
         #expect(service.rawPaths.isEmpty && service.receipts.isEmpty)
         #expect(try await history().processed() == Set(card.files.map(\.id)))
     }
@@ -1208,8 +1354,8 @@ struct ImportTests {
         let result = try await importer().run(source: card) { _ in }
         #expect(result.safeToUnplug && result.picked == 1)
         #expect(card.downloads == ["first.ARW", "winner.DNG", "winner.DNG"])
-        #expect(await db.staged(first, 0) == nil)
-        #expect(await db.staged(first, 1) == nil)
+        #expect(await db.staged(first, 0) != nil)
+        #expect(await db.staged(first, 1) != nil)
     }
 
     @Test func previewFallbackWaitsForNextReadAndMustFinishBeforeUnplug() async throws {
@@ -1434,7 +1580,7 @@ struct ImportTests {
         service.steps = [.ready]
         let result = try await importer().run(source: nil) { _ in }
         #expect(result.picked == 1 && library.dates.count == 1)
-        #expect(try rawFiles().isEmpty)
+        #expect(try rawFiles().count == 2)
         #expect(service.events.suffix(3) == ["status", "download", "saved"])
     }
 
@@ -1672,7 +1818,7 @@ struct ImportTests {
         try await until { !model.processing && service.rawActive == 0 }
         #expect(model.stopped)
         #expect(try await history().pending().count == 3)
-        #expect(try rawFiles().count == 3)
+        #expect(try rawFiles().count == 5)
         release = true
         model.start(.camera, restored: true)
         try await until { !model.processing }
@@ -2223,7 +2369,7 @@ struct ImportTests {
         #expect(try await db.lastReceipt()?.copied == 3)
         #expect(try await db.lastReceipt()?.saved == 1)
         #expect(try await db.lastReceipt()?.issues == 1)
-        #expect(try rawFiles().count == issue.shots)
+        #expect(try rawFiles().count == 3 && issue.shots == 1)
 
         model.resolveIssue(issue, recovery: .retry)
         try await until { !model.processing }
@@ -2434,7 +2580,7 @@ struct ImportTests {
         #expect(!relaunched.processing && relaunched.lastReceipt?.copied == 2)
         #expect(relaunched.lastReceipt?.saved == 1 && relaunched.suggestions.count == 1)
         #expect(relaunched.workingBytes > 0)
-        #expect(try rawFiles().count == 1)
+        #expect(try rawFiles().count == 2)
     }
 
     @Test func simultaneousResumeWakesOnlySubmitOneManifest() async throws {
@@ -2611,7 +2757,7 @@ struct ImportTests {
         next.start(.camera, restored: true)
         try await until { !next.processing }
         #expect(!next.stopped && service.jobs.count == 1 && service.previews == [0, 1])
-        #expect(try rawFiles().isEmpty)
+        #expect(try rawFiles().count == 2)
         #expect(try await history().pending().isEmpty)
     }
 

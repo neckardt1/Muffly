@@ -36,8 +36,8 @@ struct CameraSetupView: View {
                     Text("Shoot ARW or DNG. A matching JPEG helps when the embedded preview is small or missing. Standalone JPEGs are skipped.")
                     Text("Import activity shows average speed during file reads and the total copy time. Preview work overlaps those reads. The speed includes iPhone file writes.")
                     Text("Dot compares previews across the whole import. The previews have no camera metadata. Only shortlisted RAWs upload with their metadata.")
-                    Text("Dot reviews the finished edits together and chooses what to save or suggest. Keep works offline once the edit is on this phone. Dismiss releases the working copy after sync.")
-                    Text("Muffly saves new edits as HEIC photos with their capture dates. The server retains pending edits and private review previews. Your camera originals stay untouched.")
+                    Text("Dot reviews the finished edits together and chooses what to save or suggest. Keep works offline once the edit is on this phone. Dismiss removes the suggested edit after sync.")
+                    Text("Muffly saves new edits as HEIC photos with their capture dates. The server retains pending edits and private review previews. Copied camera RAWs stay on this iPhone and use storage, even for skipped shots. Keep the originals on your card.")
                 }
             }
             .navigationTitle("Camera setup")

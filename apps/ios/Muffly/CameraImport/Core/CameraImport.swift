@@ -753,8 +753,7 @@ final class CameraImport {
             case .finished, .cancelled:
                 let discarded: Bool
                 if case .cancelled = outcome { discarded = true } else { discarded = requested?.discards == true }
-                if requested == .skip { try await history.record(job.ids) }
-                try await history.remove(job, discarded: discarded)
+                try await history.remove(job, discarded: discarded, rememberCopied: requested == .skip)
                 if job.selection == nil { state.burstsDone += 1 } else { state.editsDone += 1 }
                 state.reviewed += job.shots.count
             }
@@ -1003,9 +1002,9 @@ final class CameraImport {
         }
         announce(.checking, job.selection == nil ? nil : job.shots.first?.original, detail: job.selection?.label)
         if recovery == .cancel, !job.delivered, try await history.hasLocalRAW(job) {
-            // Cancel is reversible for a copied RAW. A later explicit Skip
-            // rejects it. Pausing must leave the server job resumable too.
-            throw ImportFailure.worker("Paused with originals on this iPhone. Retry to continue or Skip to reject this work.")
+            // Pausing must leave the server job resumable. A later Skip
+            // ends processing but leaves the camera copy in custody.
+            throw ImportFailure.worker("Paused with originals on this iPhone. Retry to continue or Skip to stop processing.")
         }
         if recovery?.discards == true, job.copying == true, !job.started, job.part == nil {
             state.skipped += job.shots.count
@@ -1165,11 +1164,12 @@ final class CameraImport {
             case .ready:
                 let edition = status.edition ?? 0
                 let name = edition == 0 ? "result" : "result-\(edition)"
-                guard edition >= 0, let picked, let result = status.result,
+                guard edition >= 0, let index, let picked, let result = status.result,
                       let format = PhotoResultFormat.allCases.first(where: { result == prefix + name + "." + $0.rawValue })
                 else { throw PhotoServiceError.invalidResponse }
                 job.resultFormat = format
                 if !job.delivered {
+                    job.resultEdition = edition
                     if job.shortlisted {
                         guard let verdict = status.verdict, (1...10).contains(verdict.score), verdict.decision != .reject
                         else { throw PhotoServiceError.invalidResponse }
@@ -1216,7 +1216,7 @@ final class CameraImport {
                             }
                         }
                     }
-                    job = try await receive(result, for: picked, job: job, verdict: verdict)
+                    job = try await receive(result, index: index, job: job, verdict: verdict)
                 } else if destination != nil, (try? await history.missingWinnerPreview(for: job)) == true,
                           let thumbnail = try? await processor.preview(history.deliveryURL(job.id, format: format)) {
                     // A crash after the Photos receipt but before the thumbnail
@@ -1275,7 +1275,8 @@ final class CameraImport {
         }
     }
 
-    private func receive(_ result: String, for shot: Shot, job: PhotoJob, verdict: EditVerdict?) async throws -> PhotoJob {
+    private func receive(_ result: String, index: Int, job: PhotoJob, verdict: EditVerdict?) async throws -> PhotoJob {
+        let shot = job.shots[index]
         var delivered = job
         delivered.selection?.verdict = verdict
         state.selected = delivered.selection
@@ -1353,7 +1354,10 @@ final class CameraImport {
             state.previews.append(PickPreview(data: thumbnail, filename: file.name, selection: delivered.selection))
         }
         announce(.recording, file)
-        do { try await history.store(delivered) }
+        do {
+            if destination != nil && file.isRAW { try await history.checkpointExport(delivered, index: index) }
+            else { try await history.store(delivered) }
+        }
         catch {
             await PhotoTrace(history, job, .checkpoint).log(.failure(error))
             throw error
