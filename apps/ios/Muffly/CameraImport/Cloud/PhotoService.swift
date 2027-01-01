@@ -329,7 +329,23 @@ final class SupabasePhotoService: PhotoService {
     }
 
     #if DEBUG || MUFFLY_EVIDENCE_CANARY
+    var canExchangeEvidence: Bool {
+        #if DEBUG
+        let interceptors = session.configuration.protocolClasses
+        if interceptors?.count == 1, let first = interceptors?.first,
+           first is SyntheticEvidenceTransport.Type { return true }
+        #endif
+        #if MUFFLY_EVIDENCE_CANARY
+        guard let target = PhotoProject.isolated, target.url.scheme == "https",
+              target.url.host != nil, !target.key.isEmpty else { return false }
+        return target.url == PhotoProject.url
+        #else
+        return false
+        #endif
+    }
+
     func sendEvidencePermission(_ body: Data, validate: @escaping @MainActor () async throws -> Void) async throws -> Data {
+        guard canExchangeEvidence else { throw CancellationError() }
         guard !PhotoNetworkPolicy.waitsForWiFi(allowsCellular: allowCellular(), wifiOrWired: wifiOrWired())
         else { throw URLError(.notConnectedToInternet) }
         return try await send("rest/v1/rpc/photo_evidence_consent_v1", type: "application/json", body: body,
@@ -338,6 +354,7 @@ final class SupabasePhotoService: PhotoService {
 
     func evidence(batch: UUID, epoch: UUID, answer: PhotoEvidenceTrial.Answer?,
                   validate: @escaping @MainActor () async throws -> Void) async throws -> PhotoEvidenceTrial.Reply {
+        guard canExchangeEvidence else { throw CancellationError() }
         struct Envelope: Encodable {
             let p_owner, p_batch, p_epoch: UUID
             let p_reply: PhotoEvidenceTrial.Answer?

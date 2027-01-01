@@ -4,8 +4,17 @@ import Security
 
 // Matches apps/backend/supabase/functions/_shared/public-config.json.
 enum PhotoProject {
+    #if MUFFLY_EVIDENCE_CANARY
+    // No fallback to the shipping backend or its Keychain namespace.
+    // Provision an isolated origin and a matching public key together
+    // only after separate review of a dedicated rehearsal environment.
+    static let isolated: (url: URL, key: String)? = nil
+    static let url = isolated?.url ?? URL(string: "https://unconfigured.invalid")!
+    static let key = isolated?.key ?? ""
+    #else
     static let url = URL(string: "https://jjgepkhpvslqwzkquqaf.supabase.co")!
     static let key = "sb_publishable_vWnIzTP7knfTUc3ZhKRoOA_ol1NyJT0"
+    #endif
 }
 
 // Auth and photo requests must never forward passwords, tokens or photos to a redirect.

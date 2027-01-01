@@ -20,14 +20,16 @@ declare actor uuid:=neckardt_mcp.browser_owner(); b photos.batches; token uuid;
 begin
   if actor is null or actor is distinct from p_owner then raise exception 'Invalid owner' using errcode='42501'; end if;
   select * into b from photos.batches where owner_id=actor and id=p_batch for update;
-  if not found or not b.directed then raise exception 'Batch unavailable'; end if;
   if p_action='revoke' then
+    -- A deleted batch already cascaded every scope. Acknowledge the
+    -- owner-bound retry without revealing whether that batch ever existed.
     -- The immutable offer also identifies an approval whose response was
     -- lost. A delayed retry cannot withdraw a later decision for this batch.
     if p_nonce is null then raise exception 'Missing offer'; end if;
     delete from photos.evidence_scope where owner_id=actor and batch_id=p_batch and offer_id=p_nonce;
     return '{"revoked":true}';
   end if;
+  if b.id is null or not b.directed then raise exception 'Batch unavailable'; end if;
   if b.phase<>'previews' or b.ticket is not null or b.waiting is not null then
     raise exception 'Grant window closed';
   end if;

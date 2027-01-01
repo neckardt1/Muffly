@@ -72,14 +72,15 @@ def exercise(bin_dir, temp):
         def request(action, offer=None):
             return json.loads(sql(session() + consent(action, offer) + "commit;"))
 
-        def race(first, second, conflict=False):
+        def race(first, second, *, error=None, expected=None, first_private=False, second_private=False):
             # Hold the first transaction open. Confirm the second client is
             # actually blocked on the row lock before releasing the first.
             with sp.Popen(psql, env=env, stdin=sp.PIPE, stdout=sp.PIPE, text=True) as a:
-                a.stdin.write(session() + first + "\n")
+                a.stdin.write(("begin; " if first_private else session()) + first + "\n")
                 a.stdin.flush()
                 result = json.loads(a.stdout.readline())
-                with sp.Popen([*psql, "-c", session() + second + "commit;"], stdout=sp.PIPE,
+                start = "begin; " if second_private else session()
+                with sp.Popen([*psql, "-c", start + second + "commit;"], stdout=sp.PIPE,
                               stderr=sp.PIPE, text=True, env=dict(env, PGAPPNAME="waiting")) as b:
                     try:
                         wait_for(lambda: sql("select count(*) from pg_stat_activity where "
@@ -87,11 +88,12 @@ def exercise(bin_dir, temp):
                     finally:
                         a.stdin.write("commit;\n")
                         a.stdin.close()
-                    out, error = b.communicate(timeout=10)
-                    if conflict:
-                        assert b.returncode and "Stale or invalid consent" in error, error
+                    out, failure = b.communicate(timeout=10)
+                    if error:
+                        assert b.returncode and error in failure, failure
                     else:
-                        assert b.returncode == 0 and json.loads(out) == {"revoked": True}, error
+                        result_b = {"revoked": True} if expected is None else expected
+                        assert b.returncode == 0 and json.loads(out) == result_b, (failure, out)
                 assert a.wait(timeout=5) == 0
             return result
 
@@ -103,13 +105,33 @@ def exercise(bin_dir, temp):
             assert "Invalid owner" in str(error)
         else:
             raise AssertionError("Foreign owner approved")
+        sql(f"update auth.sessions set not_after=now()-interval '1 minute' where user_id='{owner}'")
+        for statement in [consent("approve", offer), consent("revoke", offer),
+                          f"select public.photo_evidence_v1('{owner}','{batch}')"]:
+            try:
+                sql(session() + statement + "; commit;")
+            except RuntimeError as failure:
+                assert "Sign in" in str(failure)
+            else:
+                raise AssertionError("Expired session accepted")
+        sql(f"update auth.sessions set not_after=null where user_id='{owner}'")
+        print("PASS expired auth session denied for approval, stop and poll")
         granted = race(consent("approve", offer), consent("revoke", offer))
         assert granted["ttl"] == 600 and sql("select count(*) from photos.evidence_scope") == "0"
+        # Ignore a genuinely committed approval reply, as on a dropped
+        # connection. Recovery only knows the original withdrawal identity.
+        lost = request("prepare")["nonce"]
+        sql(session() + consent("approve", lost) + "commit;")
+        assert sql("select count(*) from photos.evidence_scope where approved") == "1"
+        sql(session() + consent("revoke", lost) + "commit;")
+        assert request("revoke", lost) == {"revoked": True}
+        assert sql("select count(*) from photos.evidence_scope") == "0"
+        print("PASS ignored approval and withdrawal acknowledgements after real commits")
         older = request("prepare")["nonce"]
-        race(consent("revoke", older), consent("approve", older), conflict=True)
+        race(consent("revoke", older), consent("approve", older), error="Stale or invalid consent")
         assert sql("select count(*) from photos.evidence_scope") == "0"
         fresh = request("prepare")["nonce"]
-        lease = race(consent("approve", fresh), consent("approve", fresh), conflict=True)
+        lease = race(consent("approve", fresh), consent("approve", fresh), error="Stale or invalid consent")
         request("revoke", older)
         assert sql("select epoch from photos.evidence_scope") == lease["epoch"]
         print("PASS foreign owner, approve vs revoke in both orders, duplicate approval and delayed stop")
@@ -129,6 +151,62 @@ def exercise(bin_dir, temp):
         assert sql("select count(*) from photos.evidence_page") == "0"
         assert sql("select count(*) from photos.evidence_scope") == "0"
         print(f"PASS independent pg_cron purge after {time.monotonic() - started:.1f}s, no worker")
+
+        def access_races(action, revoke_first):
+            nonlocal batch
+            batch, parent = str(uuid.uuid4()), str(uuid.uuid4())
+            sql(session() + f"select public.photo_begin_directed('{parent}',array['arw'],'{batch}',0,1);"
+                f"insert into storage.objects values ('photos','{owner}/{parent}/preview/0.jpg'); commit;")
+            token = request("prepare")["nonce"]
+            epoch = request("approve", token)["epoch"]
+            revoke = consent("revoke", token)
+            lease = json.loads(sql((BACKEND / "photos/batch.sql").read_text()))
+            assert lease["batch"] == batch
+            ticket = lease["ticket"]
+            capture = (BACKEND / "tests/photo-evidence-worker.py").read_text()
+            lookup, record = json.loads(sp.check_output([sys.executable, "-B", "-c", capture],
+                input=json.dumps([lease, epoch]), text=True, cwd=BACKEND / "photos", env=env))
+            assert sql(lookup) == epoch
+            assert sql(f"select photos.catalog_ready('{ticket}')") == "t"
+            write = f"with changed as ({record} returning 1) select count(*) from changed;"
+            statement, accepted, denied, error = write, 1, 0, None
+            if action != "proof":
+                assert sql(write) == "1"
+                page = json.loads(sql(f"select photos.ask_evidence('{owner}','{batch}','{ticket}',"
+                                      """'overview','[{"frame":1}]',false)"""))
+                items = [dict(frame=1, bytes=24000000, source="preview", orientation=1)]
+                payload = json.dumps(dict(page=page, items=items))
+                reply = f"select public.photo_evidence_v1('{owner}','{batch}','{payload}','{epoch}');"
+                if action == "reply":
+                    statement, accepted, error = reply, {"accepted": True}, "Stale or invalid evidence"
+                else:
+                    assert json.loads(sql(session() + reply + "commit;")) == {"accepted": True}
+                    statement = (f"select coalesce((select answer from photos.current_evidence('{owner}','{batch}') "
+                                 f"where catalog='{ticket}' and page->>'request'='{page['request']}'),'[]'::jsonb);")
+                    accepted, denied = items, []
+            private = action != "reply"
+            if revoke_first:
+                race(revoke, statement, error=error, expected=denied, second_private=private)
+            else:
+                assert race(statement, revoke, first_private=private) == accepted
+            assert sql("select count(*) from photos.evidence_scope") == "0"
+            assert sql("select count(*) from photos.evidence_page") == "0"
+            assert sql(write) == "0" and not sql(lookup)
+            assert sql(f"select count(answer) from photos.current_evidence('{owner}','{batch}')") == "0"
+            if action != "proof":
+                try:
+                    sql(session() + reply + "commit;")
+                except RuntimeError as failure:
+                    assert "Stale or invalid evidence" in str(failure)
+                else:
+                    raise AssertionError("Post-revoke reply accepted")
+            print("PASS revoke vs", action, "revoke first" if revoke_first else "revoke second")
+
+        for action in ("proof", "reply", "read"):
+            for revoke_first in (True, False):
+                access_races(action, revoke_first)
+        batch = str(uuid.uuid4())
+        assert request("revoke", str(uuid.uuid4())) == {"revoked": True}
     finally:
         if server.poll() is None:
             server.terminate()
