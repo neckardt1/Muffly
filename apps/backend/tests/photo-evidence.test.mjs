@@ -1,0 +1,285 @@
+import assert from 'node:assert/strict';
+import {randomUUID as uuid,createHash} from 'node:crypto';
+import {execFileSync} from 'node:child_process';
+import {readFile, readdir} from 'node:fs/promises';
+import test from 'node:test';
+import {PGlite} from '@electric-sql/pglite';
+
+test('optional evidence on the active directed preview catalog', async t => {
+  const db = new PGlite();
+  t.after(() => db.close());
+  await db.exec(`
+    create role authenticated; create role anon; create role service_role; create role supabase_auth_admin;
+    create schema auth;
+    create table auth.oauth_authorizations(id uuid primary key);
+    create table auth.users(id uuid primary key, is_anonymous boolean not null default false);
+    create table auth.sessions(id uuid primary key,user_id uuid,oauth_client_id uuid,not_after timestamptz);
+    create function auth.uid() returns uuid language sql stable as $$
+      select (current_setting('request.jwt.claims', true)::jsonb->>'sub')::uuid
+    $$;
+    create schema storage;
+    create table storage.buckets(id text primary key,name text,public boolean,file_size_limit bigint);
+    create table storage.objects(bucket_id text,name text,created_at timestamptz default now(),metadata jsonb,unique(bucket_id,name));
+    alter table storage.objects enable row level security;
+    grant usage on schema auth,storage to authenticated;
+    grant select,insert on storage.objects to authenticated;
+  `);
+  const dir = new URL('../supabase/migrations/',import.meta.url);
+  for (const name of (await readdir(dir)).filter(n => n.endsWith('.sql')).sort())
+    await db.exec(await readFile(new URL(name,dir),'utf8'));
+  await db.exec(await readFile(new URL('../photos/trial/evidence.sql',import.meta.url),'utf8'));
+  // Optional replay of synthetic phone test attachments. Keep the opaque
+  // session identifiers generated on the phone except for the two server
+  // nonces. Exercise the full image bytes and exact JSON keys and values.
+  const wire = [];
+  if (process.env.MUFFLY_SYNTHETIC_REPLY_DIR) {
+    const folder = process.env.MUFFLY_SYNTHETIC_REPLY_DIR;
+    const manifest = JSON.parse(await readFile(folder+'/manifest.json','utf8'));
+    for (const test of manifest) for (const file of test.attachments) {
+      if (!file.suggestedHumanReadableName.startsWith('synthetic-')) continue;
+      wire.push(JSON.parse(await readFile(folder+'/'+file.exportedFileName,'utf8')));
+    }
+    assert.deepEqual(wire.map(e=>e.p_reply.page.subject).sort(),['eye','face','overview','texture']);
+    const scores = name => wire.find(e=>e.p_reply.page.subject===name).p_reply.items.map(i=>i.focus);
+    assert.ok(scores('face').every(Number.isFinite));
+    assert.deepEqual(scores('face'),scores('texture'));
+  }
+  const [other,skip,right] = Array.from({length:3},()=>uuid());
+  const owner = wire[0]?.p_owner.toLowerCase() ?? uuid();
+  const batch = wire[0]?.p_batch.toLowerCase() ?? uuid();
+  const left = wire[0]?.p_reply.page.targets[0].parent ?? uuid();
+  for(const user of [owner,other]) {
+    await db.query('insert into auth.users(id) values ($1)',[user]);
+    await db.query('insert into auth.sessions(id,user_id) values ($1,$1)',[user]);
+  }
+  const auth = (user,sql,args=[]) => db.transaction(async tx=>{
+    await tx.exec('set local role authenticated');
+    await tx.query("select set_config('request.jwt.claims',$1,true)",[JSON.stringify({
+      sub:user,session_id:user,role:'authenticated',aud:'authenticated',is_anonymous:false
+    })]);
+    return (await tx.query(sql,args)).rows[0]?.data;
+  });
+  const exchange = (reply=null) => auth(owner,'select public.photo_evidence_v1($1,$2,$3) data',[owner,batch,reply]);
+  for (const [index,job] of [left,skip,right].entries()) {
+    await auth(owner,"select public.photo_begin_directed($1,array['arw','dng'],$2,$3,3)",[job,batch,index]);
+    if (job===skip) {
+      await db.query("update photos.jobs set stage='cancelled' where id=$1",[job]);
+    } else for(const slot of [0,1]) {
+      await auth(owner,"insert into storage.objects values ('photos',$1)",[owner+'/'+job+'/preview/'+slot+'.jpg']);
+    }
+  }
+  const lease = (await db.query(await readFile(new URL('../photos/batch.sql',import.meta.url),'utf8'))).rows[0].json_build_object;
+  await db.query('select photos.catalog_ready($1)',[lease.ticket]);
+  const preview = 'a'.repeat(64);
+  const targets = [2,5].map(frame=>({frame,preview}));
+  const ask = async (subject,rows,catalog=lease.ticket,crops=false) => (await db.query(
+    'select photos.ask_evidence($1,$2,$3,$4,$5,$6) data',[owner,batch,catalog,subject,JSON.stringify(rows),crops])).rows[0].data;
+  assert.deepEqual(await exchange(),{});
+  await assert.rejects(auth(owner,'select * from photos.evidence_page'),/permission/);
+  await assert.rejects(auth(owner,'select photos.ask_evidence(null,null,null,null,null)'),/permission/);
+  await assert.rejects(ask('overview',targets,uuid()),/unavailable/);
+  await assert.rejects(ask('overview',targets),/Inactive grant/);
+  await assert.rejects(auth(owner,'select * from photos.evidence_scope'),/permission/);
+  await assert.rejects(auth(owner,'select photos.revoke_evidence(null,null,null)'),/permission/);
+  const grant = async (proofs=null) => (await db.query(
+    'insert into photos.evidence_scope(owner_id,batch_id,catalog,previews) values ($1,$2,$3,$4) returning epoch',
+    [owner,batch,lease.ticket,proofs])).rows[0].epoch;
+  const revoke = epoch => db.query('select photos.revoke_evidence($1,$2,$3)',[owner,batch,epoch]);
+  const empty = async () => {
+    for (const table of ['evidence_page','evidence_scope'])
+      assert.equal((await db.query('select * from photos.'+table)).rows.length,0);
+    assert.deepEqual(await exchange(),{});
+  };
+  const epoch=await grant();
+  await assert.rejects(ask('overview',targets),/Inactive grant/);
+  // Capture the grant lookup and single guarded write. The ordinary worker
+  // must ignore unset or invalid scopes, races and unavailable trial SQL.
+  const [lookup,record] = JSON.parse(execFileSync('python3',['-B','-c',String.raw`
+import json, os, sys, tempfile, subprocess
+from pathlib import Path
+import editorial as e
+job,epoch = json.load(sys.stdin)
+def render(folder,entries,storage):
+    for n,m,path in entries:
+        (folder/f'{n}.jpg').write_bytes(storage(m,path))
+    return []
+e.catalog=render
+with tempfile.TemporaryDirectory() as temp:
+    folder=Path(temp)
+    e.CATALOGS=folder/'catalogs'
+    name = 'MUFFLY_TRIAL_CATALOG'
+    active = job['owner']+'/'+job['batch']
+    def run(scope,phase='ok'):
+        queries=[]
+        if scope is None: os.environ.pop(name,None)
+        else: os.environ[name]=scope
+        def db(sql):
+            queries.append(sql)
+            if 'catalog_ready' in sql: return 't'
+            if phase=='race': raise FileNotFoundError()
+            if 'select epoch' in sql: return '' if phase=='expired' else epoch
+            if phase=='write': raise subprocess.TimeoutExpired('synthetic',1)
+        e.process(job,folder,lambda m,path:b'synthetic',db)
+        assert not list(e.CATALOGS.rglob('*.json'))
+        assert all('fail_batch' not in query for query in queries)
+        return queries
+    for scope in [None,'invalid',active[::-1]]:
+        out=run(scope)
+        assert len(out)==1 and 'catalog_ready' in out[0]
+    assert len(run(active,'race'))==2 and len(run(active,'expired'))==2
+    assert len(run(active,'write'))==3
+    fetch,ready,record=run(active)
+    assert 'catalog_ready' in ready
+    print(json.dumps([fetch,record]))
+`],{cwd:new URL('../photos/',import.meta.url),input:JSON.stringify([lease,epoch]),encoding:'utf8'}));
+  assert.equal((await db.query(lookup)).rows[0].epoch,epoch);
+  assert.equal((await db.query(record)).affectedRows,1);
+  assert.equal((await db.query(record)).affectedRows,0);
+  const proof = createHash('sha256').update('synthetic').digest('hex');
+  const proofs = Object.fromEntries([1,2,5,6].map(n=>[n,proof]));
+  assert.deepEqual((await db.query('select previews from photos.evidence_scope')).rows[0].previews,proofs);
+  await assert.rejects(ask('overview',[{frame:4,preview}]),/Invalid/);
+  await assert.rejects(ask('overview',[targets[0],targets[0]]),/Invalid/);
+  // Use the normal catalog writer and private operator parser. Replace only
+  // the decoder, credentials and psql transport. Run the emitted SQL below.
+  const operator = (args,input,answer) => JSON.parse(execFileSync('python3',['-B','-c',String.raw`
+import io,json,sys
+from contextlib import redirect_stdout
+import evidence_trial as op
+job, args, payload, answer = json.load(sys.stdin)
+owner, batch, catalog = job['owner'], job['batch'], job['ticket']
+queries = []
+op.account = lambda address: owner
+op.configure_database = lambda: None
+op.db = lambda sql: queries.append(sql) or answer
+sys.argv = ['trial','--owner','synthetic@example.invalid','--batch',batch,'--catalog',catalog]+args
+sys.stdin = io.StringIO(json.dumps(payload))
+with redirect_stdout(io.StringIO()) as output:
+    op.main()
+assert len(queries)==1
+print(json.dumps([queries[0],output.getvalue()]))
+`],{cwd:new URL('../photos/',import.meta.url),input:JSON.stringify([lease,args,input,answer]),encoding:'utf8'}));
+  for (const envelope of wire) {
+    const {page,items} = envelope.p_reply;
+    assert.equal(envelope.p_owner.toLowerCase(),owner);
+    assert.equal(envelope.p_batch.toLowerCase(),batch);
+    const replay = Object.fromEntries(page.targets.map(t=>[t.frame,t.preview]));
+    await db.query('update photos.evidence_scope set previews=$1',[replay]);
+    const actual = await ask(page.subject,page.targets,lease.ticket,page.crops);
+    assert.deepEqual({...page,catalog:actual.catalog,request:actual.request},actual);
+    assert.equal(items.length,page.subject==='eye'?0:2);
+    assert.deepEqual(await exchange({page:actual,items}),{accepted:true});
+    t.diagnostic('Accepted synthetic iPhone reply for '+page.subject);
+  }
+  await db.query('update photos.evidence_scope set previews=$1',[proofs]);
+  const [sql] = operator(['--ask','overview'],[{frame:2},{frame:5}],JSON.stringify({request:uuid()}));
+  const page = (await db.query(sql)).rows[0].ask_evidence;
+  assert.equal(page.targets[0].preview,createHash('sha256').update('synthetic').digest('hex'));
+  assert.deepEqual(page.targets.map(x=>[x.parent,x.slot,x.frame]),[[left,1,2],[right,0,5]]);
+  assert.deepEqual(await exchange(),{page});
+  await assert.rejects(auth(other,'select public.photo_evidence_v1($1,$2)',[owner,batch]),/owner/);
+  assert.deepEqual(await auth(other,'select public.photo_evidence_v1($1,$2) data',[other,batch]),{});
+  const items = targets.map(t=>({frame:t.frame,bytes:25*1024**2,aesthetics:0.2,source:"preview",orientation:1,confirmedBps:2500000}));
+  for(const bad of [{gps:'x'},{source:'embedded'},{orientation:8},{confirmedBps:0},{bytes:0},{faceQuality:2},{frame:5},{jpeg:'xx'}]) {
+    await assert.rejects(exchange({page,items:[{...items[0],...bad},items[1]]}),/Invalid/);
+  }
+  const ok = {accepted:true};
+  assert.deepEqual(await exchange({page,items}),ok);
+  assert.deepEqual(await exchange({page,items}),ok);
+  assert.deepEqual(await exchange(),{});
+  await assert.rejects(exchange({page,items:[]}),/Stale/);
+  await assert.rejects(ask('overview',targets,lease.ticket,true),/Invalid/);
+  const points = targets.map(t=>({...t,x:5000,y:5000}));
+  const focus = await ask('eye',points);
+  const measured=items.map(i=>({...i,source:"embedded",x:864,y:544,width:1920,height:1280,focus:200}));
+  await assert.rejects(exchange({page:focus,items:measured.map(i=>({...i,jpeg:'x'}))}),/Invalid/);
+  assert.deepEqual(await exchange({page:focus,items:measured}),ok);
+  const eye = await ask('eye',points,lease.ticket,true);
+  await assert.rejects(exchange({page:eye,items:measured}),/Invalid/);
+  await assert.rejects(exchange({page,items}),/Stale/);
+  // Header stub only for transport validation, with the isolated decoder mocked.
+  const header=Buffer.from('ffd8ffc000110800c000c003012200021101031101ffda000c03010002110311003f00','hex');
+  const patch = Buffer.concat([header,Buffer.alloc(48),Buffer.from('ffd9','hex')]).toString('base64');
+  // Only the sandboxed decoder can attest pixels. Exercise the process
+  // boundary with a test double here. The opt-in phone replay uses its scan.
+  const captured = wire.find(e=>e.p_reply.page.subject==='texture')?.p_reply.items[0]?.jpeg;
+  execFileSync('python3',['-B','-c',String.raw`
+from base64 import b64decode,b64encode
+from pathlib import Path
+from types import SimpleNamespace
+import json,sys,subprocess
+import evidence_trial as op
+data = b64decode(json.load(sys.stdin))
+op.checked_jpeg(data)
+for bad in [b'bad',data[:-1],data+data,data+b'trailer',data+b'payload\xff\xd9',
+            data[:2]+b'\xff\xe1\x00\x04AB'+data[2:],data.replace(b'\x00\xc0\x00\xc0',b'\x00\xc0\x00\x60',1)]:
+    try: op.checked_jpeg(bad)
+    except ValueError: continue
+    raise AssertionError('invalid scan accepted')
+def run(args,**kwargs):
+    assert args[0]=='bwrap' and '--unshare-all' in args and '--share-net' not in args
+    assert '-regard-warnings' in args and '-strip' in args and kwargs['timeout']==10
+    if mode=='fail': raise subprocess.CalledProcessError(1,args)
+    if mode=='timeout': raise subprocess.TimeoutExpired(args,10)
+    if mode!='missing': (Path(args[args.index('--bind')+1])/'crop.size').write_bytes(mode)
+    return SimpleNamespace(stdout=data)
+op.subprocess.run=run
+for mode in ['fail','timeout','missing',b'96x192',b'192x192']:
+    try: result=op.image({'jpeg':b64encode(data)})
+    except (ValueError,subprocess.SubprocessError,OSError):
+        assert mode!=b'192x192'
+    else:
+        assert mode==b'192x192' and result==data
+`],{cwd:new URL('../photos/',import.meta.url),input:JSON.stringify(captured??patch)});
+
+  const crops=measured.map(i=>({...i,jpeg:patch}));
+  for(const override of [{source:'raster'},{x:500},{jpeg:'AA=='},{jpeg:Buffer.concat([Buffer.from(patch,'base64'),Buffer.from(patch,'base64')]).toString('base64')},{width:2000},{jpeg:'A'.repeat(90000)}])
+    await assert.rejects(exchange({page:eye,items:[crops[0],{...crops[1],...override}]}),/Invalid/);
+  await assert.rejects(exchange({page:{...eye,subject:'face'},items:crops}),/Stale/);
+  assert.deepEqual(await exchange({page:eye,items:crops}),ok);
+  const readArgs=['--read',eye.request];
+  const [readSQL] = operator(readArgs,null,'pending');
+  const answer = (await db.query(readSQL)).rows[0].coalesce;
+  assert.deepEqual(JSON.parse(answer),crops);
+  const out = JSON.parse(operator(readArgs,null,answer)[1]);
+  assert.equal(out.originalBytes,52428800);
+  assert.equal(out.secondsAtConfirmedRate,20.97);
+  assert.ok(out.items.every(i=>i.hasCrop && !('jpeg' in i)));
+  await revoke(epoch);
+  await empty();
+  await assert.rejects(exchange({page:eye,items:crops}),/Stale/);
+  assert.equal((await db.query(readSQL)).rows.length,0);
+  const second=await grant();
+  assert.equal((await db.query(record)).affectedRows,0);
+  await revoke(second);
+  const next=await grant(proofs);
+  const stale=await ask('overview',targets);
+  await revoke(next);
+  await grant(proofs);
+  const active=await ask('overview',targets);
+  await assert.rejects(exchange({page:stale,items}),/Stale/);
+  assert.deepEqual(await exchange(),{page:active});
+  await db.exec("update photos.evidence_scope set expires=now()-interval '1 minute'");
+  assert.deepEqual(await exchange(),{});
+  await assert.rejects(exchange({page:active,items}),/Stale/);
+  await assert.rejects(ask('overview',targets),/Inactive grant/);
+  const schedule=await readFile(new URL('../photos/trial/purge.sql',import.meta.url),'utf8');
+  await assert.rejects(db.query(schedule),/cron/);
+  await db.exec(`create schema cron;
+    create function cron.schedule(text,text,text) returns text language sql as $$select $3$$;`);
+  const command=(await db.query(schedule)).rows[0].schedule;
+  assert.equal(command,'select photos.expire_evidence()');
+  await db.query(command);
+  await empty();
+  await grant(proofs);
+  const declined=await ask('overview',targets);
+  assert.deepEqual(await exchange({page:declined,items:[]}),ok);
+  const outstanding=await ask('overview',targets);
+  // Old clients and Dot can proceed even with an outstanding page.
+  await db.query("select photos.direct($1,$2,$3,'select',$4)",
+    [owner,batch,lease.ticket,JSON.stringify([{frame:1},{frame:2},{frame:5}])]);
+  await empty();
+  await assert.rejects(exchange({page:outstanding,items}),/Stale/);
+  const ids=await db.query("select frame from photos.jobs where batch_id=$1 and stage='need_raw' order by frame",[batch]);
+  assert.deepEqual(ids.rows.map(j=>j.frame),[1,2,5]);
+});

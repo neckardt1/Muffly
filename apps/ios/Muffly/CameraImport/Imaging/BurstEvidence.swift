@@ -1,5 +1,7 @@
 #if DEBUG
 import CoreGraphics
+import CryptoKit
+import Darwin
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -45,10 +47,15 @@ struct BurstEvidence: Sendable {
     /// upright preview so the agent can follow a moving subject. The caller
     /// must re-resolve the occurrence mapping from the active preview catalog.
     static func comparison(_ items: [(evidence: Self, active: Scope?)]) -> [Data]? {
-        guard (2...6).contains(items.count), let first = items.first?.evidence else { return nil }
+        guard matched(items) else { return nil }
+        let crops = items.compactMap { $0.evidence.packet(for: $0.active)?.crop }
+        return crops.count == items.count ? crops : nil
+    }
+
+    static func matched(_ items: [(evidence: Self, active: Scope?)]) -> Bool {
+        guard (2...6).contains(items.count), let first = items.first?.evidence else { return false }
         var frames = Set<Int>()
         var slots = [UUID: Set<Int>]()
-        var crops = [Data]()
         for (item, active) in items {
             let id = item.scope
             guard id.owner == first.scope.owner, id.batch == first.scope.batch,
@@ -56,10 +63,9 @@ struct BurstEvidence: Sendable {
                   slots[id.parent, default: []].insert(id.slot).inserted,
                   item.hints.source == first.hints.source, item.hints.region == .requested,
                   item.hints.width == first.hints.width, item.hints.height == first.hints.height,
-                  let crop = item.packet(for: active)?.crop else { return nil }
-            crops.append(crop)
+                  item.packet(for: active) != nil else { return false }
         }
-        return crops
+        return true
     }
 }
 
@@ -77,10 +83,35 @@ actor BurstInspector {
     enum Detail { case overview, focus, crop }
 
     #if os(iOS)
+    // Cache only the exact upright preview and its proof, never trust a
+    // cached RAW digest. Keep the bytes private to this inspector and bounded.
+    struct Identity: Equatable, Sendable {
+        private let device, inode, size, changed, nanos: UInt64
+        init?(_ url: URL) {
+            var info = stat()
+            guard url.withUnsafeFileSystemRepresentation({ p in p.map { lstat($0, &info) } }) == 0,
+                  info.st_mode & S_IFMT == S_IFREG, info.st_size > 0 else { return nil }
+            device = UInt64(truncatingIfNeeded: info.st_dev)
+            inode = UInt64(info.st_ino)
+            size = UInt64(info.st_size)
+            changed = UInt64(truncatingIfNeeded: info.st_ctimespec.tv_sec)
+            nanos = UInt64(truncatingIfNeeded: info.st_ctimespec.tv_nsec)
+        }
+    }
+    private struct Cached {
+        let owner, batch: UUID
+        let identity: Identity
+        let raw, proof: String
+        let preview: Data
+    }
+    private var previews = [URL: Cached]()
+    private(set) var previewHits = 0
+
     /// Resolve through the current account's inventory, never a requester-provided
     /// path. Missing or changed bytes stay on hold in the existing journal.
     func evidence(in inventory: CameraInventory, scope: BurstEvidence.Scope, processor: PhotoProcessor,
-                  point: CGPoint? = nil, detail: Detail = .overview) async throws -> BurstEvidence? {
+                  point: CGPoint? = nil, detail: Detail = .overview,
+                  expectedPreview: String? = nil) async throws -> BurstEvidence? {
         guard inventory.owner == scope.owner, inventory.batch == scope.batch else { return nil }
         let matches = inventory.frames.filter { $0.parent == scope.parent && $0.slot == scope.slot }
         guard matches.count == 1, let frame = matches.first, let url = frame.local,
@@ -90,10 +121,30 @@ actor BurstInspector {
               (1...RawParts.maximum).contains(size) else { return nil }
         let file = CameraFile(id: frame.source, name: url.lastPathComponent, folder: "",
                               byteCount: Int64(size), capturedAt: nil)
-        guard try RAWFingerprint.read(url, file: file).sha256 == digest else { return nil }
-        guard let preview = try? await processor.preview(url) else {
-            try Task.checkCancellation()
-            return nil
+        guard let identity = Identity(url),
+              try RAWFingerprint.read(url, file: file).sha256 == digest else { return nil }
+        let preview: Data
+        if let entry = previews[url], entry.owner == scope.owner, entry.batch == scope.batch,
+           entry.identity == identity, entry.raw == digest, entry.proof == expectedPreview {
+            preview = entry.preview
+            previewHits += 1
+        } else {
+            previews[url] = nil
+            guard let data = try? await processor.preview(url), data.count <= 2 * 1024 * 1024,
+                  Identity(url) == identity else {
+                try Task.checkCancellation()
+                return nil
+            }
+            if let expectedPreview {
+                let proof = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                guard proof == expectedPreview else { return nil }
+                if previews.values.reduce(data.count, { $0 + $1.preview.count }) > 6 * 1024 * 1024 {
+                    previews.removeAll()
+                }
+                previews[url] = Cached(owner: scope.owner, batch: scope.batch, identity: identity,
+                                       raw: digest, proof: proof, preview: data)
+            }
+            preview = data
         }
         return try inspect(url, preview: preview, scope: scope, point: point, detail: detail)
     }
@@ -151,8 +202,8 @@ actor BurstInspector {
               abs(Double(native.width) * Double(h) / (Double(native.height) * Double(w)) - 1) < 0.01
         else { return BurstEvidence(scope, hints) }
         let side = Self.side
-        let x = Int(center.x * CGFloat(native.width)) - side / 2
-        let y = Int(center.y * CGFloat(native.height)) - side / 2
+        let x = Int((center.x * CGFloat(native.width)).nextUp) - side / 2
+        let y = Int((center.y * CGFloat(native.height)).nextUp) - side / 2
         hints.source = source
         hints.width = native.width
         hints.height = native.height
