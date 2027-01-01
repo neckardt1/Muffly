@@ -156,7 +156,7 @@ single-pick behavior. Decode one additional stage, `ranked`, and optional field 
    | previews | Send only missing indices. Empty means queued. |
    | selecting | Wait for Codex. |
    | rejected | No keeper. Record the reviewed burst. |
-   | need_raw | Upload only the picked original to `raw` if non-null (50 MiB maximum). Null means received. |
+   | need_raw | Upload only the picked original when `raw` is non-null. Use parts for camera RAWs over 50 MiB. Null means received. |
    | developing | Show `detail` for proof, review and export progress. |
    | ready | Authenticated download of `result` from the same bucket. Save the returned HEIC or legacy JPEG via PhotoKit with the local capture date. |
    | failed | Show `detail`. Retry transient errors, or cancel and start a new job for corrupt input. |
@@ -265,3 +265,32 @@ using Unix seconds and a random attempt tag. Match frame or part within the impo
 A per-import digest of the owner and batch UUIDs scopes worker events without
 writing either UUID into the journal. Rotation and older untagged attempts can
 leave gaps. No attempt is inferred from similar file sizes or timing.
+
+### Large selected originals
+
+Ordinary originals through 50 MiB keep their single object. Only selected
+ARW/DNG children can use parts, up to 128 MiB. The importing phone computes
+SHA-256 over the staged file and each consecutive 32 MiB part (last may be
+shorter). It posts `photo_raw_parts(p_owner, p_job, p_bytes, p_sha256, p_parts)`
+with lowercase hex digests in order. The first call freezes those values.
+The reply lists missing zero-based indices. Upload only those bytes to
+`<raw>.part0` through `<raw>.part3` without upsert, then repeat the call.
+An empty list confirms the manifest was sealed under the job lock. On lost
+responses, check job status and repeat with the same staged bytes.
+
+Each part uses the existing background transfer policy. iOS can suspend the
+app between parts or before the final call. Reopen Muffly to continue.
+If the original was already staged and blocked by the former limit, use Retry
+on that item after upgrading. Keep the camera original.
+
+The worker checks each part and the reconstructed bytes before local development.
+A missing or corrupt part stops the edit. Retry resumes an interrupted transfer
+but cannot repair immutable bytes after a digest mismatch. Keep the staged
+original until the card copy is verified. Only then use Skip (releases the
+staged copy), then Reprocess photos from the card for a fresh job. If the
+card is unavailable leave the issue pending. No digest or source name appears in
+the report. The existing ticket and cleanup rules cover the entire job prefix.
+Apply the additive migration first, then the idle worker, then the client.
+For rollback, pause new multipart submissions first. Keep a compatible worker
+through any active multipart edits. A legacy worker sees no single RAW for
+these jobs and cannot drain them. Preserve the manifest, parts and staged file.

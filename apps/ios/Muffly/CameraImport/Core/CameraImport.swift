@@ -793,7 +793,8 @@ final class CameraImport {
         case is PhotoLibrary.AccessDenied: kind = .photos
         case is PhotoLibrary.NeedsForeground: kind = .foreground
         case is InboxError, ImportFailure.worker, ImportFailure.photoSave, PhotoServiceError.invalidRAW,
-             PhotoServiceError.invalidPreview, PhotoServiceError.http(413), is PhotoProcessor.ProcessingError:
+             PhotoServiceError.rawPartsUnavailable, PhotoServiceError.invalidPreview,
+             PhotoServiceError.http(413), is PhotoProcessor.ProcessingError:
             kind = .processing
         default: return nil
         }
@@ -1009,7 +1010,8 @@ final class CameraImport {
                 if let path = status.raw {
                     let file = picked.original
                     guard path == prefix + "raw/\(index).\(file.fileExtension)" else { throw PhotoServiceError.invalidResponse }
-                    guard file.byteCount <= 52_428_800 else { throw PhotoServiceError.invalidRAW }
+                    let limit = file.isRAW && job.selection != nil ? RawParts.maximum : RawParts.singleLimit
+                    guard file.byteCount <= Int64(limit) else { throw PhotoServiceError.invalidRAW }
                     guard let original = await history.staged(job, index) else {
                         if file.isPhoneStill { throw InboxError.incomplete }
                         throw ImportFailure.needsCard(file.name)

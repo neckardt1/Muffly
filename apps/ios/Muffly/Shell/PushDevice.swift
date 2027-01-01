@@ -6,6 +6,7 @@ import Observation
 final class PushDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         UNUserNotificationCenter.current().delegate = self
+        PhotoTransfers.shared.reconcileRawParts()
         PhotoBackground.register()
         return true
     }

@@ -20,10 +20,8 @@ QUEUE = """
 select json_build_object(
   'previews waiting for upload',count(*) filter(where stage='previews' and cardinality(photos.missing(j))>0),
   'ready for shortlist',count(*) filter(where stage='previews' and cardinality(photos.missing(j))=0),
-  'waiting for original',count(*) filter(where stage='need_raw' and not exists
-      (select 1 from storage.objects where bucket_id='photos' and name=photos.raw_path(j))),
-  'ready for edit',count(*) filter(where stage='need_raw' and exists
-      (select 1 from storage.objects where bucket_id='photos' and name=photos.raw_path(j))),
+  'waiting for original',count(*) filter(where stage='need_raw' and not photos.raw_ready(j)),
+  'ready for edit',count(*) filter(where stage='need_raw' and photos.raw_ready(j)),
   'active shortlist',count(*) filter(where stage='selecting' and until_at>now()),
   'active edit',count(*) filter(where stage='developing' and not rendered and until_at>now()),
   'awaiting comparison',count(*) filter(where stage='developing' and rendered),
@@ -112,7 +110,12 @@ def batch_sql(owner, batch):
             or j.stage in ('developing','ready','failed','saved','rejected') then 'JPEG' end,
         'claimed', coalesce(j.until_at>now(),false), 'rendered', j.rendered, 'edition', j.edition,
         'missing_previews', case when j.stage='previews' then cardinality(photos.missing(j)) end,
-        'raw_received', r.created_at, 'result_uploaded', e.created_at, 'cleaned', j.cleaned,
+        'raw_received', coalesce((j.raw_manifest->>'complete_at')::timestamptz,r.created_at),
+        'expected_parts', jsonb_array_length(j.raw_manifest->'parts'),
+        'received_parts', case when j.raw_manifest is not null then (
+          select count(*) from storage.objects o where o.bucket_id='photos'
+            and starts_with(o.name,photos.raw_path(j)||'.part')) end,
+        'result_uploaded', e.created_at, 'cleaned', j.cleaned,
         'available_on_phone', j.available_at, 'choice', j.choice, 'receipt', j.receipt, 'confirmed', j.confirmed_at
       ) order by j.part,j.frame)
       from photos.jobs j

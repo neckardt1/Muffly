@@ -74,7 +74,7 @@ The [photo API](../backend/photos/README.md) handles selection and editing. The 
 
 - The manifest contains an opaque job ID and ordered RAW formats. Filenames, folder paths and capture dates stay on the phone.
 - The phone creates upright JPEG previews up to 1024 pixels and 2 MiB using camera thumbnails, companions or embedded previews. Camera metadata is stripped. Without a usable preview, include the matching JPEG.
-- Only shortlisted RAWs upload to private storage with their metadata (50 MiB per RAW). The server runs darktable. Dot compares the edited results together and chooses what to save, offer or reject. Editing maybes increases uploads, processing time and temporary storage. There is no local RAW development path.
+- Only shortlisted RAWs upload to private storage with their metadata (up to 128 MiB per selected camera RAW, in resumable parts above 50 MiB). The server runs darktable. Dot compares the edited results together and chooses what to save, offer or reject. Editing maybes increases uploads, processing time and temporary storage. There is no local RAW development path.
 - The phone downloads and checks the returned HEIC or legacy JPEG. After PhotoKit confirms the save and the local history is updated, Muffly acknowledges it for server cleanup. Rejections and cancellations also trigger cleanup. Camera files stay untouched.
 
 ## Reviewing suggestions
