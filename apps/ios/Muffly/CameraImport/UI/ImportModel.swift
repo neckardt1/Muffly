@@ -124,6 +124,9 @@ final class ImportModel {
     }
 
     func accountChanged(openCamera: Bool) {
+        #if DEBUG
+        consumer?.evidenceTrial = nil
+        #endif
         choosingReprocess = false
         if let prior = videos {
             prior.detach()

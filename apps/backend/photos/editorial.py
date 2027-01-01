@@ -130,9 +130,7 @@ def process(job,folder,storage,db):
                 os.getenv('MUFFLY_TRIAL_CATALOG') == f"{job['owner']}/{job['batch']}"):
             try:
                 actor, card = UUID(job['owner']), UUID(job['batch'])
-                epoch = UUID(db(f"""select epoch from photos.evidence_scope
-                    where owner_id='{actor}' and batch_id='{card}' and catalog='{lease}'
-                      and previews is null and expires>clock_timestamp()"""))
+                epoch = UUID(db(f"select photos.bind_evidence('{actor}','{card}','{lease}')"))
             except (OSError,ValueError,subprocess.SubprocessError):
                 pass
         hashes = {}
@@ -165,7 +163,7 @@ def process(job,folder,storage,db):
                 proofs = json.dumps(hashes).encode().hex()
                 db(f"""update photos.evidence_scope set previews=convert_from(decode('{proofs}','hex'),'utf8')::jsonb
                     where owner_id='{actor}' and batch_id='{card}' and catalog='{lease}' and epoch='{epoch}'
-                      and previews is null and expires>clock_timestamp()""")
+                      and approved and previews is null and expires>clock_timestamp()""")
             except (OSError,subprocess.SubprocessError):
                 pass
     except Exception:

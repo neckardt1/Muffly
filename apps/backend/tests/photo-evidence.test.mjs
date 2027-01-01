@@ -59,7 +59,9 @@ test('optional evidence on the active directed preview catalog', async t => {
     })]);
     return (await tx.query(sql,args)).rows[0]?.data;
   });
-  const exchange = (reply=null) => auth(owner,'select public.photo_evidence_v1($1,$2,$3) data',[owner,batch,reply]);
+  let activeEpoch = null;
+  const exchange = (reply=null,epoch=activeEpoch) => auth(owner,
+    'select public.photo_evidence_v1($1,$2,$3,$4) data',[owner,batch,reply,epoch]);
   for (const [index,job] of [left,skip,right].entries()) {
     await auth(owner,"select public.photo_begin_directed($1,array['arw','dng'],$2,$3,3)",[job,batch,index]);
     if (job===skip) {
@@ -68,8 +70,36 @@ test('optional evidence on the active directed preview catalog', async t => {
       await auth(owner,"insert into storage.objects values ('photos',$1)",[owner+'/'+job+'/preview/'+slot+'.jpg']);
     }
   }
+  const consent = (action,nonce=null,user=owner,card=batch) => auth(user,
+    'select public.photo_evidence_consent_v1($1,$2,$3,$4) data',[owner,card,action,nonce]);
+  await assert.rejects(consent('prepare',null,other),/owner/);
+  await assert.rejects(consent('prepare',null,owner,uuid()),/unavailable/);
+  await assert.rejects(consent('approve',uuid()),/consent/);
+  await assert.rejects(auth(owner,'select photos.bind_evidence(null,null,null)'),/permission/);
+  const first=(await consent('prepare')).nonce;
+  assert.deepEqual(await exchange(),{});
+  await assert.rejects(consent('approve',first,other),/owner/);
+  await assert.rejects(consent('revoke',null,other),/owner/);
+  assert.deepEqual(await consent('revoke'),{revoked:true});
+  assert.deepEqual(await consent('revoke'),{revoked:true});
+  await assert.rejects(consent('approve',first),/consent/);
+  const expired=(await consent('prepare')).nonce;
+  await db.query("update photos.evidence_scope set expires=now()-interval '1 minute'");
+  await assert.rejects(consent('approve',expired),/consent/);
+  const offer = await consent('prepare');
+  const permission = await consent('approve',offer.nonce);
+  const epoch = permission.epoch;
+  assert.notEqual(epoch,offer.nonce);
+  assert.equal(permission.ttl,600);
+  activeEpoch=epoch;
+  await assert.rejects(consent('approve',offer.nonce),/consent/);
+  await assert.rejects(consent('prepare'),/consent/);
+  const bind = async ticket => (await db.query('select photos.bind_evidence($1,$2,$3) data',
+    [owner,batch,ticket])).rows[0].data;
+  assert.equal(await bind(uuid()),null);
   const lease = (await db.query(await readFile(new URL('../photos/batch.sql',import.meta.url),'utf8'))).rows[0].json_build_object;
-  await db.query('select photos.catalog_ready($1)',[lease.ticket]);
+  await assert.rejects(consent('prepare'),/window closed/);
+  assert.equal(await bind(uuid()),null);
   const preview = 'a'.repeat(64);
   const targets = [2,5].map(frame=>({frame,preview}));
   const ask = async (subject,rows,catalog=lease.ticket,crops=false) => (await db.query(
@@ -78,20 +108,19 @@ test('optional evidence on the active directed preview catalog', async t => {
   await assert.rejects(auth(owner,'select * from photos.evidence_page'),/permission/);
   await assert.rejects(auth(owner,'select photos.ask_evidence(null,null,null,null,null)'),/permission/);
   await assert.rejects(ask('overview',targets,uuid()),/unavailable/);
-  await assert.rejects(ask('overview',targets),/Inactive grant/);
   await assert.rejects(auth(owner,'select * from photos.evidence_scope'),/permission/);
   await assert.rejects(auth(owner,'select photos.revoke_evidence(null,null,null)'),/permission/);
-  const grant = async (proofs=null) => (await db.query(
-    'insert into photos.evidence_scope(owner_id,batch_id,catalog,previews) values ($1,$2,$3,$4) returning epoch',
-    [owner,batch,lease.ticket,proofs])).rows[0].epoch;
+  // The later negative tests seed another revision after the real grant
+  // window closes to exercise stale writes, replay and expiry independently.
+  const grant = async (proofs=null) => (activeEpoch=(await db.query(
+    'insert into photos.evidence_scope(owner_id,batch_id,catalog,previews,approved) values ($1,$2,$3,$4,true) returning epoch',
+    [owner,batch,lease.ticket,proofs])).rows[0].epoch);
   const revoke = epoch => db.query('select photos.revoke_evidence($1,$2,$3)',[owner,batch,epoch]);
   const empty = async () => {
     for (const table of ['evidence_page','evidence_scope'])
       assert.equal((await db.query('select * from photos.'+table)).rows.length,0);
     assert.deepEqual(await exchange(),{});
   };
-  const epoch=await grant();
-  await assert.rejects(ask('overview',targets),/Inactive grant/);
   // Capture the grant lookup and single guarded write. The ordinary worker
   // must ignore unset or invalid scopes, races and unavailable trial SQL.
   const [lookup,record] = JSON.parse(execFileSync('python3',['-B','-c',String.raw`
@@ -117,7 +146,7 @@ with tempfile.TemporaryDirectory() as temp:
             queries.append(sql)
             if 'catalog_ready' in sql: return 't'
             if phase=='race': raise FileNotFoundError()
-            if 'select epoch' in sql: return '' if phase=='expired' else epoch
+            if 'bind_evidence' in sql: return '' if phase=='expired' else epoch
             if phase=='write': raise subprocess.TimeoutExpired('synthetic',1)
         e.process(job,folder,lambda m,path:b'synthetic',db)
         assert not list(e.CATALOGS.rglob('*.json'))
@@ -132,7 +161,10 @@ with tempfile.TemporaryDirectory() as temp:
     assert 'catalog_ready' in ready
     print(json.dumps([fetch,record]))
 `],{cwd:new URL('../photos/',import.meta.url),input:JSON.stringify([lease,epoch]),encoding:'utf8'}));
-  assert.equal((await db.query(lookup)).rows[0].epoch,epoch);
+  assert.equal((await db.query(lookup)).rows[0].bind_evidence,epoch);
+  await db.query('select photos.catalog_ready($1)',[lease.ticket]);
+  assert.equal(await bind(lease.ticket),null);
+  await assert.rejects(ask('overview',targets),/Inactive grant/);
   assert.equal((await db.query(record)).affectedRows,1);
   assert.equal((await db.query(record)).affectedRows,0);
   const proof = createHash('sha256').update('synthetic').digest('hex');
@@ -162,6 +194,7 @@ print(json.dumps([queries[0],output.getvalue()]))
   for (const envelope of wire) {
     const {page,items} = envelope.p_reply;
     assert.equal(envelope.p_owner.toLowerCase(),owner);
+    assert.match(envelope.p_epoch,/^[A-F0-9-]{36}$/);
     assert.equal(envelope.p_batch.toLowerCase(),batch);
     const replay = Object.fromEntries(page.targets.map(t=>[t.frame,t.preview]));
     await db.query('update photos.evidence_scope set previews=$1',[replay]);
@@ -177,6 +210,8 @@ print(json.dumps([queries[0],output.getvalue()]))
   assert.equal(page.targets[0].preview,createHash('sha256').update('synthetic').digest('hex'));
   assert.deepEqual(page.targets.map(x=>[x.parent,x.slot,x.frame]),[[left,1,2],[right,0,5]]);
   assert.deepEqual(await exchange(),{page});
+  await assert.rejects(exchange(null,null),/Stale evidence grant/);
+  await assert.rejects(exchange(null,offer.nonce),/Stale evidence grant/);
   await assert.rejects(auth(other,'select public.photo_evidence_v1($1,$2)',[owner,batch]),/owner/);
   assert.deepEqual(await auth(other,'select public.photo_evidence_v1($1,$2) data',[other,batch]),{});
   const items = targets.map(t=>({frame:t.frame,bytes:25*1024**2,aesthetics:0.2,source:"preview",orientation:1,confirmedBps:2500000}));
@@ -245,7 +280,9 @@ for mode in ['fail','timeout','missing',b'96x192',b'192x192']:
   assert.equal(out.originalBytes,52428800);
   assert.equal(out.secondsAtConfirmedRate,20.97);
   assert.ok(out.items.every(i=>i.hasCrop && !('jpeg' in i)));
-  await revoke(epoch);
+  await assert.rejects(exchange({page:eye,items:crops},uuid()),/Stale evidence grant/);
+  await assert.rejects(consent('revoke',null,other),/owner/);
+  assert.deepEqual(await consent('revoke'),{revoked:true});
   await empty();
   await assert.rejects(exchange({page:eye,items:crops}),/Stale/);
   assert.equal((await db.query(readSQL)).rows.length,0);
@@ -258,6 +295,7 @@ for mode in ['fail','timeout','missing',b'96x192',b'192x192']:
   await grant(proofs);
   const active=await ask('overview',targets);
   await assert.rejects(exchange({page:stale,items}),/Stale/);
+  await assert.rejects(exchange({page:active,items},epoch),/Stale evidence grant/);
   assert.deepEqual(await exchange(),{page:active});
   await db.exec("update photos.evidence_scope set expires=now()-interval '1 minute'");
   assert.deepEqual(await exchange(),{});
