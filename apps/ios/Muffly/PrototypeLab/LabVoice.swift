@@ -129,7 +129,7 @@ final class LabVoice {
     private(set) var playing = false
     var screen = LabScreen.gallery {
         didSet {
-            if phase == .recording { trace.visit(screen, seconds: Int(recorder?.currentTime ?? Double(seconds))) }
+            if variant != nil && phase == .recording { trace.visit(screen, seconds: Int(recorder?.currentTime ?? Double(seconds))) }
         }
     }
     var words = ""
@@ -153,7 +153,8 @@ final class LabVoice {
         return PilotReply(.comment, variant: variant, note: comment, live: false, decision: decision)
     }
 
-    func start(_ target: GalleryVariant) {
+    // No camera variant means no feedback payload or screen trace.
+    func start(_ target: GalleryVariant?) {
         guard phase == .idle else { return }
         receipt = nil
         variant = target
@@ -164,7 +165,7 @@ final class LabVoice {
             guard let self, !Task.isCancelled, phase == .requesting else { return }
             guard granted else {
                 discard()
-                message = "Microphone is off. Allow it in Settings to record, or use Add a comment."
+                message = "Microphone is off. Allow it in Settings to record, or type instead."
                 return
             }
             // The permission prompt can close just before the scene becomes active.
@@ -190,7 +191,7 @@ final class LabVoice {
                 try audio.protect()
                 guard input.record(forDuration: 90) else { throw CocoaError(.fileWriteUnknown) }
                 phase = .recording
-                trace.visit(screen, seconds: 0)
+                if target != nil { trace.visit(screen, seconds: 0) }
             } catch {
                 discard()
                 message = "Recording couldn’t start. Check the microphone or try a typed comment."
