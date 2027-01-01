@@ -1,4 +1,4 @@
-#if DEBUG
+#if DEBUG || MUFFLY_EVIDENCE_CANARY
 import Foundation
 
 extension SupabasePhotoService {
@@ -7,7 +7,7 @@ extension SupabasePhotoService {
     }
 
     struct EvidenceGrant {
-        let owner, batch, epoch: UUID
+        let owner, batch, epoch, offerID: UUID
         let until: ContinuousClock.Instant
     }
 
@@ -35,9 +35,9 @@ extension SupabasePhotoService {
             }
             let until = start.advanced(by: .seconds(ttl))
             guard !Task.isCancelled, stillAuthorized(), until > .now else { throw CancellationError() }
-            return EvidenceGrant(owner: userID, batch: offer.batch, epoch: epoch, until: until)
+            return EvidenceGrant(owner: userID, batch: offer.batch, epoch: epoch, offerID: offer.nonce, until: until)
         } catch {
-            // No automatic replay. The owner can always withdraw by batch.
+            // No automatic replay. Withdraw by the original offer even if the server reply was lost.
             if dispatching { throw ConsentError.confirmationUnknown }
             throw error
         }
@@ -45,8 +45,10 @@ extension SupabasePhotoService {
 
     /// May also be used to withdraw a pending offer or an acknowledgement
     /// lost in transit. No local success substitutes for server confirmation.
-    func withdrawEvidence(batch: UUID) async throws {
-        guard try await permission(batch, "revoke").revoked == true else { throw PhotoServiceError.invalidResponse }
+    func withdrawEvidence(_ offer: EvidenceOffer) async throws {
+        guard userID == offer.owner else { throw CancellationError() }
+        guard try await permission(offer.batch, "revoke", offer.nonce).revoked == true
+        else { throw PhotoServiceError.invalidResponse }
     }
 
     private struct PermissionReply: Decodable {

@@ -29,7 +29,7 @@ struct CameraInventory: Equatable, Sendable {
             frames.allSatisfy { $0.local != nil && $0.sha256 != nil }
     }
 
-    #if DEBUG
+    #if DEBUG || MUFFLY_EVIDENCE_CANARY
     // Local preflight only. A source can recur across imports, accounts and
     // reruns. Bind a request to its occurrence and current editor catalog.
     struct CandidateRequest {

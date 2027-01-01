@@ -705,6 +705,19 @@ actor ImportHistory {
     }
 
     func cameraInventory(_ batch: UUID) throws -> CameraInventory {
+        try loadCameraInventory(batch, verifyContents: true)
+    }
+
+    #if DEBUG || MUFFLY_EVIDENCE_CANARY
+    // Untrusted locations only. Estimate the page cost before reading any
+    // original. The inspector must check SHA-256 before use and at dispatch.
+    // Never use these paths for custody, selection or recovery.
+    func evidenceCandidates(_ batch: UUID) throws -> CameraInventory {
+        try loadCameraInventory(batch, verifyContents: false)
+    }
+    #endif
+
+    private func loadCameraInventory(_ batch: UUID, verifyContents: Bool) throws -> CameraInventory {
         var expected = 0
         try query("SELECT sum(count) FROM import_facts WHERE batch=? AND kind='planned'", [batch.uuidString]) {
             expected = Int(sqlite3_column_int($0, 0))
@@ -726,7 +739,7 @@ actor ImportHistory {
             let file = CameraFile(id: source, name: "source." + type, folder: "",
                                   byteCount: sqlite3_column_int64(row, 4), capturedAt: nil)
             let local: URL?
-            if let hash = value(9) { local = verification.verified(url, file, hash) }
+            if verifyContents, let hash = value(9) { local = verification.verified(url, file, hash) }
             else { local = validCopy(url, of: file) ? url : nil }
             frames.append(.init(parent: parent, slot: slot, source: source, bytes: file.byteCount,
                                 sha256: value(9),

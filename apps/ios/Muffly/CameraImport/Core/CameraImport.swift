@@ -169,7 +169,8 @@ final class CameraImport {
     var savePolicy: (() -> PhotoSavePolicy)?
     var takeFocusNote: (() -> String?)?
     var restoreFocusNote: (() -> Void)?
-    #if DEBUG
+    #if DEBUG || MUFFLY_EVIDENCE_CANARY
+    var detailWindow: ((UUID, String, Bool) -> Void)?
     var evidenceTrial: PhotoEvidenceTrial? {
         didSet { if oldValue !== evidenceTrial { oldValue?.retire() } }
     }
@@ -254,7 +255,7 @@ final class CameraImport {
             }
         }
         defer {
-            #if DEBUG
+            #if DEBUG || MUFFLY_EVIDENCE_CANARY
             evidenceTrial?.stop()
             #endif
             self.source?.disconnect()
@@ -1021,6 +1022,15 @@ final class CameraImport {
         }
     }
 
+    #if DEBUG || MUFFLY_EVIDENCE_CANARY
+    private func updateDetailWindow(_ job: PhotoJob, _ status: PhotoStatus) {
+        guard let detailWindow, let batch = job.batch, job.part != nil, status.directed == true,
+              job.selection == nil, let first = job.shots.first, job.shots.allSatisfy({ $0.original.isRAW }),
+              status.stage != .previews || !status.missing.isEmpty else { return }
+        detailWindow(batch, first.original.name, status.stage == .previews)
+    }
+    #endif
+
     private func upload(_ jobs: inout [PhotoJob]) async throws -> [UUID: PhotoStatus] {
         var known = [UUID: PhotoStatus]()
         var files = [PreviewUpload]()
@@ -1029,6 +1039,9 @@ final class CameraImport {
             announce(.checking, detail: "Preparing burst \(i + 1) of \(jobs.count)")
             do {
                 let status = try await open(&jobs[i])
+                #if DEBUG || MUFFLY_EVIDENCE_CANARY
+                updateDetailWindow(jobs[i], status)
+                #endif
                 if status.stage == .previews && !status.missing.isEmpty {
                     files += try previews(jobs[i], missing: status.missing)
                 } else {
@@ -1162,6 +1175,9 @@ final class CameraImport {
                     state.serverEditsDone = editResults.count
                 }
             }
+            #if DEBUG || MUFFLY_EVIDENCE_CANARY
+            updateDetailWindow(job, status)
+            #endif
             if recoverJobFailures && job.selection == nil {
                 let previous = previewProgress[job.id]
                 switch status.stage {
@@ -1176,7 +1192,7 @@ final class CameraImport {
             }
             if let batch = job.batch, let waiting = status.waiting,
                status.stage == .selecting || status.stage == .developing {
-                #if DEBUG
+                #if DEBUG || MUFFLY_EVIDENCE_CANARY
                 if waiting == "previews_ready", status.stage == .selecting, status.directed == true,
                    let trial = evidenceTrial, let client = service as? SupabasePhotoService {
                     trial.start(client: client, batch: batch, history: history, processor: processor) { [weak self] in
@@ -1191,7 +1207,7 @@ final class CameraImport {
                 return .submitted
             }
             if let batch = job.batch {
-                #if DEBUG
+                #if DEBUG || MUFFLY_EVIDENCE_CANARY
                 evidenceTrial?.stop(batch: batch)
                 #endif
                 handoffs[batch] = nil
