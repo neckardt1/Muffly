@@ -38,6 +38,7 @@ struct RAWIndex: Sendable {
     var waiting = Set<String>()
     var resume = [String: Set<String>]()
     var digests = Set<String>()
+    var retained = [String: [RetainedRAW]]()
 }
 
 extension CameraSource {

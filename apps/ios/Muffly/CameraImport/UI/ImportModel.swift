@@ -1055,6 +1055,10 @@ final class ImportModel {
                 let service = try service()
                 let db = try queue(service.userID)
                 let capture = CameraImport(service: service, destination: nil, history: db)
+                capture.readerIsCurrent = { [weak model = self] in
+                    guard let model else { return false }
+                    return id == model.readerID && model.owns(db) && !model.stopped
+                }
                 capture.savePolicy = { [weak model = self] in rerun?.policy ?? model?.savePolicy ?? .reviewFirst }
                 var claimed: String?
                 capture.takeFocusNote = { [weak model = self] in
@@ -1083,7 +1087,7 @@ final class ImportModel {
                 cardHint = nil
                 await refreshSuggestions(runID, storage: true)
                 guard id == readerID else { return }
-                if result.total > 0 {
+                if result.total > 0 || result.recovered > 0 {
                     if testService == nil { PhotoBackground.schedule() }
                     if processing { consumer?.addedWork = true }
                     else if error == nil { await resumeSaved() }
