@@ -2,6 +2,7 @@
 import concurrent.futures
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -67,6 +68,31 @@ class LabTests(unittest.TestCase):
         with self.assertRaises(KeyboardInterrupt):
             lab.admit(self.root, self.root, Mock(side_effect=KeyboardInterrupt))
         self.assertFalse(list((self.root / "queue").iterdir()))
+
+    def test_admission_progress(self):
+        readings = [dict(OK, idle=0)] * 4 + [dict(OK, pressure=4), OK]
+        probe = Mock(side_effect=readings)
+        with patch.object(lab.time, "monotonic", side_effect=[0, 0, 59, 60, 61, 62]), \
+                patch.object(lab.sys, "stderr", io.StringIO()) as report:
+            lab.admit(self.root, self.root, probe, interval=0)
+        self.assertEqual(report.getvalue().splitlines(), [
+            "Waiting (cpu, 0 ahead, 0s elapsed)",
+            "Waiting (cpu, 0 ahead, 60s elapsed)",
+            "Waiting (memory, 0 ahead, 62s elapsed)",
+        ])
+        self.assertEqual(probe.call_count, len(readings))
+
+    def test_unavailable_measurement_releases_ticket_without_retry(self):
+        for error in (PermissionError(), FileNotFoundError(), subprocess.CalledProcessError(1, "fake")):
+            with self.subTest(error=type(error).__name__):
+                probe = Mock(side_effect=error)
+                with self.assertRaisesRegex(SystemExit, "No session started"):
+                    lab.admit(self.root, self.root, probe)
+                probe.assert_called_once_with()
+                self.assertFalse(list((self.root / "queue").iterdir()))
+                self.assertFalse((self.root / "last-start").exists())
+                events = (self.root / "trace.jsonl").read_text().splitlines()
+                self.assertEqual(json.loads(events[-1])["event"], "admission-failed")
 
     def test_independent_resource_leases(self):
         entered = threading.Event()

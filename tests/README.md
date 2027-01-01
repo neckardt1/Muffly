@@ -18,6 +18,26 @@ builds and tests run on request. For an older branch without `tests/lab`,
 invoke the helper by absolute path from a checkout containing it, with your
 working directory still in the task worktree.
 
+### Waiting for admission
+
+Once `enter` runs, it writes the reason, number ahead and elapsed seconds to
+stderr when the queue changes and about once a minute while it stays the same.
+Keep that invocation open. `fifo` means another ticket is ahead, `settling`
+means the previous start was recent, and the other reasons describe host
+pressure. Only the session JSON on stdout confirms admission. If the OS denies
+a required measurement or the tool is missing, admission fails and releases
+the ticket. No simulator or build starts.
+
+The separate `probe` diagnostic is optional. Skip it in the normal workflow.
+Before requesting an optional check, note what passed, where the evidence is
+and what remains. If a check is declined, leave it undone and continue
+independent work. If it was required, report what is blocked and why.
+
+A pending Codex approval can precede execution. The lab cannot time it out or
+answer it. A coordinator can check the worker's runtime status for
+`waitingOnApproval` or `waitingOnUserInput` and continue other work while
+the request is pending. Silence alone doesn't identify the cause.
+
 ## Native loop
 
 Use Xcode 27.3 with iOS 27.3 and the iPhone 16 Pro Max simulator type installed.
