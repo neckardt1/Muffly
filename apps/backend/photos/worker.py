@@ -11,6 +11,7 @@ import urllib.request
 from uuid import uuid4
 
 import editorial
+import heic
 import runpod
 from develop import select, develop, judge, sandbox
 from metrics import attempt, failure, timed
@@ -203,7 +204,10 @@ def run_job(row):
         return
     kind = {'selecting':'shortlist', 'developing':'edit'}.get(job['stage'], 'cleanup')
     with attempt(kind, job.get('age_s'), job.get('retry',False),job) as event:
-        with TemporaryDirectory(prefix='photo-') as folder:
+        # A 67 MP ARW and its 16-bit intermediate can consume another 500 MiB
+        # on the VPS tmpfs. Use disk-backed private scratch for these jobs.
+        disk = kind=='edit' and job['raw'].endswith('.arw') and heic.COMPAT.is_dir()
+        with TemporaryDirectory(prefix='photo-',dir='/var/tmp' if disk else None) as folder:
             error = process(job,Path(folder))
             if error:
                 event['error'] = error

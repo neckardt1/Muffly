@@ -4,9 +4,12 @@ import io
 import json
 import struct
 import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from uuid import uuid4
 
+import heic
 import metrics
 import report
 import worker
@@ -102,3 +105,69 @@ with patch.object(report,'db',return_value=''), patch.object(subprocess,'run') a
         raise AssertionError('expected missing owner/batch to stop')
     except SystemExit:
         journal_reader.assert_not_called()
+
+# Local ARW compatibility is a second decoder attempt under the same claim,
+# never a different format or a generic retry of failed subprocesses.
+def decoder_case(source, failure, expected, *, installed=True, sandboxed=True, fail_again=False):
+    with TemporaryDirectory() as temp:
+        root = Path(temp)
+        cli = root/'compat/usr/bin/darktable-cli'
+        if installed:
+            cli.parent.mkdir(parents=True)
+            cli.touch()
+        output = root/'export.png'
+        box = ['bwrap','--unshare-all'] if sandboxed else []
+        options = ['--icc-type','sRGB','--core','--conf','plugins/imageio/format/png/bpp=16','--disable-opencl']
+        calls = []
+
+        stops = []
+        def command(args, **kwargs):
+            if args[0]=='systemctl':
+                assert kwargs['capture_output'] and args[1:3]==['--user','stop']
+                stops.append(args[-1])
+                return subprocess.CompletedProcess(args,0)
+            calls.append(args)
+            assert kwargs['cwd']==root and kwargs['capture_output'] and kwargs['check']
+            if len(calls)==1:
+                assert args==box+['darktable-cli',source,'edit.xmp',output.name,*options]
+                if failure:
+                    output.write_bytes(b'partial')
+                    raise subprocess.CalledProcessError(1,args,output=failure+b' private')
+            else:
+                assert len(calls)==2 and not output.exists()
+                assert args[0]=='systemd-run' and '--property=MemoryMax=2650M' in args
+                assert args[args.index('--')+1:args.index('--ro-bind')]==box
+                assert args[args.index('--ro-bind')+1:args.index('--ro-bind')+3]==[str(root/'compat'),'/opt/dt']
+                assert args[args.index('/opt/dt/usr/bin/darktable-cli')+1:]==calls[0][len(box)+1:]+['--conf','resourcelevel=small']
+                assert '--property=RuntimeMaxSec=180s' in args and '--property=TimeoutStopSec=2s' in args
+                if fail_again=='timeout':
+                    raise subprocess.TimeoutExpired(args,180)
+                if fail_again:
+                    raise subprocess.CalledProcessError(1,args,stderr=failure+b' private')
+            return subprocess.CompletedProcess(args,0)
+
+        with patch.object(heic,'COMPAT',root/'compat'),patch.object(subprocess,'run',command):
+            try:
+                heic.darktable(root,source,output.name,box,options)
+                assert expected is None
+            except ValueError as error:
+                assert type(error) is expected and 'private' not in str(error)
+        if fail_again:
+            assert len(stops)==1 and '--unit='+stops[0] in calls[-1] and stops[0].endswith('.scope')
+        else:
+            assert not stops
+        return len(calls)
+
+
+unsupported = b'[rawspeed] Unsupported camera model for'
+assert decoder_case('input.arw',unsupported,None)==2
+assert decoder_case('input.arw',b'[rawspeed] unsupported compression 32766',None)==2
+assert decoder_case('input.arw',unsupported,heic.UnsupportedCameraError,fail_again=True)==2
+assert decoder_case('input.arw',unsupported,heic.DarktableError,fail_again='timeout')==2
+assert decoder_case('input.arw',unsupported,heic.UnsupportedCameraError,installed=False)==1
+assert decoder_case('input.arw',unsupported,heic.UnsupportedCameraError,sandboxed=False)==1
+assert decoder_case('input.arw',b'[rawspeed] corrupt',heic.RawDecodeError)==1
+assert decoder_case('input.arw',b'generic error',heic.DarktableError)==1
+assert decoder_case('input.dng',unsupported,heic.UnsupportedCameraError)==1
+for supported in ['input.arw','input.dng','phone.heic','phone.jpg']:
+    assert decoder_case(supported,None,None)==1

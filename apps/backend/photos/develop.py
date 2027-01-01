@@ -8,7 +8,7 @@ import struct
 import subprocess
 from threading import BoundedSemaphore, Lock
 
-from heic import render_heic
+from heic import darktable, render_heic
 from metrics import timed
 
 
@@ -162,9 +162,8 @@ def render(folder, raw, name, settings, full=False):
     # Keep the original full-size JPEG 95 pipeline for pre-HEIC imports.
     size = [] if full else ['--width','1120','--height','1120','--hq','false']
     with timed('darktable_export' if full else 'darktable_proof', render_slot):
-        subprocess.run(sandbox(folder)+['darktable-cli',raw,'edit.xmp',name,*size,'--core',
-            '--disable-opencl','--library',':memory:','--conf','plugins/imageio/format/jpeg/quality=95'],
-            check=True,capture_output=True,timeout=180)
+        darktable(folder,raw,name,sandbox(folder),[*size,'--core','--disable-opencl',
+            '--library',':memory:','--conf','plugins/imageio/format/jpeg/quality=95'])
     image = folder/name
     if not image.is_file() or image.stat().st_size < 256:
         raise ValueError('Invalid export')
