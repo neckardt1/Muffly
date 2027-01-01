@@ -2,6 +2,8 @@
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 import json
+import os
+from hashlib import sha256
 from pathlib import Path
 import shutil
 import subprocess
@@ -121,7 +123,27 @@ def process(job,folder,storage,db):
     try:
         entries = list(frames(job))
         final = job['phase']=='edits'
-        sheets = catalog(folder,entries,storage)
+        # Only an explicitly scoped, pre-authorized trial can collect proofs.
+        # The normal catalog path never scans, stores or expires trial files.
+        epoch = None
+        if (not final and job.get('directed') and
+                os.getenv('MUFFLY_TRIAL_CATALOG') == f"{job['owner']}/{job['batch']}"):
+            try:
+                actor, card = UUID(job['owner']), UUID(job['batch'])
+                epoch = UUID(db(f"""select epoch from photos.evidence_scope
+                    where owner_id='{actor}' and batch_id='{card}' and catalog='{lease}'
+                      and previews is null and expires>clock_timestamp()"""))
+            except (OSError,ValueError,subprocess.SubprocessError):
+                pass
+        hashes = {}
+        numbers = {path:n for n,_,path in entries} if epoch else {}
+
+        def capture(member,path):
+            data = storage(member,path)
+            hashes[str(numbers[path])] = sha256(data).hexdigest()
+            return data
+
+        sheets = catalog(folder,entries,capture if epoch else storage)
         # Stage under the lease so a late process cannot overwrite a newer catalog.
         destination = directory(job['owner'],job['batch'])
         destination.mkdir(parents=True,mode=0o700,exist_ok=True)
@@ -136,6 +158,16 @@ def process(job,folder,storage,db):
             query = f"select photos.finish_batch('{lease}','{json.dumps(picks)}')"
         if db(query)!='t':
             return 'cancelled'
+        if epoch and len(hashes)==len(entries):
+            # The lease can expire or be revoked during rendering. A late or
+            # failed optional write cannot overwrite another grant or undo ready.
+            try:
+                proofs = json.dumps(hashes).encode().hex()
+                db(f"""update photos.evidence_scope set previews=convert_from(decode('{proofs}','hex'),'utf8')::jsonb
+                    where owner_id='{actor}' and batch_id='{card}' and catalog='{lease}' and epoch='{epoch}'
+                      and previews is null and expires>clock_timestamp()""")
+            except (OSError,subprocess.SubprocessError):
+                pass
     except Exception:
         # A lost transaction reply cannot turn a published batch back into a failure.
         db(f"select photos.fail_batch('{lease}')")

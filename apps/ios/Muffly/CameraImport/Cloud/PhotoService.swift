@@ -328,6 +328,28 @@ final class SupabasePhotoService: PhotoService {
         self.wifiOrWired = wifiOrWired
     }
 
+    #if DEBUG
+    func evidence(batch: UUID, answer: PhotoEvidenceTrial.Answer?,
+                  validate: @escaping @MainActor () async throws -> Void) async throws -> PhotoEvidenceTrial.Reply {
+        struct Envelope: Encodable {
+            let p_owner, p_batch: UUID
+            let p_reply: PhotoEvidenceTrial.Answer?
+        }
+        guard !PhotoNetworkPolicy.waitsForWiFi(allowsCellular: allowCellular(), wifiOrWired: wifiOrWired())
+        else { throw URLError(.notConnectedToInternet) }
+        let body = try JSONEncoder().encode(Envelope(p_owner: userID, p_batch: batch, p_reply: answer))
+        guard body.count <= 560000 else { throw PhotoServiceError.invalidResponse }
+        let data = try await send("rest/v1/rpc/photo_evidence_v1", type: "application/json",
+                                  body: body, beforeSend: {
+            try await validate()
+            guard !PhotoNetworkPolicy.waitsForWiFi(allowsCellular: self.allowCellular(), wifiOrWired: self.wifiOrWired())
+            else { throw URLError(.notConnectedToInternet) }
+        })
+        guard data.count <= 16384 else { throw PhotoServiceError.invalidResponse }
+        return try JSONDecoder().decode(PhotoEvidenceTrial.Reply.self,from: data)
+    }
+    #endif
+
     func sendDiagnostics(_ events: [PhotoDiagnostic]) async throws -> [PhotoDiagnostic.Outcome] {
         guard !PhotoNetworkPolicy.waitsForWiFi(allowsCellular: allowCellular(), wifiOrWired: wifiOrWired())
         else { throw URLError(.notConnectedToInternet) }
@@ -640,6 +662,10 @@ final class SupabasePhotoService: PhotoService {
                 throw PhotoServiceError.invalidResponse
             }
             PhotoTrace.current?.http = code
+            #if DEBUG
+            // Re-poll a fresh page on the next handoff after an auth failure.
+            if code == 401 && path == "rest/v1/rpc/photo_evidence_v1" { throw PhotoServiceError.http(401) }
+            #endif
             if code == 401 && !refresh { continue }
             if code == 400, let error = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                error["error"] as? String == "Duplicate" || error["statusCode"] as? String == "409" {

@@ -167,6 +167,9 @@ final class CameraImport {
     var savePolicy: (() -> PhotoSavePolicy)?
     var takeFocusNote: (() -> String?)?
     var restoreFocusNote: (() -> Void)?
+    #if DEBUG
+    var evidenceTrial: PhotoEvidenceTrial?
+    #endif
     private let processor = PhotoProcessor()
     private let service: PhotoService
     private let destination: (any PhotoDestination)?
@@ -247,6 +250,9 @@ final class CameraImport {
             }
         }
         defer {
+            #if DEBUG
+            evidenceTrial?.stop()
+            #endif
             self.source?.disconnect()
             self.source = nil
             if state.rawUploadsInFlight != 0 || state.rawUploadsQueued != 0 ||
@@ -1118,11 +1124,26 @@ final class CameraImport {
             }
             if let batch = job.batch, let waiting = status.waiting,
                status.stage == .selecting || status.stage == .developing {
+                #if DEBUG
+                if waiting == "previews_ready", status.stage == .selecting, status.directed == true,
+                   let trial = evidenceTrial, let client = service as? SupabasePhotoService {
+                    trial.start(client: client, batch: batch, history: history, processor: processor) { [weak self] in
+                        guard let self else { return false }
+                        return state.rawUploadsInFlight == 0 && state.previewBurstsInFlight == 0 &&
+                            state.editDownloadsInFlight == 0 && pendingOriginals.isEmpty
+                    }
+                }
+                #endif
                 handoffs[batch] = .now.advanced(by: pollInterval * 10)
                 announce(.queued, detail: waiting == "edits_ready" ? "Waiting for Dot’s final picks" : "Waiting for Dot’s shortlist")
                 return .submitted
             }
-            if let batch = job.batch { handoffs[batch] = nil }
+            if let batch = job.batch {
+                #if DEBUG
+                evidenceTrial?.stop(batch: batch)
+                #endif
+                handoffs[batch] = nil
+            }
             let index = status.pick
             let picked = index.flatMap { job.shots.indices.contains($0) ? job.shots[$0] : nil }
             var wait = true
