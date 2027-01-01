@@ -4,7 +4,7 @@ import SwiftUI
 /// (photos.pipeline for Photos) and a new revision when the comparison changes.
 /// The content owns its sample state and reports the current screen with .labScreen(...).
 struct LabExperiment {
-    static let catalog: [Self] = []
+    static let catalog: [Self] = [.photoPipeline]
 
     struct Variant: Identifiable {
         let id: String
@@ -51,15 +51,30 @@ struct LabStage: View {
     @State private var screens = [GalleryVariant: LabScreen]()
 
     var body: some View {
-        ZStack {
-            ForEach(decision.variants) { variant in
-                let active = selected == variant
-                if active || visited.contains(variant) {
-                    content(variant)
-                        .onPreferenceChange(LabScreenKey.self) { screens[variant] = $0 }
-                        .opacity(active ? 1 : 0)
-                        .allowsHitTesting(active)
-                        .accessibilityHidden(!active)
+        Group {
+            if case .experiment = decision {
+                // Keep local trial state without leaving the other runs' controls in the accessibility tree.
+                TabView(selection: .constant(selected)) {
+                    ForEach(decision.variants) { variant in
+                        content(variant)
+                            .onPreferenceChange(LabScreenKey.self) { screens[variant] = $0 }
+                            .tag(variant)
+                            .toolbar(.hidden, for: .tabBar)
+                    }
+                }
+                .tabViewStyle(.tabBarOnly)
+            } else {
+                ZStack {
+                    ForEach(decision.variants) { variant in
+                        let active = selected == variant
+                        if active || visited.contains(variant) {
+                            content(variant)
+                                .onPreferenceChange(LabScreenKey.self) { screens[variant] = $0 }
+                                .opacity(active ? 1 : 0)
+                                .allowsHitTesting(active)
+                                .accessibilityHidden(!active)
+                        }
+                    }
                 }
             }
         }
