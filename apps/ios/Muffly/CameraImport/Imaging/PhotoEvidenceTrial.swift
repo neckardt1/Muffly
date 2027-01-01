@@ -81,22 +81,50 @@ final class PhotoEvidenceTrial {
     struct Reply: Decodable { let page: Page?; let accepted: Bool? }
 
     private let authorized: (UUID,UUID) -> Bool
-    private let inspector = BurstInspector()
+    private var inspector = BurstInspector()
+    private let grant: SupabasePhotoService.EvidenceGrant
+    private var expiry: Task<Void,Never>?
+    private(set) var retired = false
     var cacheHits: Int { get async { await inspector.previewHits } }
     private var busy = false
     private var deadline: ContinuousClock.Instant?
     private var idle: () -> Bool = { true }
     static let pageLimit: Int64 = 256 * 1024 * 1024
     private var work: Task<Void, Never>?
-    private var activeBatch: UUID?
 
-    init(authorized: @escaping (UUID,UUID) -> Bool) { self.authorized = authorized }
+    init(grant: SupabasePhotoService.EvidenceGrant, authorized: @escaping (UUID,UUID) -> Bool) {
+        self.grant = grant
+        self.authorized = authorized
+        expiry = Task { [weak self, until = grant.until] in
+            do { try await Task.sleep(until: until, clock: .continuous) } catch { return }
+            self?.retire()
+        }
+    }
+
+    deinit { expiry?.cancel() }
+
+    // Disconnect the old actor synchronously. A suspended decode can finish
+    // privately but cannot repopulate the current cache or send a reply.
+    func retire() {
+        retired = true
+        expiry?.cancel()
+        work?.cancel()
+        inspector = BurstInspector()
+    }
+
+    func revoke(client: SupabasePhotoService) async throws {
+        retire()
+        guard client.userID == grant.owner else { throw CancellationError() }
+        try await client.withdrawEvidence(batch: grant.batch)
+    }
 
     private func check(_ owner: UUID, _ batch: UUID, detail: Bool) throws {
         try Task.checkCancellation()
         let info = ProcessInfo.processInfo
+        guard !retired, grant.owner == owner, grant.batch == batch, grant.until > .now,
+              authorized(owner,batch) else { retire(); throw CancellationError() }
         guard idle(), deadline.map({ .now < $0 }) ?? true,
-              authorized(owner,batch), UIApplication.shared.applicationState == .active,
+              UIApplication.shared.applicationState == .active,
               !info.isLowPowerModeEnabled,
               [.nominal, .fair].contains(info.thermalState),
               os_proc_available_memory() > (detail ? 900 : 128) * 1024 * 1024
@@ -107,30 +135,38 @@ final class PhotoEvidenceTrial {
     // the existing poller. At most one foreground page per import at a time.
     func start(client: SupabasePhotoService, batch: UUID, history: ImportHistory,
                processor: PhotoProcessor, idle: @escaping () -> Bool) {
-        guard work == nil, idle() else { return }
+        guard !retired, batch == grant.batch, work == nil, idle() else { return }
         self.idle = idle
-        activeBatch = batch
         work = Task(priority: .utility) { [weak self] in
             guard let self else { return }
-            defer { work = nil; activeBatch = nil; self.idle = { true } }
+            defer { work = nil; self.idle = { true } }
             try? await respond(client: client, batch: batch, history: history,
                                processor: processor, measured: client.usage.confirmed)
         }
     }
 
     func stop(batch: UUID? = nil) {
-        if batch == nil || batch == activeBatch { work?.cancel() }
+        if batch == nil || batch == grant.batch {
+            work?.cancel()
+            inspector = BurstInspector()
+        }
     }
 
     /// The existing preview handoff can continue irrespective of trial support.
     func respond(client: SupabasePhotoService, batch: UUID, history: ImportHistory,
                  processor: PhotoProcessor, measured: ConfirmedUploads) async throws {
         let owner = client.userID
-        guard !busy, owner == history.owner else { return }
+        guard owner == history.owner else { retire(); throw CancellationError() }
+        guard !busy else { return }
         busy = true
-        defer { busy = false; deadline = nil }
+        var completed = false
+        defer {
+            busy = false
+            deadline = nil
+            if !completed { inspector = BurstInspector() }
+        }
         try check(owner,batch,detail: false)
-        let reply = try await client.evidence(batch: batch, answer: nil) {
+        let reply = try await client.evidence(batch: batch, epoch: grant.epoch, answer: nil) {
             try self.check(owner,batch,detail: false)
         }
         guard let page = reply.page, page.valid(for: batch),
@@ -188,7 +224,7 @@ final class PhotoEvidenceTrial {
             identities = [:]
         }
         let checked = bindings, stamps = identities
-        let result = try await client.evidence(batch: batch, answer: Answer(page: page, items: items)) {
+        let result = try await client.evidence(batch: batch, epoch: grant.epoch, answer: Answer(page: page, items: items)) {
             try self.check(owner,batch,detail: !page.overview)
             let latest = try await history.cameraInventory(batch)
             guard latest.owner == owner && latest.batch == batch else { throw CancellationError() }
@@ -205,6 +241,8 @@ final class PhotoEvidenceTrial {
             try self.check(owner,batch,detail: !page.overview)
         }
         guard result.accepted == true else { throw PhotoServiceError.invalidResponse }
+        try check(owner,batch,detail: false)
+        completed = true
     }
 }
 

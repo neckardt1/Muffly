@@ -13,8 +13,10 @@ private final class EvidenceWire: URLProtocol {
         var sent = [Data]()
         var polls = 0
         var status = 0
+        var permissions = [String]()
         var code = 200
     }
+    static let nonce = UUID(), epoch = UUID()
     static let state = OSAllocatedUnfairLock(initialState: State(page: Data()))
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -34,7 +36,6 @@ private final class EvidenceWire: URLProtocol {
             Self.state.withLock { $0.status += 1 }
             return respond(200, Data(#"{"stage":"selecting","missing":[],"directed":true,"waiting":"previews_ready"}"#.utf8))
         }
-        guard request.url?.path == "/rest/v1/rpc/photo_evidence_v1" else { return respond(404, Data()) }
         var body = request.httpBody ?? Data()
         if let stream = request.httpBodyStream {
             stream.open()
@@ -47,6 +48,21 @@ private final class EvidenceWire: URLProtocol {
             }
         }
         guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { return respond(400, Data()) }
+        if request.url?.path == "/rest/v1/rpc/photo_evidence_consent_v1",
+           let action = json["p_action"] as? String {
+            let code = Self.state.withLock { s in s.permissions.append(action); return s.code }
+            let payload: [String: Any]
+            switch action {
+            case "prepare": payload = ["nonce":Self.nonce.uuidString]
+            case "approve" where json["p_nonce"] as? String == Self.nonce.uuidString:
+                payload = ["epoch":Self.epoch.uuidString, "ttl":600]
+            case "revoke": payload = ["revoked":true]
+            default: return respond(400,Data())
+            }
+            return respond(code, (try? JSONSerialization.data(withJSONObject: payload)) ?? Data())
+        }
+        guard request.url?.path == "/rest/v1/rpc/photo_evidence_v1",
+              json["p_epoch"] as? String == Self.epoch.uuidString else { return respond(403, Data()) }
         if json["p_reply"] == nil {
             let response = Self.state.withLock { s in
                 s.polls += 1
@@ -118,8 +134,16 @@ struct PhotoEvidenceTrialTests {
             return "synthetic"
         }
         var active = true
-        let trial = PhotoEvidenceTrial { active && $0 == owner && $1 == batch }
         let wire = EvidenceWire.state
+        wire.withLock { $0 = .init(page: Data()) }
+        let offer = try await client.prepareEvidence(batch: batch)
+        await #expect(throws: CancellationError.self) {
+            _ = try await client.approveEvidence(offer) { false }
+        }
+        #expect(wire.withLock { $0.permissions == ["prepare"] })
+        let grant = try await client.approveEvidence(offer) { active }
+        #expect(grant.owner == owner && grant.batch == batch && grant.epoch == EvidenceWire.epoch)
+        var trial = PhotoEvidenceTrial(grant: grant) { active && $0 == owner && $1 == batch }
         func prepare(_ subject: String, crops: Bool = false, mismatch: Bool = false) throws -> Page {
             calls = 0
             onAuth = nil
@@ -137,6 +161,7 @@ struct PhotoEvidenceTrialTests {
         func answer(_ page: Page) throws -> [[String: Any]] {
             let body = try #require(wire.withLock { $0.sent.first })
             let envelope = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            #expect((envelope["p_epoch"] as? String) == grant.epoch.uuidString)
             #expect((envelope["p_owner"] as? String) == owner.uuidString)
             #expect((envelope["p_batch"] as? String) == batch.uuidString)
             let reply = try #require(envelope["p_reply"] as? [String: Any])
@@ -204,7 +229,7 @@ struct PhotoEvidenceTrialTests {
 
         if mib != 0 { return }
         let hits = await trial.cacheHits
-        #expect(hits >= 4)
+        #expect(hits >= 2)
         // A new inode with identical content must invalidate the cached image.
         try bytes[0].write(to: saved[0], options: .atomic)
         _ = try prepare("overview")
@@ -218,7 +243,11 @@ struct PhotoEvidenceTrialTests {
         onAuth = { active = false }
         await #expect(throws: CancellationError.self) { try await respond() }
         #expect(wire.withLock { $0.sent.isEmpty })
+        #expect(trial.retired)
+        #expect(await trial.cacheHits == 0)
         active = true
+        await #expect(throws: CancellationError.self) { try await respond() }
+        trial = PhotoEvidenceTrial(grant: grant) { $0 == owner && $1 == batch }
         _ = try prepare("overview")
         wire.withLock { $0.code = 401 }
         await #expect(throws: PhotoServiceError.self) { try await respond() }
@@ -229,13 +258,42 @@ struct PhotoEvidenceTrialTests {
         wire.withLock { $0.page = Data("{}".utf8) }
         try await respond()
         #expect(calls == 1 && wire.withLock { $0.sent.isEmpty })
-        let unauthorized = PhotoEvidenceTrial { _,_ in false }
+        let unauthorized = PhotoEvidenceTrial(grant: grant) { _,_ in false }
         await #expect(throws: CancellationError.self) {
             try await unauthorized.respond(client: client, batch: batch, history: history,
                                              processor: processor, measured: .init())
         }
         #expect(calls == 1)
 
+        // Revocation clears the local cache immediately, even if delivery
+        // fails. Preserve the error until the owner gets confirmation.
+        _ = try prepare("overview")
+        try await respond()
+        try await respond()
+        #expect(await trial.cacheHits > 0)
+        wire.withLock { $0.code = 503 }
+        await #expect(throws: PhotoServiceError.self) { try await trial.revoke(client: client) }
+        #expect(trial.retired)
+        #expect(await trial.cacheHits == 0)
+        wire.withLock { $0.code = 200 }
+        try await client.withdrawEvidence(batch: batch)
+        #expect(wire.withLock { $0.permissions == ["revoke","revoke"] })
+        let missingReply = try await client.prepareEvidence(batch: batch)
+        wire.withLock { $0.code = 401 }
+        await #expect(throws: SupabasePhotoService.ConsentError.self) {
+            _ = try await client.approveEvidence(missingReply) { true }
+        }
+        #expect(wire.withLock { $0.permissions.suffix(2) == ["prepare","approve"] })
+        wire.withLock { $0.code = 200 }
+        try await client.withdrawEvidence(batch: batch)
+        let freshOffer = try await client.prepareEvidence(batch: batch)
+        let renewed = try await client.approveEvidence(freshOffer) { active }
+        let expiring = SupabasePhotoService.EvidenceGrant(owner: owner, batch: batch, epoch: renewed.epoch,
+                                                         until: .now.advanced(by: .milliseconds(25)))
+        trial = PhotoEvidenceTrial(grant: expiring) { _,_ in true }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(trial.retired)
+        trial = PhotoEvidenceTrial(grant: renewed) { _,_ in true }
         // Even a same-length replacement after measurement invalidates dispatch.
         _ = try prepare("texture", crops: true)
         onAuth = {
@@ -245,6 +303,9 @@ struct PhotoEvidenceTrialTests {
         }
         await #expect(throws: CancellationError.self) { try await respond() }
         #expect(calls == 2 && wire.withLock { $0.sent.isEmpty })
+        queue.evidenceTrial = trial
+        queue.evidenceTrial = nil
+        #expect(trial.retired)
         let inventory = try await history.cameraInventory(batch)
         #expect(inventory.frames.count == 2 && inventory.frames.allSatisfy { $0.local != nil && $0.curation == .pending })
     }

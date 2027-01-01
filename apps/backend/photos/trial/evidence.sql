@@ -1,8 +1,8 @@
 -- Review artifact. Apply only to the synthetic database, never via migrations.
--- Review only. No production grant issuer. The synthetic test alone provisions
--- a short-lived capability for one privately approved preview lease.
+-- The authenticated consent exchange below is exercised only on synthetic sessions.
 create table photos.evidence_scope (
-  owner_id uuid, batch_id uuid, catalog uuid not null, epoch uuid not null default gen_random_uuid(),
+  owner_id uuid, batch_id uuid, catalog uuid, epoch uuid not null default gen_random_uuid(),
+  approved boolean not null default false,
   expires timestamptz not null default clock_timestamp()+interval '10 minutes',
   previews jsonb,
   primary key(owner_id,batch_id),
@@ -11,6 +11,53 @@ create table photos.evidence_scope (
 );
 alter table photos.evidence_scope enable row level security;
 revoke all on photos.evidence_scope from public,anon,authenticated,service_role;
+
+-- Preparing a nonce cannot authorize media. An explicit approval consumes
+-- that pending nonce, before the catalog worker has claimed this batch.
+create function public.photo_evidence_consent_v1(p_owner uuid,p_batch uuid,p_action text,p_nonce uuid default null)
+returns jsonb language plpgsql security definer set search_path='' as $$
+declare actor uuid:=neckardt_mcp.browser_owner(); b photos.batches; token uuid;
+begin
+  if actor is null or actor is distinct from p_owner then raise exception 'Invalid owner' using errcode='42501'; end if;
+  select * into b from photos.batches where owner_id=actor and id=p_batch for update;
+  if not found or not b.directed then raise exception 'Batch unavailable'; end if;
+  if p_action='revoke' then
+    -- Idempotent even when a prior reply was lost. Cascades to all proofs and pages.
+    delete from photos.evidence_scope where owner_id=actor and batch_id=p_batch;
+    return '{"revoked":true}';
+  end if;
+  if b.phase<>'previews' or b.ticket is not null or b.waiting is not null then
+    raise exception 'Grant window closed';
+  end if;
+  if p_action='prepare' and p_nonce is null then
+    delete from photos.evidence_scope where owner_id=actor and batch_id=p_batch
+      and (not approved or expires<=clock_timestamp());
+    insert into photos.evidence_scope(owner_id,batch_id,expires)
+      values(actor,p_batch,clock_timestamp()+interval '2 minutes')
+      on conflict do nothing returning epoch into token;
+    if token is not null then return jsonb_build_object('nonce',token); end if;
+  elsif p_action='approve' and p_nonce is not null then
+    update photos.evidence_scope set epoch=gen_random_uuid(),approved=true,expires=clock_timestamp()+interval '10 minutes'
+      where owner_id=actor and batch_id=p_batch and epoch=p_nonce and not approved and expires>clock_timestamp()
+      returning epoch into token;
+    if token is not null then return jsonb_build_object('epoch',token,'ttl',600); end if;
+  end if;
+  raise exception 'Stale or invalid consent';
+end $$;
+
+-- Private catalog worker. Bind only the current unexpired lease, once.
+create function photos.bind_evidence(actor uuid,card uuid,revision uuid)
+returns uuid language plpgsql set search_path='' as $$
+declare token uuid;
+begin
+  perform 1 from photos.batches where owner_id=actor and id=card and directed and phase='previews'
+    and waiting is null and ticket=revision and until_at>clock_timestamp() for update;
+  if not found then return null; end if;
+  update photos.evidence_scope set catalog=revision where owner_id=actor and batch_id=card
+    and approved and expires>clock_timestamp() and previews is null and (catalog is null or catalog=revision)
+    returning epoch into token;
+  return token;
+end $$;
 
 -- One bounded page per batch. No claims, selections, receipts or storage grants.
 create table photos.evidence_page (
@@ -68,7 +115,7 @@ begin
     and phase='previews' and waiting='previews_ready' and preview_set=revision for update;
   if not found then raise exception 'Catalog unavailable'; end if;
   select * into permit from photos.evidence_scope where owner_id=actor and batch_id=card and catalog=revision
-    and expires>clock_timestamp() and previews is not null for share;
+    and approved and expires>clock_timestamp() and previews is not null for share;
   if not found then raise exception 'Inactive grant'; end if;
   if include_crops is null or (include_crops and subject='overview') then raise exception 'Invalid crop request'; end if;
   page := jsonb_build_object('version',1,'crops',include_crops,'batch',card,'catalog',revision,'request',gen_random_uuid(),
@@ -84,7 +131,7 @@ returns photos.evidence_page language plpgsql set search_path='' as $$
 declare p photos.evidence_page; permit photos.evidence_scope;
 begin
   select * into permit from photos.evidence_scope where owner_id=actor and batch_id=card
-    and expires>clock_timestamp() and previews is not null for share;
+    and approved and expires>clock_timestamp() and previews is not null for share;
   if not found then return null; end if;
   select e.* into p from photos.evidence_page e join photos.batches b
     on (b.owner_id,b.id,b.preview_set)=(e.owner_id,e.batch_id,e.catalog)
@@ -96,7 +143,7 @@ begin
   return p;
 end $$;
 
-create function public.photo_evidence_v1(p_owner uuid,p_batch uuid,p_reply jsonb default null)
+create function public.photo_evidence_v1(p_owner uuid,p_batch uuid,p_reply jsonb default null,p_epoch uuid default null)
 returns jsonb language plpgsql security definer set search_path='' as $$
 declare actor uuid:=neckardt_mcp.browser_owner(); p photos.evidence_page;
   item jsonb; target jsonb; n int:=0; patch bytea; key text; detail boolean; crops boolean; dims jsonb;
@@ -106,6 +153,9 @@ begin
   -- lease or waiting on a phone in the transaction.
   perform 1 from photos.batches where owner_id=actor and id=p_batch for update;
   p := photos.current_evidence(actor,p_batch);
+  if p.page is not null and p.epoch is distinct from p_epoch then
+    raise exception 'Stale evidence grant' using errcode='42501';
+  end if;
   if p_reply is null then
     if p.page is null or p.answer is not null then return '{}'; end if;
     return jsonb_build_object('page',p.page);
@@ -197,5 +247,8 @@ create trigger clear_evidence after update of waiting,preview_set on photos.batc
 revoke all on function photos.evidence_targets(uuid,uuid,text,jsonb,jsonb),
   photos.revoke_evidence(uuid,uuid,uuid),photos.expire_evidence(),
   photos.ask_evidence(uuid,uuid,uuid,text,jsonb,boolean),photos.current_evidence(uuid,uuid),
-  photos.clear_evidence(),public.photo_evidence_v1(uuid,uuid,jsonb) from public,anon,authenticated,service_role;
-grant execute on function public.photo_evidence_v1(uuid,uuid,jsonb) to authenticated;
+  photos.clear_evidence(),photos.bind_evidence(uuid,uuid,uuid),
+  public.photo_evidence_consent_v1(uuid,uuid,text,uuid),public.photo_evidence_v1(uuid,uuid,jsonb,uuid)
+  from public,anon,authenticated,service_role;
+grant execute on function public.photo_evidence_consent_v1(uuid,uuid,text,uuid),
+  public.photo_evidence_v1(uuid,uuid,jsonb,uuid) to authenticated;

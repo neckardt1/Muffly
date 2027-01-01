@@ -168,7 +168,9 @@ final class CameraImport {
     var takeFocusNote: (() -> String?)?
     var restoreFocusNote: (() -> Void)?
     #if DEBUG
-    var evidenceTrial: PhotoEvidenceTrial?
+    var evidenceTrial: PhotoEvidenceTrial? {
+        didSet { if oldValue !== evidenceTrial { oldValue?.retire() } }
+    }
     #endif
     private let processor = PhotoProcessor()
     private let service: PhotoService
