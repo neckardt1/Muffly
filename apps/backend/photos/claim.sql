@@ -23,6 +23,8 @@ with next as (
    stage=case stage when 'previews' then 'selecting' when 'need_raw' then 'developing' else stage end
  from next n where n.owner_id=j.owner_id and n.id=j.id
  returning j.ticket,j.stage,n.retry,j.owner_id owner,j.batch_id batch,j.frame,j.part,j.raw_manifest,
+           -- Optional retained-import contract. Older schemas have no custody column.
+           to_jsonb(j)->'custody' as custody,to_jsonb(j)->>'result_sha256' as result_sha256,
            (select extract(epoch from b.created) from photos.batches b where b.owner_id=j.owner_id
              and b.id=j.batch_id and b.directed and b.phase='edits' and b.waiting is null) directed_since,
            case when j.direction is not null and j.stage='developing' then exists (

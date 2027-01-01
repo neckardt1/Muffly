@@ -49,6 +49,7 @@ def storage(job, path, method='GET', data=None):
 
 
 class RawIntegrityError(ValueError): pass
+class ResultIntegrityError(ValueError): pass
 
 
 def assemble_raw(job, target):
@@ -117,7 +118,10 @@ def process(job, folder):
             dest = job['result']
             result = folder/('result'+Path(dest).suffix)
             objects = paths()
-            if dest not in objects:
+            custody = job.get('custody')
+            # A recovered, already-published result still needs a verified
+            # source before it can acquire a retained-import receipt.
+            if dest not in objects or custody:
                 raw = Path(job['raw']).name
                 camera_raw = Path(raw).suffix in ('.arw','.dng')
                 progress('Reading RAW' if camera_raw else 'Reading full-size still')
@@ -128,8 +132,20 @@ def process(job, folder):
                     with timed('raw_download') as event:
                         event['bytes'] = assemble_raw(job, folder/raw)
                 else:
-                    export = renderer.for_job(job) if renderer and not legacy else None
+                    export = renderer.for_job(job) if renderer and not legacy and not custody else None
                     download_file(job['raw'], folder/raw, 'raw_download' if camera_raw else 'still_download')
+                if custody:
+                    if job.get('raw_manifest'):
+                        if any(job['raw_manifest'][key] != custody[key] for key in ('bytes','sha256')):
+                            raise RawIntegrityError
+                    elif ((folder/raw).stat().st_size != custody['bytes'] or
+                          sha256((folder/raw).read_bytes()).hexdigest() != custody['sha256']):
+                        raise RawIntegrityError
+                    if dest in objects:
+                        download_file(dest, result, 'result_recovery')
+                        if sha256(result.read_bytes()).hexdigest() != job.get('result_sha256'):
+                            raise ResultIntegrityError
+            if dest not in objects:
                 if legacy:
                     image = develop(folder,raw,progress,job.get('direction'),legacy_jpeg=True)
                 elif job.get('direction') is None:
@@ -140,12 +156,18 @@ def process(job, folder):
                     raise ValueError('Unexpected photo format')
                 progress('Uploading finished photo')
                 with timed('result_upload', bytes=image.stat().st_size):
-                    storage(job,dest,'POST',image.read_bytes())
+                    payload = image.read_bytes()
+                    # Bind the bytes before publication. A lost POST response
+                    # must never give an unknown object a new trusted digest.
+                    if custody:
+                        update(f"result_sha256='{sha256(payload).hexdigest()}'")
+                    storage(job,dest,'POST',payload)
+                    del payload
             if job.get('batch_edit'):
                 if job.get('direction') is not None and job['review'] not in objects:
                     # Stripped, bounded alternative for a web review. Never send the
                     # full-resolution original, EXIF or temporary credentials to a screen.
-                    if dest in objects:
+                    if not result.exists():
                         download_file(dest, result, 'result_recovery')
                     progress('Preparing review JPEG')
                     subprocess.run(sandbox(folder)+['convert','-define','jpeg:size=1440x1440',
@@ -178,8 +200,13 @@ def process(job, folder):
     except Exception as error:
         if job['stage'] in ('selecting','developing'):
             try:
-                if isinstance(error, RawIntegrityError):
-                    update("stage='failed',detail='RAW verification failed. Retry cannot replace damaged parts. Verify the original on the card before Skip, then use Reprocess photos.'",True)
+                if isinstance(error, ResultIntegrityError):
+                    update("stage='failed',detail='Edit verification failed. Original held for recovery.'",True)
+                elif isinstance(error, RawIntegrityError):
+                    if job.get('custody'):
+                        update("stage='failed',detail='RAW verification failed. Keep the card and reprocess the original.'",True)
+                    else:
+                        update("stage='failed',detail='RAW verification failed. Retry cannot replace damaged parts. Verify the original on the card before Skip, then use Reprocess photos.'",True)
                 else:
                     update("stage='failed',detail='Photo processing failed. Retry or cancel.'",True)
             except InterruptedError:

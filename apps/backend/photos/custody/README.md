@@ -1,0 +1,48 @@
+# Retained camera imports · server rehearsal
+
+This contract is inactive. The SQL lives outside the migration directory and there is no live caller, history backfill, expiry or deletion path. The worker accepts both the current schema and the additional fields. This directory does not change the behavior of the installed iOS client. Its owner lock is still local and its review still downloads full edits.
+
+## What survives
+
+Registration records fingerprints and import occurrences. A server fingerprint cannot restore an unuploaded file. Keep the card and the local RAWs. A phone that vanishes before registration leaves no server evidence. Legacy imports are never inferred from file names, times or old job IDs.
+
+| Event | Durable state | Next safe action |
+| --- | --- | --- |
+| Register before uploading | Owner, batch, parent and slot, ordered frame, format, length and SHA-256 | Upload previews. Recover a missing local original from the card. |
+| Dot requests a broad set of candidates | Selected children have a RAW upload path. Every omitted original remains undecided. | Send requested RAWs. Optional local evidence has its own grant and expiry. |
+| Worker publishes or revises | Verify the original, checkpoint the result hash before uploading, clear the current hash on a new edition | Use the bounded review JPEG or original preview. Keep earlier editions. |
+| Owner locks the entire reviewed import | One immutable revision and explicit Save or Reject per occurrence | Fetch only the locked saves. Reject leaves the source and any result in place. |
+| Start a write | One active attempt for the locked occurrence | Only a fresh response with `dispatch=true` permits a single PhotoKit call. |
+| Confirmed failure | Failed attempt is retained | Retry deliberately with a fresh attempt ID. |
+| Interrupted write or lost start response | Writing or uncertain, with no positive receipt | Reconcile on the originating phone. Never repeat a write by timeout. |
+| Successful PhotoKit callback | Checkpoint locally, then send one durable receipt ID for that attempt | Replay a missing network acknowledgement with the identical ID. |
+| Reinstall or reconnect | Current authenticated owner can enumerate every registered occurrence and receipt | Recover by size and full digest. Preserve conflicting, missing and uncertain items. |
+
+## Client contract
+
+Use a signed-in browser or native owner session. Pass the expected `p_owner` on every call, bind all local state to that owner and discard late callbacks after an account change. UUIDs inside JSON use canonical lowercase strings. RPCs use the existing private Photos bucket and existing directed upload and curation flow.
+
+1. `photo_begin_retained_v1(p_owner,p_batch,p_parts,p_focus_note?)` atomically registers an entire new camera batch with auto-save off. Each ordered part contains a client-generated `job` UUID and 1–20 `frames`. Each frame contains only `format` (`arw` or `dng`), `bytes` and lowercase hex `sha256`. Up to 10,000 originals, 128 MiB each. An exact replay returns the same batch. No file names, paths, real asset IDs or EXIF belong in the ledger. Start a new batch and new parent IDs for intentional reprocessing.
+2. `photo_history_v1(p_owner,p_sha256?,p_after?)` enumerates up to 50 batches after a UUID cursor, optionally filtered by 1–256 hashes. Read all pages. Repeat from the start after concurrent imports. Request `photo_retained_v1(p_owner,p_batch)` for the current manifest, stages, decisions, output hashes, attempt states and receipts. Match each occurrence separately, including repeated bytes. Treat unknown history as unresolved. An omission or agent stage of `rejected` does not imply an owner rejection.
+3. `source` reports `card_only` for unrequested originals, `upload` while a requested original is pending, `stored` when all expected object lengths exist, or `recovery` on a discrepancy. Restore an uploaded original using `raw`. When `parts` is present, append `.part0`, `.part1`, etc. Verify each part and the full digest locally before use. A stored length cannot establish byte integrity. A damaged immutable upload needs separate recovery. Do not overwrite it.
+4. Wait for a non-null final `revision`. Show the original `preview` for every frame and the bounded `review` for each saveable edit. `photo_lock_v1(p_owner,p_batch,p_revision,p_decisions)` requires one object per frame in order. Echo exactly `parent, slot, bytes, sha256, edit, edition, result_sha256` including nulls, plus an explicit `decision` of `save` or `reject`. Part and slot are zero-based. Frame is one-based. The response is the immutable lock UUID. A changed plan or stale catalog fails. A new re-edit requires a new review before lock. The owner may leave the entire batch pending.
+5. Only after lock, fetch each approved `result`. Verify its SHA-256 and revalidate the retained RAW and exact owner locally. Persist a new attempt UUID before calling `photo_export_v1(p_owner,p_batch,p_lock,p_frame,p_identity,p_attempt,p_action,p_receipt?)`. Identity is the seven echoed fields without the decision. Use `start`, then dispatch at most once from an immutable verified snapshot. Keep the local pre-write checkpoint and callback outbox across launch. Send `saved` only after the actual PhotoKit success callback and a durable local receipt UUID, unique per owner. Send `failed` only on definitive failure. Use `uncertain` for ambiguous delivery. An uncertain attempt can only advance with recovered callback proof. Manual verification cannot create a success receipt.
+
+The server trusts the signed-in client's callback record. Apple does not attest the write to this server. An interrupted attempt with no surviving proof remains on hold. Network failures, permission denial and an unavailable service must preserve every pending local original. No fallback to legacy delivery is safe for registered imports.
+
+## Boundaries
+
+- The server denies legacy choice, cancellation and delivery acknowledgements for protected jobs. Existing status RPCs may still name a path. Storage enforces download access. A protected terminal job has a null ticket and a nonexpiring hold so even older cleanup workers cannot claim it. A restrictive delete policy independently blocks cleanup with a worker ticket. The existing worker checks the selected RAW and any recovered result bytes, with local rendering for protected jobs.
+- `registered_complete` is a per-owner, per-digest prerequisite across all registered occurrences. Every occurrence must be explicitly rejected or have a saved receipt. Conflicting lengths or missing retained media block it. Another import may change it. It excludes unknown, offline and legacy history, and cannot authorize cleanup. `can_delete` always returns false. There is no card write, sweep, background discard or release RPC.
+- Retaining sources, all editions and receipts consumes storage. Before activation, review capacity, owner disclosure of persistent hashes and compatibility with legacy review surfaces. Rehearse real Auth, Storage, PostgREST and the native callback outbox together using authorized canaries. A reviewed fail-closed client rollout must precede any live registration. Keep the hold and read gate in place when disabling new registrations.
+
+## Reproduce locally
+
+From the repository root with dependencies installed, run
+
+```sh
+node --test apps/backend/tests/photo-custody.test.mjs
+python3 -B apps/backend/tests/photo-custody-postgres.py /path/to/postgresql/bin
+```
+
+The first test uses PGlite with every committed migration and the optional evidence trial. The second creates a temporary socket-only PostgreSQL cluster with synthetic auth and Storage rows. It runs actual worker claims and processing with fixture bytes and a stub decoder, forces competing sessions to wait on row locks, then crashes and restarts only its own test cluster. Neither test needs hosted credentials, phone media or a paid renderer.
