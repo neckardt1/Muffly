@@ -87,8 +87,9 @@ final class PhotoDetailAccess {
         trial = nil
     }
 
-    func allow() async {
+    func allow(fresh: @escaping @MainActor () -> Bool) async {
         guard phase == .available, current(), UIApplication.shared.applicationState == .active else { return }
+        guard fresh() else { windowClosed(); return }
         phase = .requesting
         guard let client else { phase = .allowed; return }
         do {
@@ -101,18 +102,19 @@ final class PhotoDetailAccess {
                 return
             }
             let pending = try await client.prepareEvidence(batch: batch)
-            guard phase == .requesting, current() else { return }
+            guard phase == .requesting, current(), fresh() else { windowClosed(); return }
             // No approval may leave this process without its withdrawal identity on disk.
             try journal.remember(pending)
             offer = pending
             let grant = try await client.approveEvidence(pending) { [weak self] in
                 guard let self else { return false }
-                return phase == .requesting && current() && UIApplication.shared.applicationState == .active
+                return phase == .requesting && current() && fresh() && UIApplication.shared.applicationState == .active
             }
             guard phase == .requesting, current(), let pipeline else {
                 if phase == .requesting { phase = .retryStop }
                 return
             }
+            guard fresh() else { finishImport(); return }
             let inspector = PhotoEvidenceTrial(grant: grant) { [weak self] owner, batch in
                 guard let self else { return false }
                 return phase == .allowed && current() && client.userID == owner && self.batch == batch
@@ -124,6 +126,7 @@ final class PhotoDetailAccess {
             trial = inspector
             pipeline.evidenceTrial = inspector
         } catch {
+            if phase == .requesting, offer != nil, !fresh() { finishImport(); return }
             if phase == .requesting { phase = offer == nil ? .closed : .retryStop }
         }
     }
