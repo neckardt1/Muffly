@@ -12,6 +12,22 @@ create table photos.evidence_scope (
 alter table photos.evidence_scope enable row level security;
 revoke all on photos.evidence_scope from public,anon,authenticated,service_role;
 
+-- The Data API may allow clock skew after a signed JWT expires. Use the
+-- verified claims and wall time after waiting for the batch lock. The
+-- ordinary connection check already rejects foreign and non-browser users.
+create function photos.check_evidence_session(actor uuid) returns void
+language plpgsql set search_path='' as $$
+declare claims jsonb:=nullif(current_setting('request.jwt.claims',true),'')::jsonb;
+begin
+  if jsonb_typeof(claims->'exp') is distinct from 'number'
+    or (claims->>'exp')::numeric <= extract(epoch from clock_timestamp())
+    or not exists (select 1 from auth.sessions s where s.id=(claims->>'session_id')::uuid
+      and s.user_id=actor and s.oauth_client_id is null
+      and (s.not_after is null or s.not_after>clock_timestamp()))
+  then raise exception 'Expired evidence session' using errcode='PT401'; end if;
+end $$;
+revoke all on function photos.check_evidence_session(uuid) from public,anon,authenticated,service_role;
+
 -- Preparing a nonce cannot authorize media. An explicit approval consumes
 -- that pending nonce, before the catalog worker has claimed this batch.
 create function public.photo_evidence_consent_v1(p_owner uuid,p_batch uuid,p_action text,p_nonce uuid default null)
@@ -20,6 +36,7 @@ declare actor uuid:=neckardt_mcp.browser_owner(); b photos.batches; token uuid;
 begin
   if actor is null or actor is distinct from p_owner then raise exception 'Invalid owner' using errcode='42501'; end if;
   select * into b from photos.batches where owner_id=actor and id=p_batch for update;
+  perform photos.check_evidence_session(actor);
   if p_action='revoke' then
     -- A deleted batch already cascaded every scope. Acknowledge the
     -- owner-bound retry without revealing whether that batch ever existed.
@@ -156,12 +173,14 @@ begin
   -- Serialize with selection and any replacement request, without holding a
   -- lease or waiting on a phone in the transaction.
   perform 1 from photos.batches where owner_id=actor and id=p_batch for update;
+  perform photos.check_evidence_session(actor);
   if p_reply is null and p_epoch is not null then
     perform 1 from photos.evidence_scope where owner_id=actor and batch_id=p_batch
       and approved and epoch=p_epoch and expires>clock_timestamp() for share;
     if not found then return '{"inactive":true}'; end if;
   end if;
   p := photos.current_evidence(actor,p_batch);
+  perform photos.check_evidence_session(actor);
   if p.page is not null and p.epoch is distinct from p_epoch then
     raise exception 'Stale evidence grant' using errcode='42501';
   end if;
