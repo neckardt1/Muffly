@@ -380,17 +380,64 @@ final class SupabasePhotoService: PhotoService {
         return transfers == nil && protocols?.count == 1 && protocols?.first is SyntheticCustodyTransport.Type
     }
 
-    func custody(_ method: RetainedRPC, body: Data,
-                 validate: @escaping @MainActor () async throws -> Void) async throws -> Data {
+    private var receivingCustodyImage = false
+
+    private func retainedReply(_ path: String, body: Data?, limit: Int, mime: String,
+                               validate: @escaping @MainActor () async throws -> Void) async throws -> Data {
         guard canRehearseCustody else { throw CancellationError() }
-        return try await send("rest/v1/rpc/photo_\(method.rawValue)_v1", type: "application/json",
-                              body: body, beforeSend: validate)
+        try await waitForNetwork()
+        var request = URLRequest(url: URL(string: "https://custody.invalid")!.appending(path: path),
+                                 cachePolicy: .reloadIgnoringLocalCacheData)
+        request.httpMethod = body == nil ? "GET" : "POST"
+        if let body {
+            guard body.count <= 4 * 1024 * 1024 else { throw PhotoServiceError.invalidResponse }
+            request.httpBody = body
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            if path == "rest/v1/rpc/photo_begin_retained_v1" {
+                request.setValue("heic", forHTTPHeaderField: "X-Muffly-Photo-Result")
+            }
+        }
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        request.setValue("Bearer \(try await token(false))", forHTTPHeaderField: "Authorization")
+        try await validate()
+        try Task.checkCancellation()
+        PhotoNetworkPolicy.apply(&request, allowsCellular: allowCellular())
+        let bytes = try await RetainedReply.read(request, using: session.configuration, limit: limit, mime: mime)
+        try await validate()
+        return bytes
     }
 
-    func custodyThumbnail(_ path: String, to file: URL) async throws {
-        guard canRehearseCustody, path.hasPrefix(owner + "/"), path.hasSuffix(".jpg"),
-              !path.contains(".."), !path.contains("result") else { throw CancellationError() }
-        try await send("storage/v1/object/authenticated/photos/" + path, download: file)
+    func custody(_ method: RetainedRPC, body: Data,
+                 validate: @escaping @MainActor () async throws -> Void) async throws -> Data {
+        try await retainedReply("rest/v1/rpc/photo_\(method.rawValue)_v1", body: body,
+                                limit: method == .retained ? 16 * 1024 * 1024 : 65536,
+                                mime: "application/json", validate: validate)
+    }
+
+    func custodyImage(_ path: String, result: Bool,
+                      validate: @escaping @MainActor () async throws -> Void) async throws -> Data {
+        let parts = path.split(separator: "/", maxSplits: 2, omittingEmptySubsequences: false)
+        guard !receivingCustodyImage, parts.count == 3, parts[0] == owner,
+              let job = UUID(uuidString: String(parts[1])), parts[1] == job.uuidString.lowercased()
+        else { throw PhotoServiceError.invalidResponse }
+        let name = String(parts[2])
+        let mime: String
+        if result {
+            guard let format = PhotoResultFormat.result(name) else { throw PhotoServiceError.invalidResponse }
+            mime = format.mimeType
+        } else {
+            guard name.wholeMatch(of: #/(?:preview/(?:[0-9]|1[0-9])|review(?:-[1-9][0-9]*)?)\.jpg/#) != nil
+            else { throw PhotoServiceError.invalidResponse }
+            mime = PhotoResultFormat.jpeg.mimeType
+        }
+        receivingCustodyImage = true
+        defer { receivingCustodyImage = false }
+        let data = try await retainedReply("storage/v1/object/authenticated/photos/" + path, body: nil,
+                                           limit: result ? RawParts.singleLimit : 2_097_152,
+                                           mime: mime, validate: validate)
+        usage.downloaded += Int64(data.count)
+        if !result { try await RetainedReply.thumbnail(data, edge: name.hasPrefix("preview/") ? 1024 : 1200) }
+        return data
     }
     #endif
 

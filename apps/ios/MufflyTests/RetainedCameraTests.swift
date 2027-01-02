@@ -20,6 +20,7 @@ private final class CustodyWire: URLProtocol, SyntheticCustodyTransport {
         var lose: String?
         var corrupt = false
         var swapped = false
+        var headers = [String:String]()
 
         mutating func respond(_ request: URLRequest, body: Data) throws -> (Int, Data) {
             func json(_ value: Any) throws -> (Int, Data) {
@@ -119,8 +120,9 @@ private final class CustodyWire: URLProtocol, SyntheticCustodyTransport {
                 }
             }
             let (code, body) = try Self.state.withLock { [request, data] in try $0.respond(request,body:data) }
-            let response = HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: nil,
-                headerFields: ["Content-Type": request.httpMethod=="GET" ? "image/jpeg" : "application/json"])!
+            var headers = ["Content-Type": request.httpMethod=="GET" ? "image/jpeg" : "application/json"]
+            if request.httpMethod == "GET" { headers.merge(Self.state.withLock { $0.headers }) { _,new in new } }
+            let response = HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: nil, headerFields: headers)!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: body)
             client?.urlProtocolDidFinishLoading(self)
@@ -255,6 +257,173 @@ struct RetainedCameraTests {
         let body = try wire.withLock { try JSONSerialization.data(withJSONObject:$0.requests) }
         #expect(!String(decoding:body,as:UTF8.self).contains("IMG"))
         Attachment.record(body,named:"synthetic-retained-rpcs.json")
+    }
+
+    @Test func reinstallRecoversPartialCardWithoutLegacyJobsOrDuplicateWrites() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (_,client,review) = try await copied()
+        let batch = review.batch
+        _ = try await lock(client,review)
+        #expect(try await client.export(batch,frame:1,to:library) == .saved)
+        let fresh = root.appendingPathComponent("fresh")
+        let (journal,_,newPhone) = try open(fresh)
+        let card = root.appendingPathComponent("renamed")
+        try FileManager.default.createDirectory(at:card,withIntermediateDirectories:true)
+        let digest = review.frames[1].identity.sha256
+        let original = try #require((0..<3).map { Data(repeating:UInt8(65+$0), count:123) }.first {
+            SHA256.hash(data:$0).map { String(format:"%02x",$0) }.joined() == digest
+        })
+        let renamed = card.appendingPathComponent("different.ARW")
+        try original.write(to:renamed)
+        let source = FolderSource(directory:card)
+        defer { source.disconnect() }
+        let files = try await source.connect().files
+        let matches = try await newPhone.reconnect(files,on:source)
+        #expect(try await newPhone.recoveryQueue(batch).map(\.next) == [.saved,.recover,.rejected])
+        await #expect(throws:CameraSelection.Failure.self) {
+            try await newPhone.export(batch,frame:2,to:library)
+        }
+        // A fresh install has only the remote receipt for frame one. Losing
+        // that fact in a later server response must never enable another save.
+        let previous = wire.withLock { $0.frames }
+        wire.withLock {
+            for key in ["write","attempt","receipt"] { $0.frames[0][key] = NSNull() }
+        }
+        await #expect(throws:CameraSelection.Failure.self) {
+            try await open(fresh).2.export(batch,frame:1,to:library)
+        }
+        wire.withLock { $0.frames = previous }
+        do {
+            try await newPhone.restore(batch,files:files,matches:matches,on:source,capacity:{ _ in 12 })
+            Issue.record("Missing space must leave all files untouched")
+        } catch ImportFailure.storage(let needed, let free) {
+            #expect(needed == 123 && free == 12)
+        }
+        // Change the bytes under the same mount after the digest pass.
+        try Data(repeating:0,count:123).write(to:renamed,options:.atomic)
+        await #expect(throws:CameraSelection.Failure.self) {
+            try await newPhone.restore(batch,files:files,matches:matches,on:source)
+        }
+        #expect(try await newPhone.recoveryQueue(batch).allSatisfy { !$0.verified })
+        try original.write(to:renamed,options:.atomic)
+        try await newPhone.restore(batch,files:files,matches:matches,on:source)
+        let restarted = try open(fresh).2
+        let queue = try await restarted.recoveryQueue(batch)
+        #expect(queue.map(\.next) == [.saved,.save,.rejected])
+        #expect(queue.map(\.verified) == [false,true,false])
+        #expect(try await journal.pending().isEmpty)
+        #expect(try await journal.processed().isEmpty)
+        try await restarted.restore(batch,files:files,matches:matches,on:source,capacity:{ _ in 0 })
+        let slot = RetainedRecovery(review).slots[1]
+        let copies = slot.path(journal.directory,batch:batch).appendingPathExtension("repairs")
+        let stored = try FileManager.default.contentsOfDirectory(at:copies,includingPropertiesForKeys:nil)
+        try #require(stored.count == 1)
+        try Data(repeating:0,count:123).write(to:stored[0],options:.atomic)
+        await #expect(throws:CameraSelection.Failure.self) {
+            try await restarted.export(batch,frame:2,to:library)
+        }
+        #expect(try await restarted.recoveryQueue(batch)[1].next == .recover)
+        try await restarted.restore(batch,files:files,matches:matches,on:source)
+        #expect(try FileManager.default.contentsOfDirectory(atPath:copies.path).count == 2)
+        #expect(try Data(contentsOf:stored[0]).first == 0)
+        wire.withLock { $0.frames[1]["sha256"] = String(repeating:"f",count:64) }
+        await #expect(throws:CameraSelection.Failure.self) {
+            try await restarted.export(batch,frame:2,to:library)
+        }
+        wire.withLock { $0.frames[1]["sha256"] = digest }
+        #expect(try await restarted.export(batch,frame:1,to:library) == .saved)
+        #expect(try await restarted.export(batch,frame:3,to:library) == .rejected)
+        #expect(library.calls == 1)
+        wire.withLock { $0.lose = "saved" }
+        await #expect(throws:(any Error).self) { try await restarted.export(batch,frame:2,to:library) }
+        let afterLoss = try open(fresh).2
+        let receipt = wire.withLock { $0.frames[1]["receipt"] as! String }
+        wire.withLock { $0.frames[1]["receipt"] = UUID().uuidString }
+        await #expect(throws:CameraSelection.Failure.self) { try await afterLoss.recoveryQueue(batch) }
+        wire.withLock { $0.frames[1]["receipt"] = receipt }
+        #expect(try await afterLoss.export(batch,frame:2,to:library) == .saved)
+        #expect(try await afterLoss.recoveryQueue(batch).map(\.next) == [.saved,.saved,.rejected])
+        #expect(try await journal.retainedWrite(batch,2)?.receipt != nil)
+        #expect(library.calls == 2)
+        #expect(try Data(contentsOf:renamed) == original)
+    }
+
+    @Test func reinstallBeforeLockRequiresAllOriginalsAndPreservesUnknownWrite() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (_,_,review) = try await copied()
+        let batch = review.batch
+        let source = FolderSource(directory:root.appendingPathComponent("card"))
+        defer { source.disconnect() }
+        let files = try await source.connect().files
+        let folder = root.appendingPathComponent("new")
+        let newPhone = try open(folder).2
+        let matches = try await newPhone.reconnect(files,on:source)
+        try await newPhone.restore(batch,files:Array(files.prefix(2)),matches:matches,on:source)
+        await #expect(throws:CameraSelection.Failure.self) { try await lock(newPhone,review) }
+        #expect(wire.withLock { $0.lock == nil })
+        session.active = false
+        await #expect(throws:CameraSelection.Failure.self) {
+            try await newPhone.restore(batch,files:files,matches:matches,on:source)
+        }
+        session.active = true
+        try await newPhone.restore(batch,files:files,matches:matches,on:source)
+        #expect(try await newPhone.recoveryQueue(batch).allSatisfy { $0.verified && $0.next == .review })
+        _ = try await lock(newPhone,review)
+        library.afterWrite = { session.active = false }
+        await #expect(throws:CameraSelection.Failure.self) { try await newPhone.export(batch,frame:2,to:library) }
+        session.active = true
+        let restarted = try open(folder).2
+        #expect(try await restarted.recoveryQueue(batch)[1].next == .acknowledge)
+        #expect(try await restarted.export(batch,frame:2,to:library) == .saved)
+        #expect(library.calls == 1)
+        library.afterWrite = {}
+        library.ambiguous = true
+        #expect(try await newPhone.export(batch,frame:1,to:library) == .checkPhotos)
+        let third = try open(root.appendingPathComponent("third")).2
+        try await third.restore(batch,files:files,matches:matches,on:source)
+        #expect(try await third.recoveryQueue(batch).map(\.next) == [.checkPhotos,.saved,.rejected])
+        #expect(try await third.export(batch,frame:1,to:library,retryFailure:true) == .checkPhotos)
+        #expect(library.calls == 2)
+    }
+
+    @Test func boundedResponsesAndExactMediaRoutes() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (db,client,review) = try await copied()
+        let server = try open().1
+        let path = review.frames[0].preview
+        let prefix = owner.uuidString.lowercased() + "/" +
+            review.frames[0].identity.parent.uuidString.lowercased() + "/"
+        for invalid in ["result.jpg", "review-0.jpg", "review-01.jpg", "preview/20.jpg",
+                        "preview//1.jpg", "preview/0.jpg?full", "preview/0%2f.jpg", "../review.jpg"] {
+            await #expect(throws:PhotoServiceError.self) {
+                try await server.custodyImage(prefix + invalid, result:false) {}
+            }
+        }
+        await #expect(throws:PhotoServiceError.self) { try await server.custodyImage(path, result:true) {} }
+        let wrong = path.replacingOccurrences(of: owner.uuidString.lowercased(), with: UUID().uuidString.lowercased())
+        await #expect(throws:PhotoServiceError.self) { try await server.custodyImage(wrong, result:false) {} }
+        #expect(wire.withLock { $0.downloads.isEmpty })
+        let original = wire.withLock { $0.jpeg }
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width:1100,height:1))
+        let tooWide = renderer.jpegData(withCompressionQuality:0.8) { _ in }
+        for invalid in [tooWide, Data(original.dropLast()), Data(repeating:1,count:2_097_153)] {
+            wire.withLock { $0.jpeg = invalid }
+            await #expect(throws:PhotoServiceError.self) { try await client.review(review,frame:3) }
+        }
+        wire.withLock { $0.jpeg = original }
+        for headers in [["Content-Length":"2097153"],["Content-Length":"\(original.count+1)"],
+                        ["Content-Type":"image/heic"]] {
+            wire.withLock { $0.headers = headers }
+            await #expect(throws:(any Error).self) { try await client.review(review,frame:1) }
+        }
+        wire.withLock { $0.headers = [:] }
+        #expect(try await client.review(review,frame:1) == original)
+        _ = try await lock(client,review)
+        wire.withLock { $0.headers = ["Content-Length":"52428801"] }
+        await #expect(throws:PhotoServiceError.self) { try await client.export(review.batch,frame:1,to:library) }
+        #expect(try await db.retainedWrite(review.batch,1) == nil)
+        #expect(library.calls == 0)
+        #expect(wire.withLock { $0.frames[0]["attempt"] is NSNull })
     }
 
     @Test func staleOwnerLateCallbackAndRestartReplay() async throws {

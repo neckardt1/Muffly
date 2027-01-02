@@ -107,6 +107,81 @@ struct RetainedSnapshot: Decodable, Sendable {
     let frames: [Frame]
 }
 
+/// A recovered queue binds only the immutable original identities. Review,
+/// lock and receipt state must always come from a fresh owner snapshot.
+struct RetainedRecovery: Codable, Equatable, Sendable {
+    struct Slot: Codable, Equatable, Sendable {
+        let parent: UUID
+        let part, slot, frame: Int
+        let bytes: Int64
+        let sha256, format: String
+
+        var file: CameraFile {
+            let id = "recovered-\(parent.uuidString)-\(slot)"
+            return CameraFile(id: id, name: id + "." + format, folder: "", byteCount: bytes, capturedAt: nil)
+        }
+
+        func path(_ directory: URL, batch: UUID) -> URL {
+            directory.appendingPathComponent("trial-\(batch.uuidString)-\(frame)-" + file.name)
+        }
+    }
+
+    let owner, batch: UUID
+    let slots: [Slot]
+
+    init(_ s: RetainedSnapshot) {
+        owner = s.owner
+        batch = s.batch
+        slots = s.frames.map {
+            let id = $0.identity
+            return Slot(parent: id.parent, part: $0.part, slot: id.slot, frame: $0.frame, bytes: id.bytes,
+                        sha256: id.sha256, format: $0.format)
+        }
+    }
+}
+
+/// Remember facts already observed from the authenticated service, including
+/// receipts from a different installation. An older reply may never reopen them.
+struct RetainedObservation: Codable, Equatable {
+    struct Decision: Codable, Equatable {
+        let identity: RetainedSnapshot.Identity
+        let choice: CameraSelection.Choice?
+        let attempt, receipt: UUID?
+        let state: RetainedSnapshot.State?
+
+        func follows(_ prior: Decision) -> Bool {
+            guard identity == prior.identity, choice == prior.choice else { return false }
+            switch prior.state {
+            case nil: return true
+            case .saved: return self == prior
+            case .writing: return attempt == prior.attempt
+            case .uncertain: return attempt == prior.attempt && (state == .uncertain || state == .saved)
+            case .failed: return self == prior || (attempt != nil && attempt != prior.attempt)
+            }
+        }
+    }
+
+    let originals: RetainedRecovery
+    let lock, revision: UUID?
+    let decisions: [Decision]
+
+    init(_ s: RetainedSnapshot) {
+        originals = RetainedRecovery(s)
+        lock = s.lock
+        revision = s.lock == nil ? nil : s.revision
+        decisions = s.lock == nil ? [] : s.frames.map {
+            Decision(identity: $0.identity, choice: $0.decision, attempt: $0.attempt, receipt: $0.receipt, state: $0.write)
+        }
+    }
+
+    func follows(_ prior: Self) -> Bool {
+        guard originals == prior.originals else { return false }
+        guard let pinned = prior.lock else { return true }
+        return lock == pinned && revision == prior.revision && decisions.count == prior.decisions.count &&
+            zip(decisions, prior.decisions).allSatisfy { $0.follows($1) }
+    }
+}
+
 // A nonce, the exact approved identity and callback evidence are one SQLite record.
 // A failed CAS or unreadable journal cannot authorize an additional Photos call.
 struct RetainedWrite: Codable, Equatable, Sendable {
@@ -198,6 +273,8 @@ final class RetainedCameraClient {
             guard row.frame == i + 1, id.edit.map({ edits.insert($0).inserted }) ?? true else { throw Failure.stale }
             try row.validate(owner: owner, phase: s.phase, locked: s.lock != nil)
         }
+        try await history.remember(s)
+        try check()
         return s
     }
 
@@ -258,10 +335,95 @@ final class RetainedCameraClient {
         return results
     }
 
-    private func validateLocal(_ s: Snapshot, only index: Int? = nil) async throws {
+    struct RecoveryItem {
+        enum Next { case recover, processing, review, save, retry, checkPhotos, acknowledge, saved, rejected }
+        let row: Snapshot.Frame
+        let verified: Bool
+        let next: Next
+    }
+
+    /// A fresh journal has no callback proof. A server reservation must never
+    /// become another write just because the card now supplies the right bytes.
+    func recoveryQueue(_ batch: UUID) async throws -> [RecoveryItem] {
+        let s = try await snapshot(batch)
+        let known = try await history.recovered(RetainedRecovery(s))
+        let records = try await history.retainedWrites(batch)
+        try check()
+        return s.frames.map { row in
+            let verified = known.contains(row.frame)
+            let prior = records[row.frame]
+            let next: RecoveryItem.Next
+            if row.write == .saved { next = .saved }
+            else if row.decision == .reject { next = .rejected }
+            else if row.write == .writing || row.write == .uncertain {
+                if let prior, prior.attempt == row.attempt, [.saved,.failed].contains(prior.phase) { next = .acknowledge }
+                else { next = .checkPhotos }
+            }
+            else if !verified || row.source == .recovery { next = .recover }
+            else if row.decision == nil { next = s.revision == nil ? .processing : .review }
+            else if row.result == nil { next = .recover }
+            else { next = row.write == .failed ? .retry : .save }
+            return RecoveryItem(row: row, verified: verified, next: next)
+        }
+    }
+
+    /// Explicit restoration accepts a previous reconnect pass as a hint only.
+    /// The copied bytes must independently match the authenticated occurrence.
+    func restore(_ batch: UUID, files: [CameraFile], matches: [String:[Match]], on source: any CameraSource,
+                 capacity: (URL) -> Int64? = {
+                     try? $0.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+                         .volumeAvailableCapacityForImportantUsage
+                 }) async throws {
+        let s = try await snapshot(batch)
+        let plan = RetainedRecovery(s)
+        let have = try await history.recovered(plan)
+        var candidates = [Int:CameraFile]()
+        for file in files where file.isRAW {
+            for hit in matches[file.id] ?? [] where hit.batch == batch && !have.contains(hit.frame.frame) {
+                let n = hit.frame.frame
+                guard n > 0, n <= plan.slots.count else { throw Failure.stale }
+                let slot = plan.slots[n-1]
+                let id = hit.frame.identity
+                guard id.parent == slot.parent, id.slot == slot.slot, id.sha256 == slot.sha256,
+                      id.bytes == slot.bytes, file.byteCount == slot.bytes, file.fileExtension == slot.format
+                else { throw Failure.stale }
+                if candidates[n] == nil { candidates[n] = file }
+            }
+        }
+        var remaining = candidates.values.reduce(Int64(0)) { $0 + $1.byteCount }
+        for n in candidates.keys.sorted() {
+            try check()
+            guard let file = candidates[n] else { throw Failure.stale }
+            if let free = capacity(history.directory), remaining > free { throw ImportFailure.storage(remaining,free) }
+            let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at:scratch,withIntermediateDirectories:false)
+            defer { try? FileManager.default.removeItem(at:scratch) }
+            let copy = try await source.download(file, to:scratch)
+            try check()
+            try await history.publishRecovered(plan, frame:n, from:copy, in:scratch)
+            remaining -= file.byteCount
+        }
+        try check()
+    }
+
+    @discardableResult
+    private func validateLocal(_ s: Snapshot, only index: Int? = nil) async throws -> Shot? {
+        guard owner == s.owner else { throw Failure.protected }
+        if try await !history.requiresSelection(s.batch) {
+            let plan = RetainedRecovery(s)
+            let known = try await history.recovered(plan, only:index)
+            for row in s.frames where index == nil || row.frame == index {
+                guard known.contains(row.frame),
+                      row.source == (row.identity.edit == nil ? .cardOnly : .stored)
+                else { throw Failure.recover }
+            }
+            try check()
+            guard let index, index > 0, index <= plan.slots.count else { return nil }
+            return Shot(original:plan.slots[index-1].file, companion:nil)
+        }
         let inventory = try await history.cameraInventory(s.batch)
-        guard owner == s.owner, inventory.expected == s.frames.count, inventory.frames.count == inventory.expected,
-              try await history.requiresSelection(s.batch) else { throw Failure.recover }
+        guard inventory.expected == s.frames.count, inventory.frames.count == inventory.expected
+        else { throw Failure.recover }
         let groups = Dictionary(grouping: inventory.frames, by: \.parent)
         for row in s.frames where index == nil || row.frame == index {
             let id = row.identity
@@ -272,6 +434,15 @@ final class RetainedCameraClient {
                   row.source == (id.edit == nil ? .cardOnly : .stored) else { throw Failure.recover }
         }
         try check()
+        guard let index, index > 0, index <= s.frames.count else { return nil }
+        let id = s.frames[index-1].identity
+        guard let parent = try await history.pending().first(where: {
+            $0.batch == s.batch && $0.id == id.parent && $0.selection == nil
+        }), parent.shots.indices.contains(id.slot),
+              parent.shots[id.slot].original.historyID == groups[id.parent]?[id.slot].source
+        else { throw Failure.recover }
+        try check()
+        return parent.shots[id.slot]
     }
 
     /// Review is bounded to preview/review JPEGs, even if status names a full result.
@@ -280,11 +451,9 @@ final class RetainedCameraClient {
         guard owner == s.owner, s.revision != nil, (1...s.frames.count).contains(frame) else { throw Failure.stale }
         let row = s.frames[frame-1]
         try row.validate(owner: owner, phase: s.phase, locked: s.lock != nil)
-        let file = history.directory.appendingPathComponent(UUID().uuidString + ".jpg")
-        defer { try? FileManager.default.removeItem(at: file) }
-        try await service.custodyThumbnail(row.review ?? row.preview, to: file)
+        let data = try await service.custodyImage(row.review ?? row.preview, result: false) { try self.check() }
         try check()
-        return try Data(contentsOf: file)
+        return data
     }
 
     func lock(_ reviewed: Snapshot, choices: [Int: CameraSelection.Choice]) async throws -> Snapshot {
@@ -366,22 +535,19 @@ final class RetainedCameraClient {
         try await validateLocal(s, only: frame)
         try await destination.prepare()
         try check()
-        let file = history.directory.appendingPathComponent(UUID().uuidString)
-            .appendingPathExtension((result as NSString).pathExtension)
-        defer { try? FileManager.default.removeItem(at: file) }
-        try await service.download(path: result, to: file)
+        let bytes = try await service.custodyImage(result, result: true) { try self.check() }
+        let suffix = (result as NSString).pathExtension
         try check()
-        let data = try await Task.detached {
-            let bytes = try Data(contentsOf: file)
+        try await Task.detached {
             guard SHA256.hash(data: bytes).map({ String(format: "%02x", $0) }).joined() == digest
             else { throw Failure.unexpectedResult }
-            return bytes
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                .appendingPathExtension(suffix)
+            try bytes.write(to: file, options: .withoutOverwriting)
+            defer { try? FileManager.default.removeItem(at: file) }
+            try await PhotoProcessor().validateResult(file)
         }.value
         try check()
-        guard let parent = try await history.pending().first(where: {
-            $0.batch == batch && $0.id == row.identity.parent && $0.selection == nil
-        }), parent.shots.indices.contains(row.identity.slot) else { throw Failure.recover }
-        let shot = parent.shots[row.identity.slot]
 
         var record = RetainedWrite(owner: owner, batch: batch, lock: lock, attempt: UUID(),
             frame: frame, identity: row.identity, phase: .requesting)
@@ -393,10 +559,9 @@ final class RetainedCameraClient {
         try await history.checkpointRetained(writing, replacing: record)
         // If the source disappeared or the account changed while the server
         // was claiming the write, leave the reservation held for inspection.
-        try await validateLocal(s, only: frame)
-        let frozen = history.directory.appendingPathComponent(UUID().uuidString)
-            .appendingPathExtension(file.pathExtension)
-        try data.write(to: frozen, options: .withoutOverwriting)
+        guard let shot = try await validateLocal(s, only: frame) else { throw Failure.recover }
+        let frozen = history.directory.appendingPathComponent(UUID().uuidString).appendingPathExtension(suffix)
+        try bytes.write(to: frozen, options: .withoutOverwriting)
         defer { try? FileManager.default.removeItem(at: frozen) }
         try check()
         var callback = writing
