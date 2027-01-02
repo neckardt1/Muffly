@@ -80,6 +80,29 @@ final class PhotoEvidenceTrial {
     struct Answer: Encodable { let page: Page; let items: [Item] }
     struct Reply: Decodable { let page: Page?; let accepted, inactive: Bool? }
 
+    // Use the existing import ticks. A new handoff or accepted page buys
+    // at most three earlier checks, with eight in total per grant.
+    struct PollWindow {
+        private var until: ContinuousClock.Instant?
+        private var burst = 0
+        private var remaining = 8
+        private var accepted = Set<UUID>()
+
+        mutating func take(acknowledged request: UUID?, now: ContinuousClock.Instant = .now) -> Bool {
+            guard remaining > 0 else { return false }
+            let fresh = request.map { accepted.insert($0).inserted } ?? false
+            if until == nil || fresh {
+                until = now.advanced(by: .seconds(9))
+                burst = 3
+            }
+            guard let until, now < until, burst > 0 else { return false }
+            burst -= 1
+            remaining -= 1
+            return true
+        }
+    }
+
+    private var polling = PollWindow()
     private let authorized: (UUID,UUID) -> Bool
     private var inspector = BurstInspector()
     private let grant: SupabasePhotoService.EvidenceGrant
@@ -162,14 +185,16 @@ final class PhotoEvidenceTrial {
     // A missing RPC, a slow network or an unavailable decoder must not delay
     // the existing poller. At most one foreground page per import at a time.
     func start(client: SupabasePhotoService, batch: UUID, history: ImportHistory,
-               processor: PhotoProcessor, idle: @escaping () -> Bool) {
+               processor: PhotoProcessor, expedite: @escaping () -> Void, idle: @escaping () -> Bool) {
         guard !retired, batch == grant.batch, work == nil, idle() else { return }
         self.idle = idle
         work = Task(priority: .utility) { [weak self] in
             guard let self else { return }
             defer { work = nil; self.idle = { true } }
             try? await respond(client: client, batch: batch, history: history,
-                               processor: processor, measured: client.usage.confirmed)
+                               processor: processor, measured: client.usage.confirmed) { request in
+                if self.polling.take(acknowledged: request) { expedite() }
+            }
         }
     }
 
@@ -182,7 +207,8 @@ final class PhotoEvidenceTrial {
 
     /// The existing preview handoff can continue irrespective of trial support.
     func respond(client: SupabasePhotoService, batch: UUID, history: ImportHistory,
-                 processor: PhotoProcessor, measured: ConfirmedUploads) async throws {
+                 processor: PhotoProcessor, measured: ConfirmedUploads,
+                 onPoll: (UUID?) -> Void = { _ in }) async throws {
         guard client.evidenceOrigin == grant.offer.origin else { retire(); throw CancellationError() }
         let owner = client.userID
         guard owner == history.owner else { retire(); throw CancellationError() }
@@ -198,8 +224,15 @@ final class PhotoEvidenceTrial {
         let reply = try await client.evidence(batch: batch, epoch: grant.epoch, answer: nil) {
             try self.check(owner,batch,detail: false)
         }
-        if reply.inactive == true { retire(); return }
-        guard let page = reply.page, page.valid(for: batch),
+        guard let page = reply.page, reply.inactive != true else {
+            // One already-budgeted status check can pick up a shortlist
+            // after withdrawal. Retirement prevents further detail polls.
+            defer { if reply.inactive == true { retire() } }
+            try check(owner,batch,detail: false)
+            onPoll(nil)
+            return
+        }
+        guard page.valid(for: batch),
               let catalog = UUID(uuidString: page.catalog) else { return }
         deadline = .now.advanced(by: .seconds(5))
         let inventory = try await history.evidenceCandidates(batch)
@@ -273,6 +306,7 @@ final class PhotoEvidenceTrial {
         guard result.accepted == true else { throw PhotoServiceError.invalidResponse }
         try check(owner,batch,detail: false)
         completed = true
+        onPoll(UUID(uuidString: page.request))
     }
 }
 

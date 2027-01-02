@@ -99,7 +99,8 @@ private final class EvidenceWire: URLProtocol, SyntheticEvidenceTransport, @unch
         if json["p_reply"] == nil {
             let response = Self.state.withLock { s in
                 s.polls += 1
-                return (s.code, s.page)
+                // photo_evidence_v1 returns no page after accepting a reply.
+                return (s.code, s.sent.isEmpty ? s.page : Data("{}".utf8))
             }
             return respond(response.0, response.1)
         }
@@ -271,6 +272,26 @@ struct PhotoEvidenceTrialTests {
         wire.withLock { $0.lose = nil }
         await next.stop()
         #expect(next.phase == .stopped && wire.withLock { $0.polls == 0 })
+    }
+
+    @Test func quickChecksExpireAndOnlyNewReceiptsRenewThem() {
+        let start = ContinuousClock.now
+        let first = UUID()
+        var window = PhotoEvidenceTrial.PollWindow()
+        func take(_ seconds: Int, _ request: UUID? = nil) -> Bool {
+            window.take(acknowledged: request, now: start.advanced(by: .seconds(seconds)))
+        }
+        #expect(take(0))
+        #expect(take(3))
+        #expect(take(6))
+        #expect(!take(7)) // burst limit even with shorter test ticks
+        #expect(!take(37))
+        #expect(take(67, first)) // active again after a slow poll
+        #expect(!take(76, first)) // a replay cannot extend the deadline
+        #expect(!take(106))
+        for tick in 0..<4 { #expect(take(136 + tick * 3, UUID())) }
+        #expect(!take(148, UUID()))
+        #expect(!take(178, UUID()))
     }
 
     @Test func onlyInterceptedOrIsolatedEvidenceTransport() async throws {
@@ -587,6 +608,7 @@ struct PhotoEvidenceTrialTests {
             print("Evidence wire", page.subject, body.count, "bytes")
             return try #require(reply["items"] as? [[String: Any]])
         }
+        var receipts = [UUID?]()
         func respond() async throws {
             var meter = ConfirmedUploads()
             let route = PhotoConnectivity.shared.revision, end = ProcessInfo.processInfo.systemUptime
@@ -596,7 +618,7 @@ struct PhotoEvidenceTrialTests {
                 meter.received(5_000_000, start: end-2, end: end, startedOn: route, finishedOn: route)
             }
             try await trial.respond(client: client, batch: batch, history: history,
-                                    processor: processor, measured: meter)
+                                    processor: processor, measured: meter) { receipts.append($0) }
         }
 
         if nativePages > 0 {
@@ -649,7 +671,7 @@ struct PhotoEvidenceTrialTests {
         }
         runner.cancel()
         do { _ = try await runner.value } catch is CancellationError {}
-        #expect(wire.withLock { $0.status > 0 })
+        #expect(wire.withLock { $0.status > 0 && $0.sent.count == 1 })
         let rows = try answer(page)
         print("Sparse overview", frames, mib, start.duration(to: .now), rows.count)
         #expect(rows.count == (oversize ? 0 : frames))
@@ -662,6 +684,7 @@ struct PhotoEvidenceTrialTests {
         }
         let score = try prepare("face")
         try await respond()
+        #expect(receipts == [UUID(uuidString: score.request)])
         let focus = try answer(score)
         #expect(focus.count == 2)
         #expect(focus.allSatisfy { $0["jpeg"] == nil && $0["source"] as? String == "embedded" })
@@ -697,6 +720,7 @@ struct PhotoEvidenceTrialTests {
         try await respond()
         #expect(try answer(stale).isEmpty)
         _ = try prepare("overview")
+        receipts.removeAll()
         onAuth = { active = false }
         await #expect(throws: CancellationError.self) { try await respond() }
         #expect(wire.withLock { $0.sent.isEmpty })
@@ -710,6 +734,8 @@ struct PhotoEvidenceTrialTests {
         await #expect(throws: PhotoServiceError.self) { try await respond() }
         #expect(calls == 1 && wire.withLock { $0.sent.isEmpty })
 
+        #expect(receipts.isEmpty) // cancelled and failed calls never advance a handoff
+
         // A legacy server or an unavailable page makes no request for evidence.
         _ = try prepare("overview")
         wire.withLock { $0.page = Data("{}".utf8) }
@@ -721,6 +747,7 @@ struct PhotoEvidenceTrialTests {
         try await respond()
         #expect(trial.retired)
         await #expect(throws: CancellationError.self) { try await respond() }
+        #expect(receipts == [nil, nil]) // empty and inactive, then no more after retirement
         trial = PhotoEvidenceTrial(grant: grant) { _,_ in true }
         let unauthorized = PhotoEvidenceTrial(grant: grant) { _,_ in false }
         await #expect(throws: CancellationError.self) {
@@ -733,6 +760,7 @@ struct PhotoEvidenceTrialTests {
         // fails. Preserve the error until the owner gets confirmation.
         _ = try prepare("overview")
         try await respond()
+        _ = try prepare("overview")
         try await respond()
         #expect(await trial.cacheHits > 0)
         wire.withLock { $0.code = 503 }
