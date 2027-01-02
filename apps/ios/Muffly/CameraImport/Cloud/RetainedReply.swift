@@ -78,6 +78,39 @@ final class RetainedReply: NSObject, URLSessionDataDelegate, @unchecked Sendable
         else { continuation?.resume(throwing: PhotoServiceError.invalidResponse) }
     }
 
+    static var available: Int {
+        let free = os_proc_available_memory()
+        #if targetEnvironment(simulator)
+        if free == 0 { return PhotoRehearsalMemory.available }
+        #endif
+        return free
+    }
+
+    struct MemoryPressure: LocalizedError {
+        var errorDescription: String? { "Not enough memory to verify this photo. Try again when more memory is available." }
+    }
+
+    static func allowTransfer(_ bytes: Int, free: Int = available) throws {
+        guard (1...RawParts.singleLimit).contains(bytes) else { throw PhotoServiceError.invalidResponse }
+        guard free >= 2 * bytes + 64 * 1024 * 1024 else { throw MemoryPressure() }
+    }
+
+    /// Inspect metadata before PhotoProcessor asks ImageIO for any pixels.
+    /// Allow the 9504 x 6336 Sony output. Budget for 16-bit RGBA plus headroom.
+    static func validateEdit(_ data: Data, suffix: String, free: Int = available) throws {
+        guard let format = PhotoResultFormat(rawValue: suffix),
+              let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache:false] as CFDictionary),
+              CGImageSourceGetType(source) as String? == (format == .heic ? UTType.heic : .jpeg).identifier,
+              CGImageSourceGetCount(source) == 1,
+              let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString:Any],
+              let w = info[kCGImagePropertyPixelWidth] as? Int, (1...16_384).contains(w),
+              let h = info[kCGImagePropertyPixelHeight] as? Int, (1...16_384).contains(h),
+              info[kCGImagePropertyDepth] as? Int == (format == .heic ? 10 : 8),
+              w * h <= 64 * 1024 * 1024
+        else { throw CameraSelection.Failure.unexpectedResult }
+        guard free >= w * h * 8 + 64 * 1024 * 1024 else { throw MemoryPressure() }
+    }
+
     /// Reject image dimensions before asking ImageIO to decode pixels.
     static func thumbnail(_ data: Data, edge: Int) async throws {
         try Task.checkCancellation()

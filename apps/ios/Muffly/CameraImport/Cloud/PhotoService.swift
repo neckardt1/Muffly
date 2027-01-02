@@ -414,6 +414,22 @@ final class SupabasePhotoService: PhotoService {
                                 mime: "application/json", validate: validate)
     }
 
+    func custodyRAW(_ transfer: RetainedDownload, index: Int,
+                    validate: @escaping @MainActor () async throws -> Void) async throws -> Data {
+        guard !receivingCustodyImage, transfer.owner == userID, transfer.hashes.indices.contains(index)
+        else { throw PhotoServiceError.invalidResponse }
+        receivingCustodyImage = true
+        defer { receivingCustodyImage = false }
+        let length = transfer.length(index)
+        try RetainedReply.allowTransfer(length)
+        let data = try await retainedReply("storage/v1/object/authenticated/photos/" + transfer.object(index),
+                                           body: nil, limit: length, mime: "application/octet-stream",
+                                           validate: validate)
+        guard data.count == length else { throw PhotoServiceError.invalidRAW }
+        usage.downloaded += Int64(data.count)
+        return data
+    }
+
     func custodyImage(_ path: String, result: Bool,
                       validate: @escaping @MainActor () async throws -> Void) async throws -> Data {
         let parts = path.split(separator: "/", maxSplits: 2, omittingEmptySubsequences: false)
@@ -423,6 +439,7 @@ final class SupabasePhotoService: PhotoService {
         let name = String(parts[2])
         let mime: String
         if result {
+            try RetainedReply.allowTransfer(RawParts.singleLimit)
             guard let format = PhotoResultFormat.result(name) else { throw PhotoServiceError.invalidResponse }
             mime = format.mimeType
         } else {
