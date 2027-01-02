@@ -171,6 +171,7 @@ final class CameraImport {
     var takeFocusNote: (() -> String?)?
     var restoreFocusNote: (() -> Void)?
     #if DEBUG || MUFFLY_EVIDENCE_CANARY
+    var newCameraBatch: ((UUID) -> Void)?
     var detailWindow: ((UUID, String, Bool) -> Void)?
     var evidenceTrial: PhotoEvidenceTrial? {
         didSet { if oldValue !== evidenceTrial { oldValue?.retire() } }
@@ -377,6 +378,9 @@ final class CameraImport {
                     if note != nil { restoreFocusNote?() }
                     throw error
                 }
+                #if DEBUG || MUFFLY_EVIDENCE_CANARY
+                if reprocess == nil && !files.jobs.isEmpty { newCameraBatch?(batch) }
+                #endif
             } else {
                 try await history.enqueue(files.jobs)
             }

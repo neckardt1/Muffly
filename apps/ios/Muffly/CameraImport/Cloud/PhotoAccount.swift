@@ -1,14 +1,46 @@
+#if DEBUG || MUFFLY_EVIDENCE_CANARY
+import CryptoKit
+#endif
 import Foundation
 import Observation
 import Security
 
 // Matches apps/backend/supabase/functions/_shared/public-config.json.
 enum PhotoProject {
+    #if DEBUG || MUFFLY_EVIDENCE_CANARY
+    // A rehearsal target is pinned in source as one pair, never read from
+    // launch arguments, the journal, a URL scheme or a remote response.
+    struct Rehearsal {
+        let url: URL
+        let key: String
+        private let owner: UUID
+
+        func origin(for userID: UUID) -> String? {
+            userID == owner ? url.absoluteString : nil
+        }
+
+        init?(origin: String, key: String, owner: UUID) {
+            // Accept only a canonical hosted project origin and public key.
+            // Compare digests so the canary contains neither shipping value.
+            func digest(_ value: String) -> String {
+                SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+            }
+            guard origin.wholeMatch(of: #/https:\/\/[a-z0-9]{20}\.supabase\.co/#) != nil,
+                  key.wholeMatch(of: #/sb_publishable_[A-Za-z0-9_-]{31}/#) != nil,
+                  digest(origin) != "c95ec1aaeaab77750a9876acddcdda18c7579cabae20d4c55f9cf57b60a3d643",
+                  digest(key) != "7faf3b7e01a68d3da0f785d5f80d5ac4554d8e91f0f4daf5a4988845a1b72de5",
+                  let url = URL(string: origin) else { return nil }
+            self.url = url
+            self.key = key
+            self.owner = owner
+        }
+    }
+    #endif
     #if MUFFLY_EVIDENCE_CANARY
     // No fallback to the shipping backend or its Keychain namespace.
     // Provision an isolated origin and a matching public key together
     // only after separate review of a dedicated rehearsal environment.
-    static let isolated: (url: URL, key: String)? = nil
+    static let isolated: Rehearsal? = nil
     static let url = isolated?.url ?? URL(string: "https://unconfigured.invalid")!
     static let key = isolated?.key ?? ""
     #else

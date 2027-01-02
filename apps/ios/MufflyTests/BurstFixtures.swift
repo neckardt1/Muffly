@@ -152,7 +152,8 @@ enum BurstFixtures {
     }
 
     /// Synthetic TIFF IFD0 + JPEG IFD1. No real camera files or manufacturer metadata.
-    static func embedded(_ jpeg: Data, width: Int = 1920, height: Int = 1280, jpegWidth: Int = 1920, jpegHeight: Int = 1280) -> Data {
+    static func embedded(_ jpeg: Data, width: Int = 1920, height: Int = 1280, jpegWidth: Int = 1920, jpegHeight: Int = 1280,
+                         orientation: Int? = nil) -> Data {
         var data = Data([73,73,42,0,8,0,0,0])
         func append(_ value: Int, _ length: Int) {
             for shift in 0..<length { data.append(UInt8(truncatingIfNeeded: value >> (8 * shift))) }
@@ -168,8 +169,10 @@ enum BurstFixtures {
             append(next, 4)
         }
         let offset = 512 + jpeg.count
-        directory([(256,4,width),(257,4,height),(258,3,8),(259,3,1),(262,3,1),
-                   (273,4,offset),(277,3,1),(278,4,height),(279,4,width*height),(34665,4,256)], next: 134)
+        var primary = [(256,4,width),(257,4,height),(258,3,8),(259,3,1),(262,3,1),(273,4,offset)]
+        if let orientation { primary.append((274,3,orientation)) }
+        primary += [(277,3,1),(278,4,height),(279,4,width*height),(34665,4,256)]
+        directory(primary, next: 8 + 6 + 12 * primary.count)
         directory([(254,4,1),(256,4,jpegWidth),(257,4,jpegHeight),(259,3,6),(262,3,6),
                    (513,4,512),(514,4,jpeg.count)], next: 0)
         data.append(Data(count: 256 - data.count))

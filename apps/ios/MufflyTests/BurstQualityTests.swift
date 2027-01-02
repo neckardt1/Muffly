@@ -121,6 +121,44 @@ struct BurstQualityTests {
         #expect(missing?.packet(for: scope)?.crop == nil)
     }
 
+    // A white square on black is deliberately off-center. Matching dimensions
+    // alone cannot show that a rotated point still refers to the same subject.
+    @Test func rotatedSyntheticTarget() async throws {
+        let chart = BurstFixtures.canvas(1920, 1280)
+        chart.setFillColor(gray: 0, alpha: 1)
+        chart.fill(CGRect(x: 0, y: 0, width: 1920, height: 1280))
+        chart.setFillColor(gray: 1, alpha: 1)
+        chart.fill(CGRect(x: 320, y: 800, width: 320, height: 320))
+        let jpeg = BurstFixtures.jpeg(try #require(chart.makeImage()))
+        func checkTarget(_ bytes: Data, at point: CGPoint) throws {
+            let source = try #require(CGImageSourceCreateWithData(bytes as CFData, nil))
+            let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+            let box = CGRect(x: point.x * CGFloat(image.width) - 16, y: point.y * CGFloat(image.height) - 16,
+                             width: 32, height: 32)
+            let sample = try #require(image.cropping(to: box))
+            let pixel = BurstFixtures.canvas(1, 1)
+            pixel.draw(sample, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            let p = try #require(pixel.data).assumingMemoryBound(to: UInt8.self)
+            #expect(p[0] > 220 && p[1] > 220 && p[2] > 220)
+        }
+        for (tag, x, y) in [(1, 0.25, 0.25), (3, 0.75, 0.75), (6, 0.75, 0.25), (8, 0.25, 0.75)] {
+            let file = temporary("arw")
+            defer { try? FileManager.default.removeItem(at: file) }
+            try BurstFixtures.embedded(jpeg, orientation: tag).write(to: file)
+            let point = CGPoint(x: x, y: y)
+            let preview = try await processor.preview(file)
+            let result = try await inspector.inspect(file, preview: preview, scope: scope, point: point, detail: .crop)
+            let packet = try #require(result?.packet(for: scope))
+            print("Synthetic rotation", tag, packet.hints.source.rawValue, packet.hints.width ?? 0, packet.hints.height ?? 0)
+            try checkTarget(preview, at: point)
+            let tile = try #require(packet.crop)
+            #expect(packet.hints.source == .embedded)
+            #expect(packet.hints.width == (tag >= 6 ? 1280 : 1920))
+            #expect(packet.hints.height == (tag >= 6 ? 1920 : 1280))
+            try checkTarget(tile, at: CGPoint(x: 0.5, y: 0.5))
+        }
+    }
+
     @Test func burstSubject() async throws {
         let file = temporary()
         defer { try? FileManager.default.removeItem(at: file) }
