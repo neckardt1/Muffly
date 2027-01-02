@@ -83,6 +83,38 @@ Use the locally signed Debug app on the spare 14 Pro Max as a proxy, and
 with its explicit identifier. Verify signed-out state before handoff. Avoid
 nested lab commands within the foreground shell, which holds the worktree lock.
 
+## Offer Nick a turn
+
+After visual verification, leave the changed screen ready, stop automation and
+exit any GUI lease. From the owning Codex thread run `tests/lab offer "Session 5"`
+once, substituting its actual, non-sensitive chat title. Omit the title for
+chat only. Use a private PTY (`exec_command` with `tty=true` and a short yield).
+Send control words with a newline via `write_stdin`.
+
+The helper checks the admitted thread (`CODEX_THREAD_ID`), exact booted simulator
+and a separate, nonblocking offer lock. It samples only elapsed `HIDIdleTime`.
+Over 10 minutes idle, contention or missing prerequisites produce `skipped`.
+Continue normally. Skip if automation alone explains recent activity.
+
+- On `pending`, leave focus alone and invite Nick in the owning chat. The helper
+  requests a [macOS notification](https://developer.apple.com/library/archive/documentation/LanguagesUtilities/Conceptual/MacAutomationScriptingGuide/DisplayNotifications.html)
+  naming that chat. `requested` cannot confirm delivery or route a click.
+  `unavailable` falls back to chat. Never claim delivery without observing it.
+  The five minutes include notification time. Watch for a reply or deliberate
+  navigation on the offered simulator without sending simulated input. Never
+  log keys or pointer activity.
+- Only on clear acceptance in chat or deliberate use of this exact simulator
+  send `engaged`. A banner click, other Mac activity or animations don’t count.
+  The helper rechecks the device and tries the GUI lease. Only on `engaged`
+  with `gui=true` may you bring both windows forward. Use Codex’s
+  `navigate_to_codex_page` with `thread` as `threadId` and select the exact
+  `device` in [Device Hub](https://developer.apple.com/documentation/xcode/managing-your-simulated-and-physical-devices-in-device-hub/).
+  Verify the UDID, screen and chat. If busy or uncertain, stay in chat and
+  share the saved capture without taking focus or seeking more access.
+- Send `done` if Nick declines or hands back control. Without acceptance the
+  helper releases automatically. After exit, make requested tweaks, visually
+  recheck changes and follow normal cleanup and release.
+
 ## Web and backend
 
 Run local tests in the worktree first. See [local setup](../README.md#local-development).
@@ -124,4 +156,4 @@ activity thresholds. Critical pressure or a compressor occupying 45% of RAM
 stops admission. These are initial tuning choices. Tasks admitted while idle
 can still peak together later.
 
-Run `python3 -B tests/test_lab.py` for local synthetic queue and cleanup checks.
+Run `python3 -B tests/test_lab.py` for local queue, lease, offer and cleanup checks.

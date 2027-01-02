@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import subprocess as sp
 import sys
@@ -16,6 +17,7 @@ import uuid
 
 HOME = Path.home() / "Library/Application Support/MufflyLab"
 MIB = 1024 ** 2
+OFFER_SECONDS = 5 * 60
 
 
 def output(*args):
@@ -23,9 +25,15 @@ def output(*args):
 
 
 @contextlib.contextmanager
-def lock(path):
+def lock(path, *, wait=True):
     with path.open("a") as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if wait:
+                raise
+            yield None
+            return
         yield stream
 
 
@@ -142,6 +150,84 @@ def simulator(directory, state):
     return state["udid"]
 
 
+def idle_seconds():
+    raw = sp.check_output(["/usr/sbin/ioreg", "-r", "-c", "IOHIDSystem", "-d", "1", "-k", "HIDIdleTime"],
+                          text=True, stderr=sp.DEVNULL, timeout=2)
+    value, = re.findall(r'"HIDIdleTime"\s*=\s*(\d+)\s*$', raw, re.M)
+    return int(value) / 1_000_000_000
+
+
+def booted(name, udid):
+    try:
+        raw = sp.check_output(["xcrun", "simctl", "list", "devices", "-j"],
+                              text=True, stderr=sp.DEVNULL, timeout=5)
+        devices = [d for group in json.loads(raw)["devices"].values() for d in group
+                   if d["name"] == name]
+        return len(devices) == 1 and devices[0]["udid"] == udid and devices[0]["state"] == "Booted"
+    except (OSError, sp.SubprocessError, KeyError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def notify_offer(title):
+    # Pass the chat title as data. AppleScript cannot confirm delivery or route clicks.
+    script = """on run argv
+        display notification ("Reply 'try' in Codex chat " & (item 1 of argv) & " within 5 minutes.") with title "Try the Muffly simulator?"
+    end run"""
+    if title:
+        try:
+            sp.check_output(["/usr/bin/osascript", "-", title], input=script,
+                            text=True, stderr=sp.DEVNULL, timeout=2)
+            return "requested"
+        except (OSError, sp.SubprocessError):
+            pass
+    return "unavailable"
+
+
+def offer_reply(timeout):
+    try:
+        if select.select([sys.stdin], [], [], timeout)[0]:
+            return os.read(sys.stdin.fileno(), 64).decode(errors="replace").strip()
+    except OSError:  # The agent's terminal disconnected.
+        return None
+
+
+def skip_offer(reason):
+    print(json.dumps(dict(offer="skipped", reason=reason)))
+
+
+def offer(state, title, *, clock=time.monotonic, reply=offer_reply):
+    """Serialize invitations. Only the owning agent can confirm engagement."""
+    if not state.get("udid"):
+        return skip_offer("no simulator")
+    if not state.get("thread") or state["thread"] != os.getenv("CODEX_THREAD_ID"):
+        return skip_offer("no matching Codex thread")
+    if not sys.stdin.isatty():
+        return skip_offer("requires a foreground terminal")
+    with lock(HOME / "offer.lock", wait=False) as lease:
+        if not lease:
+            return skip_offer("another offer active")
+        name = "MufflyLab-" + state["id"]
+        if not booted(name, state["udid"]):
+            return skip_offer("no unique booted session device")
+        try:
+            if idle_seconds() > 10 * 60:
+                return skip_offer("idle")
+        except (OSError, sp.SubprocessError, ValueError):
+            return skip_offer("idle reading unavailable")
+
+        # Notification time counts. Incidental activity never extends the offer.
+        deadline = clock() + OFFER_SECONDS
+        status = notify_offer(title)
+        print(json.dumps(dict(offer="pending", notification=status, thread=state["thread"],
+                              device=name, udid=state["udid"])), flush=True)
+        answer = reply(max(0, deadline - clock()))
+        if answer == "engaged" and clock() < deadline and booted(name, state["udid"]):
+            with lock(HOME / "gui.lock", wait=False) as gui:
+                print(json.dumps(dict(offer="engaged", gui=bool(gui))), flush=True)
+                reply(None)  # Keep the simulator available until Nick hands it back.
+        print(json.dumps(dict(offer="released")))
+
+
 def cleanup(directory, state, discard):
     if "udid" in state:
         devices = json.loads(output("xcrun", "simctl", "list", "devices", "-j"))["devices"]
@@ -158,6 +244,8 @@ def cleanup(directory, state, discard):
 
 
 def run(directory, state, command, args):
+    if command == "offer":
+        return offer(state, " ".join(args).strip())
     if command in ("phone", "gui"):
         if not args:
             raise SystemExit("Supply a foreground command after --")
@@ -199,7 +287,7 @@ def run(directory, state, command, args):
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices="enter info sim test gui phone canary finish probe".split())
+    parser.add_argument("action", choices="enter info sim test gui phone canary offer finish probe".split())
     parser.add_argument("--discard-build", action="store_true")
     parser.add_argument("args", nargs="*")
     opts = parser.parse_args()
@@ -214,11 +302,15 @@ def main():
     owner = hashlib.sha256(str(gitdir).encode()).hexdigest()
     HOME.mkdir(parents=True, exist_ok=True)
     # Commands in a given worktree serialize, including finish during tests.
-    with lock(HOME / (owner + ".lock")):
+    with lock(HOME / (owner + ".lock"), wait=opts.action != "offer") as lease:
+        if not lease:
+            return skip_offer("worktree busy")
         active = gitdir / "muffly-lab"
         if not active.exists():
             if opts.action == "finish":
                 return
+            if opts.action == "offer":
+                return skip_offer("no session")
             if opts.action != "enter":
                 raise SystemExit("Run lab enter first")
             sid = uuid.uuid4().hex
@@ -227,7 +319,7 @@ def main():
             admit(HOME, directory)
             build = directory / "DerivedData"
             build.mkdir()
-            state = dict(id=sid, tree=str(Path.cwd()), build=str(build),
+            state = dict(id=sid, tree=str(Path.cwd()), build=str(build), thread=os.getenv("CODEX_THREAD_ID"),
                          head=output("git", "rev-parse", "HEAD"))
             save(directory / "session.json", state)
             save(active, sid)
