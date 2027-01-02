@@ -40,7 +40,7 @@ def exercise(bin_dir, temp):
 
     owner, batch, parent = [str(uuid4()) for _ in range(3)]
     claims = json.dumps(dict(sub=owner, session_id=owner, role="authenticated",
-                             aud="authenticated", is_anonymous=False))
+                             aud="authenticated", is_anonymous=False, exp=int(time.time()) + 600))
     session = f"""begin; set local role authenticated; set local "request.jwt.claims" = '{claims}'; """
 
     def race(first, second, conflict=None):

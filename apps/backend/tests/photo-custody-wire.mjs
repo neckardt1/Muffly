@@ -34,7 +34,7 @@ async function replay(calls) {
     return db.transaction(async tx=>{
       await tx.exec('set local role authenticated');
       await tx.query("select set_config('request.jwt.claims',$1,true)",[JSON.stringify({
-        sub:owner,session_id:owner,role:'authenticated',aud:'authenticated',is_anonymous:false
+        sub:owner,session_id:owner,role:'authenticated',aud:'authenticated',is_anonymous:false,exp:Math.floor(Date.now()/1000)+600
       })]);
       return (await tx.query(`select public.${op}(${names.map((k,i)=>k+'=>$'+(i+1)).join(',')}) data`,args)).rows[0].data;
     });

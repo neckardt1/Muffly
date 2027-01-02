@@ -120,6 +120,19 @@ revoke all on function photos.guard_retained() from public,anon,authenticated,se
 create trigger guard_retained before insert or update on photos.jobs
   for each row execute function photos.guard_retained();
 
+-- PostgREST may allow clock skew on exp. This trial must use the signed
+-- cutoff as well as browser_owner's live session, owner and client checks.
+create function photos.check_retained_expiry() returns void
+language plpgsql stable set search_path='' as $$
+declare expiry jsonb := nullif(current_setting('request.jwt.claims',true),'')::jsonb->'exp';
+begin
+  if jsonb_typeof(expiry) is distinct from 'number'
+      or (expiry::text)::numeric <= extract(epoch from statement_timestamp()) then
+    raise exception using errcode='42501',message='Photos session expired. Sign in again.';
+  end if;
+end $$;
+revoke all on function photos.check_retained_expiry() from public,anon,authenticated,service_role;
+
 -- Register the complete ordered camera manifest atomically before any upload.
 -- A legacy or partial batch may already have been cleaned. Never adopt it.
 create function public.photo_begin_retained_v1(p_owner uuid,p_batch uuid,p_parts jsonb,p_focus_note text default null)
@@ -128,6 +141,7 @@ declare actor uuid := neckardt_mcp.browser_owner(); part jsonb; n int := 0; i in
   note text := nullif(btrim(p_focus_note,E' \t\n\r'),''); formats text[]; job uuid;
 begin
   if actor is distinct from p_owner then raise exception 'Account changed'; end if;
+  perform photos.check_retained_expiry();
   if p_batch is null or jsonb_typeof(p_parts) is distinct from 'array'
       or jsonb_array_length(p_parts) not between 1 and 10000 or length(note)>2000 then
     raise exception 'Invalid original manifest';
@@ -191,6 +205,7 @@ begin
   select * into j from photos.jobs where owner_id=actor and id::text=split_part(p_name,'/',2);
   if not found or not exists(select from photos.retained_batches where owner_id=actor and batch_id=j.batch_id)
      then return null; end if;
+  perform photos.check_retained_expiry();
   if j.part is not null then
     return exists(select from photos.originals where owner_id=actor and parent=j.id
       and p_name=photos.prefix(j)||'preview/'||slot||'.jpg');
@@ -236,6 +251,7 @@ returns jsonb language plpgsql stable security definer set search_path='' as $$
 declare actor uuid := neckardt_mcp.browser_owner();
 begin
   if actor is distinct from p_owner then raise exception 'Account changed'; end if;
+  perform photos.check_retained_expiry();
   if p_sha256 is not null and (cardinality(p_sha256) not between 1 and 256 or array_ndims(p_sha256)<>1
       or exists(select from unnest(p_sha256) d where d is null or d !~ '^[0-9a-f]{64}$')) then
     raise exception 'Invalid history query';
@@ -253,6 +269,7 @@ language plpgsql stable security definer set search_path='' as $$
 declare actor uuid := neckardt_mcp.browser_owner(); snapshot jsonb;
 begin
   if actor is distinct from p_owner then raise exception 'Account changed'; end if;
+  perform photos.check_retained_expiry();
   select jsonb_build_object('owner',actor,'batch',b.id,'phase',b.phase,'waiting',b.waiting,
     'revision',case when b.phase='ready' then coalesce(b.edit_set,b.preview_set) end,
     'lock',r.lock_id,'locked_at',r.locked_at,'can_delete',false,'frames',(
@@ -299,6 +316,7 @@ returns uuid language plpgsql security definer set search_path='' as $$
 declare actor uuid := neckardt_mcp.browser_owner(); b photos.batches; r photos.retained_batches; token uuid;
 begin
   if actor is distinct from p_owner then raise exception 'Account changed'; end if;
+  perform photos.check_retained_expiry();
   select * into b from photos.batches where owner_id=actor and id=p_batch for update;
   select * into r from photos.retained_batches where owner_id=actor and batch_id=p_batch for update;
   if not found or not b.directed or b.phase<>'ready' or b.waiting is not null or b.auto_save_tenths is distinct from 0
@@ -352,6 +370,7 @@ returns jsonb language plpgsql security definer set search_path='' as $$
 declare actor uuid := neckardt_mcp.browser_owner(); a photos.write_attempts; dispatch boolean := false; path text; source_present boolean;
 begin
   if actor is distinct from p_owner then raise exception 'Account changed'; end if;
+  perform photos.check_retained_expiry();
   if p_attempt is null or (p_action in ('start','uncertain','saved','failed')) is not true
       or (p_action='saved')<>(p_receipt is not null) then raise exception 'Invalid export event'; end if;
   select photos.export_path(j,'result'),photos.retained_raw_present(j) into path,source_present
