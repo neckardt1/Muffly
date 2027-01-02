@@ -30,7 +30,7 @@ test('retained camera imports across restart, curation, lock and PhotoKit outbox
     await tx.exec(ticket ? 'set local role anon' : 'set local role authenticated');
     await tx.query("select set_config('request.headers',$1,true)",[JSON.stringify({'x-photo-ticket':ticket})]);
     if (!ticket) await tx.query("select set_config('request.jwt.claims',$1,true)",[JSON.stringify({
-      sub:user,session_id:user,role:'authenticated',aud:'authenticated',is_anonymous:false,...claims
+      sub:user,session_id:user,role:'authenticated',aud:'authenticated',is_anonymous:false,exp:Math.floor(Date.now()/1000)+600,...claims
     })]);
     return (await tx.query(sql,args)).rows;
   });
@@ -97,6 +97,21 @@ test('retained camera imports across restart, curation, lock and PhotoKit outbox
     for(const f of view.frames) await put(f.preview);
     assert.equal(await get(preview(left,1),other),0);
     assert.equal(await get(preview(left,1)),1);
+  });
+
+  await t.test('retained calls fail closed when the signed expiry is absent, invalid or past',async()=>{
+    const expired={exp:Math.floor(Date.now()/1000)-1};
+    const query=(sql,args,claims=expired)=>session(owner,sql,args,null,claims);
+    for(const exp of [undefined,null,0,'9000000000',{},expired.exp])
+      await assert.rejects(query('select public.photo_history_v1($1)',[owner],{exp}),/expired/);
+    await assert.rejects(query('select public.photo_begin_retained_v1($1,$2,$3)',
+      [owner,uuid(),JSON.stringify([{job:uuid(),frames:[first]}])]),/expired/);
+    await assert.rejects(query('select public.photo_retained_v1($1,$2)',[owner,batch]),/expired/);
+    await assert.rejects(query('select public.photo_lock_v1($1,$2,null,null)',[owner,batch]),/expired/);
+    await assert.rejects(query("select public.photo_export_v1($1,$2,null,1,null,null,'start')",[owner,batch]),/expired/);
+    await assert.rejects(query('select public.photo_retained_path_v1($1)',[preview(left,0)]),/expired/);
+    assert.equal((await history()).length,1);
+    assert.equal((await snapshot()).lock,null);
   });
 
   await t.test('withdrawing optional evidence cannot withdraw a retained original or decide a frame',async()=>{
@@ -219,7 +234,7 @@ test('retained camera imports across restart, curation, lock and PhotoKit outbox
       await tx.query('delete from photos.originals where owner_id=$1 and batch_id=$2 and frame=5',[owner,batch]);
       await tx.exec('set local role authenticated');
       await tx.query("select set_config('request.jwt.claims',$1,true)",[JSON.stringify({
-        sub:owner,session_id:owner,role:'authenticated',aud:'authenticated',is_anonymous:false
+        sub:owner,session_id:owner,role:'authenticated',aud:'authenticated',is_anonymous:false,exp:Math.floor(Date.now()/1000)+600
       })]);
       await tx.query('select public.photo_lock_v1($1,$2,$3,$4)',[owner,batch,finalCatalog,JSON.stringify(plan.slice(0,4))]);
     }),/explicit/);
