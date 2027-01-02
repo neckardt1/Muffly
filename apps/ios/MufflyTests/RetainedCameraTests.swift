@@ -1,0 +1,344 @@
+#if DEBUG
+import CryptoKit
+import Foundation
+import os
+import Photos
+import Testing
+import UIKit
+@testable import Muffly
+
+private final class CustodyWire: URLProtocol, SyntheticCustodyTransport {
+    typealias Object = [String: Any]
+    struct State: @unchecked Sendable {
+        var owner = "", batch = ""
+        var revision = UUID().uuidString.lowercased()
+        var lock: String?
+        var frames = [Object]()
+        var requests = [Object]()
+        var downloads = [String]()
+        var jpeg = Data()
+        var lose: String?
+        var corrupt = false
+        var swapped = false
+
+        mutating func respond(_ request: URLRequest, body: Data) throws -> (Int, Data) {
+            func json(_ value: Any) throws -> (Int, Data) {
+                (200, try JSONSerialization.data(withJSONObject: value, options: .fragmentsAllowed))
+            }
+            guard request.url?.host == "custody.invalid", request.value(forHTTPHeaderField: "Authorization") == "Bearer synthetic",
+                  let url = request.url else { return (403, Data()) }
+            if request.httpMethod == "GET" {
+                downloads.append(url.path)
+                var bytes = jpeg
+                if corrupt { bytes[bytes.endIndex - 1] ^= 1 }
+                return (200, bytes)
+            }
+            let args = try JSONSerialization.jsonObject(with: body) as! Object
+            let op = url.lastPathComponent
+            requests.append(["op":op,"args":args])
+            if op == "photo_begin_retained_v1" {
+                owner = args["p_owner"] as! String
+                batch = args["p_batch"] as! String
+                if !frames.isEmpty { return try json(batch) }
+                for (part, group) in (args["p_parts"] as! [Object]).enumerated() {
+                    for (slot, original) in (group["frames"] as! [Object]).enumerated() {
+                        let parent = group["job"] as! String
+                        let number = frames.count + 1
+                        let id = UUID().uuidString.lowercased()
+                        var row: Object = ["parent":parent,"slot":slot,"frame":number,"part":part,
+                            "preview":"\(owner)/\(parent)/preview/\(slot).jpg", "registered_complete":false,
+                            "stage":number == 3 ? "rejected" : "ready","source":number == 3 ? "card_only" : "stored"]
+                        for key in ["review","edit","edition","result_sha256","decision","attempt","write","receipt","result"] {
+                            row[key] = NSNull()
+                        }
+                        if number != 3 {
+                            row["edit"] = id
+                            row["edition"] = 1
+                            row["result_sha256"] = SHA256.hash(data: jpeg).map { String(format: "%02x",$0) }.joined()
+                            row["review"] = "\(owner)/\(id)/review-1.jpg"
+                        }
+                        frames.append(row.merging(original) { a,_ in a })
+                    }
+                }
+                return try json(batch)
+            }
+            guard (args["p_owner"] as? String) == owner else { return (403, Data()) }
+            if op == "photo_history_v1" { return try json([["batch":batch]]) }
+            guard (args["p_batch"] as? String) == batch else { return (403, Data()) }
+            if op == "photo_retained_v1" {
+                let answer: Object = ["owner":swapped ? UUID().uuidString : owner,"batch":batch,"revision":revision,
+                    "phase":"ready","can_delete":false,"frames":frames,"lock":lock as Any]
+                return try json(answer)
+            }
+            if op == "photo_lock_v1" {
+                guard (args["p_revision"] as? String) == revision else { return (409,Data()) }
+                lock = lock ?? UUID().uuidString.lowercased()
+                for (index, decision) in (args["p_decisions"] as! [Object]).enumerated() {
+                    frames[index]["decision"] = decision["decision"]
+                    if decision["decision"] as? String == "save" {
+                        let edit = frames[index]["edit"] as! String
+                        frames[index]["result"] = "\(owner)/\(edit)/result-1.jpg"
+                    }
+                }
+                if lose == "lock" { lose = nil; throw URLError(.timedOut) }
+                return try json(lock!)
+            }
+            guard op == "photo_export_v1", args["p_lock"] as? String == lock else { return (403,Data()) }
+            let i = (args["p_frame"] as! Int) - 1
+            let action = args["p_action"] as! String
+            let nonce = args["p_attempt"] as! String
+            if action == "start", let previous = frames[i]["attempt"] as? String,
+               frames[i]["write"] as? String != "failed" {
+                guard nonce == previous else { return (409,Data()) }
+                return try json(["attempt":nonce,"state":"writing","dispatch":false,"receipt":NSNull()] as Object)
+            }
+            let state = action == "start" ? "writing" : action
+            frames[i]["attempt"] = nonce
+            frames[i]["write"] = state
+            frames[i]["receipt"] = args["p_receipt"]
+            if lose == action { lose = nil; throw URLError(.timedOut) }
+            return try json(["attempt":nonce,"state":state,"dispatch":action=="start","receipt":args["p_receipt"]!] as Object)
+        }
+    }
+
+    static let state = OSAllocatedUnfairLock(initialState: State())
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        do {
+            var data = request.httpBody ?? Data()
+            if let stream = request.httpBodyStream {
+                stream.open()
+                defer { stream.close() }
+                var bytes = [UInt8](repeating: 0, count: 8192)
+                while stream.hasBytesAvailable {
+                    let count = stream.read(&bytes, maxLength: bytes.count)
+                    if count <= 0 { break }
+                    data.append(contentsOf: bytes.prefix(count))
+                }
+            }
+            let (code, body) = try Self.state.withLock { [request, data] in try $0.respond(request,body:data) }
+            let response = HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: nil,
+                headerFields: ["Content-Type": request.httpMethod=="GET" ? "image/jpeg" : "application/json"])!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: body)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch { client?.urlProtocol(self, didFailWithError: error) }
+    }
+}
+
+@MainActor
+private final class SyntheticDestination: PhotoDestination {
+    var denied = false, fail = false, ambiguous = false, calls = 0
+    var afterWrite: () -> Void = {}
+    func prepare() async throws {
+        if denied { throw PhotoLibrary.AccessDenied() }
+    }
+    func save(_ image: URL, capturedAt: Date?) async throws {
+        calls += 1
+        guard try Data(contentsOf: image) == CustodyWire.state.withLock({ $0.jpeg }) else {
+            throw CameraSelection.Failure.unexpectedResult
+        }
+        if fail { throw NSError(domain: PHPhotosErrorDomain, code: PHPhotosError.Code.notEnoughSpace.rawValue) }
+        if ambiguous { throw CancellationError() }
+        afterWrite()
+    }
+}
+
+@Suite(.serialized)
+@MainActor
+struct RetainedCameraTests {
+    private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    private let owner = UUID()
+    private let wire = CustodyWire.state
+    private let library = SyntheticDestination()
+    private final class Session { var active = true }
+    private let session = Session()
+
+    private func open(_ directory: URL? = nil) throws -> (ImportHistory, SupabasePhotoService, RetainedCameraClient) {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [CustodyWire.self]
+        let server = SupabasePhotoService(userID: owner, session: URLSession(configuration: config), token: { _ in "synthetic" })
+        let db = try ImportHistory(root: directory ?? root, owner: owner)
+        return (db,server,try RetainedCameraClient(history: db, service: server) { session.active })
+    }
+
+    private func copied() async throws -> (ImportHistory, RetainedCameraClient, RetainedSnapshot) {
+        let (db,server,client) = try open()
+        let jpeg = UIGraphicsImageRenderer(size: CGSize(width:48,height:32)).jpegData(withCompressionQuality:0.8) { c in
+            UIColor.systemGreen.setFill()
+            c.fill(CGRect(x:0,y:0,width:48,height:32))
+        }
+        wire.withLock { $0 = CustodyWire.State(jpeg: jpeg) }
+        let card = root.appendingPathComponent("card")
+        try FileManager.default.createDirectory(at: card, withIntermediateDirectories: true)
+        for index in 0..<3 {
+            try Data(repeating:UInt8(65+index), count:123).write(to: card.appendingPathComponent("IMG\(index).ARW"))
+        }
+        let pipeline = CameraImport(service: server, destination:nil, history:db)
+        pipeline.requireSelection = true
+        let progress = try await pipeline.run(source: FolderSource(directory:card), copyOnly:true) { _ in }
+        try #require(progress.copied == 3 && progress.safeToUnplug)
+        let batch = try #require(try await db.archive().batches.first?.id)
+        try await client.register(batch)
+        return (db,client,try await client.snapshot(batch))
+    }
+
+    private func lock(_ client: RetainedCameraClient,_ review: RetainedSnapshot) async throws -> RetainedSnapshot {
+        try await client.lock(review, choices:[1:.save,2:.save,3:.reject])
+    }
+
+    @Test func cameraToLockToPartialSavesAndNewInstallation() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (db,client,review) = try await copied()
+        let batch = review.batch
+        for index in 1...3 { _ = try await client.review(review,frame:index) }
+        await #expect(throws: CameraSelection.Failure.self) {
+            try await client.lock(review,choices:[1:.save,2:.reject])
+        }
+        await #expect(throws: CameraSelection.Failure.self) {
+            try await client.lock(review,choices:[1:.save,2:.reject,3:.save])
+        }
+        await #expect(throws: CameraSelection.Failure.self) { try await client.export(batch,frame:1,to:library) }
+        #expect(wire.withLock { $0.downloads.allSatisfy { !$0.contains("result") } })
+        wire.withLock { $0.lose = "lock" }
+        await #expect(throws: (any Error).self) { try await lock(client,review) }
+        let reopened = try open().2
+        let locked = try await lock(reopened,review)
+        #expect(locked.frames.map(\.decision) == [.save,.save,.reject])
+        #expect(try await reopened.export(batch,frame:3,to:library) == .rejected)
+        let good = wire.withLock { $0.frames[0]["result"] as! String }
+        wire.withLock { $0.frames[0]["result"] = good.replacingOccurrences(of:"-1.jpg",with:".jpg") }
+        await #expect(throws: CameraSelection.Failure.self) { try await reopened.export(batch,frame:1,to:library) }
+        wire.withLock { $0.frames[0]["result"] = good }
+        #expect(wire.withLock { $0.downloads.count } == 3)
+        library.denied = true
+        await #expect(throws: PhotoLibrary.AccessDenied.self) { try await reopened.export(batch,frame:1,to:library) }
+        #expect(try await db.retainedWrite(batch,1) == nil)
+        library.denied = false
+        wire.withLock { $0.corrupt = true }
+        await #expect(throws: CameraSelection.Failure.self) { try await reopened.export(batch,frame:1,to:library) }
+        #expect(try await db.retainedWrite(batch,1) == nil)
+        wire.withLock { $0.corrupt = false; $0.lose = "saved" }
+        await #expect(throws: (any Error).self) { try await reopened.export(batch,frame:1,to:library) }
+        #expect(try await db.retainedWrite(batch,1)?.receipt != nil)
+        #expect(try await open().2.export(batch,frame:1,to:library) == .saved)
+        #expect(library.calls == 1)
+        library.fail = true
+        #expect(try await reopened.export(batch,frame:2,to:library) == .failed)
+        #expect(try await open().2.export(batch,frame:2,to:library) == .failed)
+        #expect(library.calls == 2)
+        library.fail = false
+        #expect(try await reopened.export(batch,frame:2,to:library,retryFailure:true) == .saved)
+        #expect(library.calls == 3)
+        #expect(try await db.cameraInventory(batch).complete)
+        let fresh = try open(root.appendingPathComponent("reinstalled")).2
+        let folder = root.appendingPathComponent("reconnected")
+        try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
+        for i in 0..<3 {
+            let original = root.appendingPathComponent("card/IMG\(i).ARW")
+            try FileManager.default.copyItem(at:original,to:folder.appendingPathComponent("renamed-\(i).ARW"))
+        }
+        try Data(repeating: 1, count: 123).write(to:folder.appendingPathComponent("IMG0.ARW"))
+        let source = FolderSource(directory:folder)
+        defer { source.disconnect() }
+        let files = try await source.connect().files
+        let matches = try await fresh.reconnect(files,on:source)
+        #expect(matches.count == 3)
+        #expect(files.first(where: { $0.name == "IMG0.ARW" }).map { matches[$0.id] == nil } == true)
+        let recovered = matches.values.flatMap { $0 }.sorted { $0.frame.frame < $1.frame.frame }
+        #expect(recovered.map(\.frame.write) == [.saved,.saved,nil])
+        #expect(recovered.last?.frame.decision == .reject)
+        #expect(wire.withLock { $0.requests.filter { $0["op"] as? String == "photo_history_v1" }.count } == 1)
+        #expect(try await fresh.export(batch,frame:1,to:library) == .saved && library.calls == 3)
+        let body = try wire.withLock { try JSONSerialization.data(withJSONObject:$0.requests) }
+        #expect(!String(decoding:body,as:UTF8.self).contains("IMG"))
+        Attachment.record(body,named:"synthetic-retained-rpcs.json")
+    }
+
+    @Test func staleOwnerLateCallbackAndRestartReplay() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (db,client,review) = try await copied()
+        let batch = review.batch
+        let live = SupabasePhotoService(userID:owner,token:{ _ in "unused" })
+        #expect(throws:CameraSelection.Failure.self) {
+            try RetainedCameraClient(history:db,service:live) { true }
+        }
+        let prior = try open().1
+        let wrong = try ImportHistory(root:root,owner:UUID())
+        #expect(throws:CameraSelection.Failure.self) {
+            try RetainedCameraClient(history:wrong,service:prior) { true }
+        }
+        wire.withLock { $0.swapped = true }
+        await #expect(throws:CameraSelection.Failure.self) { try await client.snapshot(batch) }
+        wire.withLock { $0.swapped = false; $0.revision = UUID().uuidString.lowercased() }
+        await #expect(throws:PhotoServiceError.self) { try await lock(client,review) }
+        _ = try await lock(client,client.snapshot(batch))
+        library.afterWrite = { session.active = false }
+        await #expect(throws:CameraSelection.Failure.self) { try await client.export(batch,frame:1,to:library) }
+        #expect(library.calls == 1)
+        #expect(try await db.retainedWrite(batch,1)?.receipt != nil)
+        #expect(wire.withLock { $0.frames[0]["write"] as? String == "writing" })
+        session.active = true
+        #expect(try await open().2.export(batch,frame:1,to:library) == .saved)
+        #expect(library.calls == 1)
+        wire.withLock { $0.lose = "start" }
+        await #expect(throws:(any Error).self) { try await client.export(batch,frame:2,to:library) }
+        #expect(try await open().2.export(batch,frame:2,to:library,retryFailure:true) == .checkPhotos)
+        #expect(library.calls == 1)
+    }
+
+    @Test func lockedRAWLossRepairAndUncertainCallback() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (db,client,review) = try await copied()
+        let batch = review.batch
+        _ = try await lock(client,review)
+        let id = review.frames[0].identity
+        let local = try await db.cameraInventory(batch)
+        let raw = try #require(local.frames.first { $0.parent == id.parent && $0.slot == id.slot }?.local)
+        try Data(repeating:0,count:Int(id.bytes)).write(to:raw,options:.atomic)
+        await #expect(throws:CameraSelection.Failure.self) { try await client.export(batch,frame:1,to:library) }
+        #expect(library.calls == 0)
+        let folder = root.appendingPathComponent("card")
+        let pipeline = CameraImport(service:try open().1,destination:nil,history:db)
+        let names = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys:nil)
+        for name in names where name.pathExtension == "ARW" {
+            try FileManager.default.moveItem(at:name,to:folder.appendingPathComponent(UUID().uuidString+".ARW"))
+        }
+        let recovered = try await pipeline.run(source:FolderSource(directory:folder),copyOnly:true) { _ in }
+        #expect(recovered.recovered == 1)
+        library.ambiguous = true
+        #expect(try await client.export(batch,frame:1,to:library) == .checkPhotos)
+        #expect(try await open().2.export(batch,frame:1,to:library,retryFailure:true) == .checkPhotos)
+        #expect(try await db.retainedWrite(batch,1)?.receipt == nil)
+        #expect(library.calls == 1)
+        #expect(try Data(contentsOf:raw).first == 0)
+    }
+
+    #if targetEnvironment(simulator)
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["MUFFLY_SYNTHETIC_CUSTODY_PHOTOS"] == "1"))
+    func syntheticPhotoKitCallbackOnPrivateSimulator() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (db,client,review) = try await copied()
+        _ = try await lock(client,review)
+        let batch = review.batch
+        if PHPhotoLibrary.authorizationStatus(for:.addOnly) == .denied {
+            await #expect(throws:PhotoLibrary.AccessDenied.self) {
+                try await client.export(batch,frame:1,to:PhotoLibrary())
+            }
+            #expect(try await db.retainedWrite(batch,1) == nil)
+            return
+        }
+        try #require(PHPhotoLibrary.authorizationStatus(for:.addOnly) == .authorized)
+        #expect(try await client.export(batch,frame:1,to:PhotoLibrary()) == .saved)
+        let saved = try #require(try await db.retainedWrite(batch,1)?.receipt)
+        #expect(try await open().2.export(batch,frame:1,to:PhotoLibrary()) == .saved)
+        #expect(try await db.retainedWrite(batch,1)?.receipt == saved)
+        #expect(wire.withLock { $0.downloads.count } == 1)
+        let body = try wire.withLock { try JSONSerialization.data(withJSONObject:$0.requests) }
+        Attachment.record(body,named:"synthetic-photokit-rpcs.json")
+    }
+    #endif
+}
+#endif

@@ -374,6 +374,26 @@ final class SupabasePhotoService: PhotoService {
     }
     #endif
 
+    #if DEBUG
+    var canRehearseCustody: Bool {
+        let protocols = session.configuration.protocolClasses
+        return transfers == nil && protocols?.count == 1 && protocols?.first is SyntheticCustodyTransport.Type
+    }
+
+    func custody(_ method: RetainedRPC, body: Data,
+                 validate: @escaping @MainActor () async throws -> Void) async throws -> Data {
+        guard canRehearseCustody else { throw CancellationError() }
+        return try await send("rest/v1/rpc/photo_\(method.rawValue)_v1", type: "application/json",
+                              body: body, beforeSend: validate)
+    }
+
+    func custodyThumbnail(_ path: String, to file: URL) async throws {
+        guard canRehearseCustody, path.hasPrefix(owner + "/"), path.hasSuffix(".jpg"),
+              !path.contains(".."), !path.contains("result") else { throw CancellationError() }
+        try await send("storage/v1/object/authenticated/photos/" + path, download: file)
+    }
+    #endif
+
     func sendDiagnostics(_ events: [PhotoDiagnostic]) async throws -> [PhotoDiagnostic.Outcome] {
         guard !PhotoNetworkPolicy.waitsForWiFi(allowsCellular: allowCellular(), wifiOrWired: wifiOrWired())
         else { throw URLError(.notConnectedToInternet) }
@@ -630,6 +650,11 @@ final class SupabasePhotoService: PhotoService {
                          _ video: UUID?, _ queued: @MainActor () -> Void,
                          _ beforeSend: (@MainActor () async throws -> Void)? = nil) async throws -> Data {
         var request = URLRequest(url: PhotoProject.url.appending(path: path), cachePolicy: .reloadIgnoringLocalCacheData)
+        #if DEBUG
+        if canRehearseCustody {
+            request.url = URL(string: "https://custody.invalid")!.appending(path: path)
+        }
+        #endif
         request.httpMethod = download == nil ? "POST" : "GET"
         request.setValue(PhotoProject.key, forHTTPHeaderField: "apikey")
         request.setValue(type, forHTTPHeaderField: "Content-Type")
@@ -689,6 +714,9 @@ final class SupabasePhotoService: PhotoService {
             #if DEBUG || MUFFLY_EVIDENCE_CANARY
             // Re-poll a fresh page on the next handoff after an auth failure.
             if code == 401 && path.hasPrefix("rest/v1/rpc/photo_evidence_") { throw PhotoServiceError.http(401) }
+            #endif
+            #if DEBUG
+            if code == 401 && canRehearseCustody { throw PhotoServiceError.http(401) }
             #endif
             if code == 401 && !refresh { continue }
             if code == 400, let error = try? JSONSerialization.jsonObject(with: data) as? [String: Any],

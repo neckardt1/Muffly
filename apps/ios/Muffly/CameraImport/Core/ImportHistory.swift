@@ -1544,6 +1544,36 @@ actor ImportHistory {
     }
 }
 
+
+#if DEBUG
+// Only the intercepted custody trial uses this outbox. Opening a normal
+// account does not install a table or mutate any historical import.
+extension ImportHistory {
+    func retainedWrite(_ batch: UUID, _ frame: Int) throws -> RetainedWrite? {
+        try query("""
+            CREATE TABLE IF NOT EXISTS retained_trial(
+                batch TEXT, frame INTEGER, payload BLOB NOT NULL, PRIMARY KEY(batch,frame))
+            """)
+        var result: RetainedWrite?
+        try query("SELECT payload FROM retained_trial WHERE batch=? AND frame=?",
+                  [batch.uuidString, String(frame)]) { row in
+            guard let bytes = sqlite3_column_blob(row, 0) else { throw HistoryError() }
+            result = try JSONDecoder().decode(RetainedWrite.self,
+                from: Data(bytes: bytes, count: Int(sqlite3_column_bytes(row, 0))))
+        }
+        return result
+    }
+
+    func checkpointRetained(_ next: RetainedWrite, replacing prior: RetainedWrite?) throws {
+        try transaction {
+            guard next.owner == owner, try retainedWrite(next.batch, next.frame) == prior else { throw HistoryError() }
+            try query("INSERT OR REPLACE INTO retained_trial VALUES (?,?,?)",
+                      [next.batch.uuidString, String(next.frame)], try JSONEncoder().encode(next))
+        }
+    }
+}
+#endif
+
 // MARK: - Final camera selection
 
 extension ImportHistory {

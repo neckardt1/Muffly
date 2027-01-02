@@ -50,15 +50,33 @@ alter table photos.jobs add column custody jsonb,
 
 create function photos.guard_retained() returns trigger
 language plpgsql set search_path='' as $$
-declare f photos.originals;
+declare f photos.originals; declaration jsonb;
 begin
+  if tg_op='UPDATE' and old.batch_id is not null
+      and (new.owner_id,new.batch_id,new.id,new.part,new.source_job,new.formats) is distinct from
+          (old.owner_id,old.batch_id,old.id,old.part,old.source_job,old.formats)
+      and exists(select from photos.retained_batches where owner_id=old.owner_id and batch_id=old.batch_id) then
+    raise exception 'Retained member changed';
+  end if;
   if new.batch_id is null or not exists(select from photos.retained_batches
       where owner_id=new.owner_id and batch_id=new.batch_id) then return new; end if;
   if new.cleaned or new.available_at is not null or new.choice is not null or new.receipt is not null
       or new.confirmed_at is not null or new.stage in ('saved','cancelled') then
     raise exception 'Retained import requires owner lock and export receipt';
   end if;
-  if new.source_job is not null then
+  if new.source_job is null then
+    -- The legacy begin RPC can replay a registered part. It must never
+    -- introduce a different member, even before the part index is checked.
+    if tg_op='INSERT' or old.batch_id is null then
+      select manifest->new.part into declaration from photos.retained_batches
+        where owner_id=new.owner_id and batch_id=new.batch_id;
+      if new.part is null or new.part<0 or declaration->>'job' is distinct from new.id::text
+          or new.formats is distinct from array(select v->>'format'
+            from jsonb_array_elements(declaration->'frames') with ordinality e(v,n) order by n) then
+        raise exception 'Undeclared retained part';
+      end if;
+    end if;
+  else
     if tg_op='INSERT' then
       update photos.originals set edit=new.id where owner_id=new.owner_id and batch_id=new.batch_id
         and frame=new.frame and parent=new.source_job and edit is null and format=new.formats[1]
@@ -283,7 +301,11 @@ begin
     return r.lock_id;
   end if;
   perform from photos.jobs where owner_id=actor and batch_id=p_batch order by id for update;
-  if jsonb_typeof(p_decisions) is distinct from 'array' or jsonb_array_length(p_decisions) <>
+  if b.parts<>jsonb_array_length(r.manifest) or b.parts<>(select count(*) from photos.jobs
+      where owner_id=actor and batch_id=p_batch and part is not null)
+      or jsonb_typeof(p_decisions) is distinct from 'array'
+      or jsonb_array_length(p_decisions)<>(select sum(jsonb_array_length(value->'frames')) from jsonb_array_elements(r.manifest))
+      or jsonb_array_length(p_decisions) <>
       (select count(*) from photos.originals where owner_id=actor and batch_id=p_batch) then
     raise exception 'Expected one explicit decision per original';
   end if;

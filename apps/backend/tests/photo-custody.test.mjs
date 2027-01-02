@@ -66,6 +66,10 @@ test('retained camera imports across restart, curation, lock and PhotoKit outbox
     assert.equal(await begin(parts),batch);
     assert.equal(await begin(parts),batch);
     await assert.rejects(begin(parts.slice(0,1)),/manifest changed/);
+    await assert.rejects(rpc(owner,'begin_batch',uuid(),['arw'],batch,0,2),/Undeclared|duplicate key/);
+    await assert.rejects(rpc(owner,'begin_batch',uuid(),['arw'],batch,2,3),/Batch changed/);
+    await assert.rejects(db.query("update photos.jobs set part=null where owner_id=$1 and id=$2",[owner,left]),
+      /Retained member changed/);
     const changed=structuredClone(parts);
     changed[0].frames[0].sha256=hash('newbytes');
     await assert.rejects(begin(changed),/manifest changed/);
@@ -121,6 +125,16 @@ test('retained camera imports across restart, curation, lock and PhotoKit outbox
     for(const f of [selected[0],selected[2],selected[4]]) await put(owner+'/'+f.edit+'/raw/0.arw');
   });
 
+  await t.test('an unrendered selected failure has no final catalog and cannot be implicitly dropped',async()=>{
+    const job=selected[0].edit;
+    await db.query("update photos.jobs set stage='failed' where owner_id=$1 and id=$2",[owner,job]);
+    assert.equal((await snapshot()).revision,null);
+    await assert.rejects(lock(previews,decide(selected)),/Review unavailable/);
+    await assert.rejects(rpc(owner,'action',job,'cancelled'),/Retained/);
+    assert.equal((await db.query(batchSQL)).rows.length,0);
+    assert.equal((await snapshot()).frames[0].decision,null);
+  });
+
   const rendered = new Map();
   const render = async()=>{
     const j=await claim();
@@ -134,7 +148,12 @@ test('retained camera imports across restart, curation, lock and PhotoKit outbox
     await db.query('update photos.jobs set rendered=true,ticket=null,until_at=null where ticket=$1',[j.ticket]);
     rendered.set(j.frame,j);
   };
-  for(let i=0;i<4;i++) await render();
+  for(let i=0;i<3;i++) await render();
+  // This one failed child is now the only blocker. The worker cannot
+  // publish an edits catalog until the selected original renders.
+  assert.equal((await db.query(batchSQL)).rows.length,0);
+  await rpc(owner,'action',selected[0].edit,'retry');
+  await render();
   const old=rendered.get(1);
   const edits=await catalog();
   await direct(edits,'reedit',[{frame:1,ev:0.3}]);
@@ -147,6 +166,9 @@ test('retained camera imports across restart, curation, lock and PhotoKit outbox
   let token;
   await t.test('Storage blocks pre-lock downloads, legacy receipts and stale editions',async()=>{
     assert.equal(ready.phase,'ready');
+    assert.equal(ready.frames[2].stage,'rejected');
+    assert.equal(ready.frames[2].decision,null);
+    assert.ok(ready.frames[2].result_sha256);
     assert.equal(ready.revision,finalCatalog);
     assert.equal(ready.frames[0].edition,1);
     assert.equal(ready.frames[0].result_sha256,hash(rendered.get(1).result));
@@ -183,6 +205,16 @@ test('retained camera imports across restart, curation, lock and PhotoKit outbox
         {slot:2},{decision:'auto'}].map(change=>[{...plan[0],...change},...plan.slice(1)])
     ]) await assert.rejects(lock(finalCatalog,invalid),/stale|explicit/);
     assert.equal((await snapshot()).lock,null);
+    // Simulate loss of a journal occurrence. A shorter matching plan must
+    // still be rejected against the original declaration.
+    await assert.rejects(db.transaction(async tx=>{
+      await tx.query('delete from photos.originals where owner_id=$1 and batch_id=$2 and frame=5',[owner,batch]);
+      await tx.exec('set local role authenticated');
+      await tx.query("select set_config('request.jwt.claims',$1,true)",[JSON.stringify({
+        sub:owner,session_id:owner,role:'authenticated',aud:'authenticated',is_anonymous:false
+      })]);
+      await tx.query('select public.photo_lock_v1($1,$2,$3,$4)',[owner,batch,finalCatalog,JSON.stringify(plan.slice(0,4))]);
+    }),/explicit/);
     const rollback=await session(owner,"select public.photo_retained_v1($1,$2) data",[owner,batch]);
     assert.ok(rollback[0].data.frames.every(f=>!f.decision));
     token=await lock(finalCatalog,plan);

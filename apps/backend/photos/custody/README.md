@@ -30,6 +30,14 @@ Use a signed-in browser or native owner session. Pass the expected `p_owner` on 
 
 The server trusts the signed-in client's callback record. Apple does not attest the write to this server. An interrupted attempt with no surviving proof remains on hold. Network failures, permission denial and an unavailable service must preserve every pending local original. No fallback to legacy delivery is safe for registered imports.
 
+## Inactive iPhone integration
+
+Debug `RetainedCameraClient` accepts only a session with the synthetic URL interceptor, no background transfers and the matching owner journal. Requests use an invalid host. There is no registration from the normal import loop. The private rehearsal uses `CameraImport.run(copyOnly:)` with review required, verifies every local occurrence and sends the ordered manifest. Review uses bounded JPEGs. A complete selection unlocks full downloads for approved editions only. The client hashes the actual download and rechecks original custody immediately before handing a private snapshot to Photos.
+
+A per-owner SQLite record protects the attempt and callback across a restart. A late successful callback is written to that owner's journal even if the session changed. Only the matching signed-in session may replay it. On an explicit reconnect the client hashes each candidate once, queries up to 256 digests per page, reads each matching batch once and returns every occurrence. Unrecognized bytes are left unmatched. A new installation can recover the registered decisions and receipts. Restoring missing journal slots and unattended routing of a live queue remain outside this rehearsal.
+
+A preview omission has no edit job. An edit Dot declines after rendering has an edition and output hash but no saveable result. Both still require explicit owner rejection to finalize. In the current directed protocol `batch.sql` waits for every selected non-cancelled render. Protected jobs forbid cancellation. An unrendered failure therefore has no final catalog, blocks lock and needs recovery or retry. Never turn a failure into an owner rejection.
+
 ## Boundaries
 
 - The server denies legacy choice, cancellation and delivery acknowledgements for protected jobs. Existing status RPCs may still name a path. Storage enforces download access. A protected terminal job has a null ticket and a nonexpiring hold so even older cleanup workers cannot claim it. A restrictive delete policy independently blocks cleanup with a worker ticket. The existing worker checks the selected RAW and any recovered result bytes, with local rendering for protected jobs.
@@ -46,3 +54,5 @@ python3 -B apps/backend/tests/photo-custody-postgres.py /path/to/postgresql/bin
 ```
 
 The first test uses PGlite with every committed migration and the optional evidence trial. The second creates a temporary socket-only PostgreSQL cluster with synthetic auth and Storage rows. It runs actual worker claims and processing with fixture bytes and a stub decoder, forces competing sessions to wait on row locks, then crashes and restarts only its own test cluster. Neither test needs hosted credentials, phone media or a paid renderer.
+
+Use the [native lab](../../../../tests/README.md) for `tests/lab test RetainedCameraTests`. On the private simulator only, an opt-in copy of the Debug test run with `MufflyTests.EnvironmentVariables.MUFFLY_SYNTHETIC_CUSTODY_PHOTOS` set to `1` also checks add-only denial or an actual PhotoKit callback with a generated JPEG. The physical test target uses a synthetic destination. Export XCTest attachments to a private folder with `xcrun xcresulttool export attachments`. Run `node apps/backend/tests/photo-custody-wire.mjs <folder>` to replay the synthetic requests in PGlite. Only the fresh server-issued child and lock UUIDs are substituted. This tests the wire fields and decisions. It does not exercise hosted auth or a live camera.
