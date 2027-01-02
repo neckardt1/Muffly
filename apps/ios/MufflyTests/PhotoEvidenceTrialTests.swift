@@ -120,7 +120,13 @@ struct PhotoEvidenceTrialTests {
         func connect(skippingMetadataFor _: Set<String>) async throws -> CameraCatalog {
             CameraCatalog(name: "Test camera", files: [file])
         }
+        var beforeCopy: (() -> Void)?
+        func rawDigest(_ file: CameraFile) async throws -> String {
+            SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        }
         func download(_ file: CameraFile, to directory: URL) async throws -> URL {
+            beforeCopy?()
+            try Task.checkCancellation()
             let url = directory.appendingPathComponent(file.name)
             try bytes.write(to: url)
             return url
@@ -128,8 +134,11 @@ struct PhotoEvidenceTrialTests {
         func disconnect() {}
     }
 
-    @Test(arguments: [true, false])
-    func foregroundOfferDuringTransfer(newImport: Bool) async throws {
+    enum Scan: CaseIterable { case camera, restored, paused, reopened, queue }
+
+    @Test(arguments: Scan.allCases)
+    func foregroundOfferDuringTransfer(scan: Scan) async throws {
+        let newImport = scan == .camera || scan == .restored
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -138,7 +147,7 @@ struct PhotoEvidenceTrialTests {
         let data = BurstFixtures.embedded(preview)
         let file = CameraFile(id: "usb|synthetic|DCIM|test.arw|\(data.count)|10",
                               name: "test.arw", folder: "DCIM", byteCount: Int64(data.count), capturedAt: nil)
-        if !newImport {
+        if scan == .queue {
             let history = try ImportHistory(root: root, owner: owner)
             let job = PhotoJob(shots: [Shot(original: file, companion: nil)], started: true,
                                batch: batch, part: .init(index: 0, count: 1), directed: true)
@@ -157,10 +166,28 @@ struct PhotoEvidenceTrialTests {
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
         let client = SupabasePhotoService(userID: owner, session: session) { _ in "synthetic" }
-        let model = ImportModel(service: client, root: root)
+        var model = ImportModel(service: client, root: root)
         defer { EvidenceWire.releasePreview(); model.stop() }
-        if newImport { model.read(.camera, source: TestCamera(data, file)) }
-        else { await model.resumeSaved() }
+        let camera = TestCamera(data, file)
+        let folder = ImportModel.Input.folder(root.appendingPathComponent("simulated-card"))
+        switch scan {
+        case .queue: await model.resumeSaved()
+        case .camera: model.read(.camera, source: camera)
+        case .restored: model.read(folder, restored: true, source: camera)
+        case .paused, .reopened:
+            // Interrupt after enqueue, before the first RAW has been staged.
+            var interrupted = false
+            camera.beforeCopy = { interrupted = model.pauseCameraIfNeeded() }
+            model.read(folder, restored: true, source: camera)
+            for _ in 0..<250 where !interrupted { try await Task.sleep(for: .milliseconds(10)) }
+            camera.beforeCopy = nil
+            try #require(interrupted)
+            let history = try ImportHistory(root: root, owner: owner)
+            let waiting = try await history.catalogState().interrupted
+            try #require(waiting.count == 1)
+            if scan == .reopened { model = ImportModel(service: client, root: root) }
+            model.read(folder, restored: true, source: camera)
+        }
         for _ in 0..<300 where wire.withLock({ $0.held == nil }) { try await Task.sleep(for: .milliseconds(15)) }
         try #require(wire.withLock { $0.held != nil })
         if newImport {
@@ -201,19 +228,32 @@ struct PhotoEvidenceTrialTests {
         let stopped = control()
         await stopped.stop()
         current = true
-        await stopped.allow()
+        await stopped.allow { true }
         #expect(stopped.phase == .stopped && !stopped.confirmedStop)
         current = false
         let closed = control()
-        await closed.allow()
+        await closed.allow { true }
         current = true
         closed.windowClosed()
-        await closed.allow()
+        await closed.allow { true }
         #expect(wire.withLock { $0.permissions.isEmpty })
+        let expired = control()
+        await expired.allow { false }
+        #expect(expired.phase == .closed && wire.withLock { $0.permissions.isEmpty })
+        let interrupted = control()
+        await interrupted.allow { wire.withLock { $0.permissions.isEmpty } }
+        #expect(interrupted.phase == .closed && wire.withLock { $0.permissions == ["prepare"] })
+        wire.withLock { $0 = .init(page: Data()) }
+        let late = control()
+        await late.allow { wire.withLock { !$0.committed } }
+        for _ in 0..<100 where late.phase != .stopped { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(late.confirmedStop && pipeline.evidenceTrial == nil)
+        #expect(wire.withLock { !$0.committed && $0.permissions == ["prepare","approve","revoke"] })
+        wire.withLock { $0 = .init(page: Data("{}".utf8), lose: "approve") }
         let access = control()
-        await access.allow()
+        await access.allow { true }
         #expect(access.phase == .retryStop && pipeline.evidenceTrial == nil)
-        await access.allow()
+        await access.allow { true }
         wire.withLock { $0.lose = "revoke" }
         await access.stop()
         #expect(access.phase == .retryStop)
@@ -222,7 +262,7 @@ struct PhotoEvidenceTrialTests {
         #expect(access.phase == .stopped)
         #expect(wire.withLock { $0.permissions == ["prepare", "approve", "revoke", "revoke"] })
         let next = control()
-        await next.allow()
+        await next.allow { true }
         let live = try #require(pipeline.evidenceTrial)
         #expect(next.phase == .allowed)
         wire.withLock { $0.lose = "revoke" }
@@ -306,7 +346,7 @@ struct PhotoEvidenceTrialTests {
             let wake = ImportModel(service: client, root: root)
             await wake.resumeSaved()
             let control = try #require(wake.detailAccess)
-            await control.allow()
+            await control.allow { true }
             await control.stop()
             #expect(control.phase == .retryStop && control.stopIssue == .unreadable)
             #expect(throws: (any Error).self) { try journal.remember(pending) }
@@ -349,7 +389,7 @@ struct PhotoEvidenceTrialTests {
                               pipeline: pipeline, history: history) { true }
         }
         let lost = control()
-        await lost.allow()
+        await lost.allow { true }
         #expect(lost.phase == .retryStop && wire.withLock { $0.committed })
         lost.invalidate()
         let pending = try #require(try journal.pending())
@@ -392,7 +432,7 @@ struct PhotoEvidenceTrialTests {
         wire.withLock { $0 = .init(page: Data()) }
         let finishing = control()
         duringApproval = { finishing.finishImport() }
-        await finishing.allow()
+        await finishing.allow { true }
         duringApproval = nil
         for _ in 0..<100 where finishing.phase != .stopped { try await Task.sleep(for: .milliseconds(15)) }
         #expect(finishing.phase == .stopped && wire.withLock { $0.permissions == ["prepare", "revoke"] })
@@ -422,7 +462,7 @@ struct PhotoEvidenceTrialTests {
             let pipeline = CameraImport(service: client, destination: nil, history: history)
             let access = PhotoDetailAccess(batch: UUID(), filename: "synthetic.arw", client: client,
                                            pipeline: pipeline, history: history) { true }
-            await access.allow()
+            await access.allow { true }
             try #require(access.phase == .retryStop && wire.withLock { $0.committed })
             try JSONEncoder().encode(try #require(try journal.pending())).write(to: proof, options: .atomic)
             try await Task.sleep(for: .seconds(90))

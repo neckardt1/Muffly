@@ -24,7 +24,7 @@ final class ImportModel {
     private var consumer: CameraImport?
     #if DEBUG || MUFFLY_EVIDENCE_CANARY
     private(set) var detailAccess: PhotoDetailAccess?
-    private var detailCandidate: (owner: UUID, batch: UUID)?
+    private var detailCandidate: (owner: UUID, batch: UUID, reader: UUID, until: ContinuousClock.Instant)?
     #endif
     private(set) var processing = false
     var isRunning: Bool { processing || copying || queuingRetries }
@@ -1175,7 +1175,9 @@ final class ImportModel {
                     capture.newCameraBatch = { [weak model = self] batch in
                         guard let model, model.readerID == id, model.owns(db), !model.stopped,
                               UIApplication.shared.applicationState == .active else { return }
-                        model.detailCandidate = (db.owner, batch)
+                        // Match the server's two-minute offer window even if copying
+                        // stalls before a server request exists. Never renew on resume.
+                        model.detailCandidate = (db.owner, batch, id, .now.advanced(by: .seconds(120)))
                     }
                 }
                 #endif
@@ -1255,6 +1257,9 @@ final class ImportModel {
     }
 
     private func stopReader() {
+        #if DEBUG || MUFFLY_EVIDENCE_CANARY
+        detailCandidate = nil
+        #endif
         readerID = UUID()
         reader?.cancel()
         reader = nil
@@ -1325,9 +1330,11 @@ final class ImportModel {
                         }
                         guard let candidate = model.detailCandidate, candidate.batch == batch,
                               candidate.owner == client.userID else { return }
-                        model.detailCandidate = nil
                         guard open, model.detailAccess == nil, model.owns(db), !model.stopped,
-                              UIApplication.shared.applicationState == .active else { return }
+                              UIApplication.shared.applicationState == .active else {
+                            model.detailCandidate = nil
+                            return
+                        }
                         let access = PhotoDetailAccess(batch: batch, filename: filename, client: client,
                                                        pipeline: pipeline, history: db) {
                             [weak model, weak pipeline] in
@@ -1336,7 +1343,13 @@ final class ImportModel {
                                 (model.testService?.userID ?? model.account.userID) == client.userID
                         }
                         model.detailAccess = access
-                        Task { await access.allow() }
+                        Task { [weak model] in
+                            await access.allow {
+                                model?.detailCandidate?.batch == batch && model?.readerID == candidate.reader &&
+                                    ContinuousClock.now < candidate.until
+                            }
+                            if model?.detailCandidate?.batch == batch { model?.detailCandidate = nil }
+                        }
                     }
                 }
                 #endif
@@ -1395,6 +1408,9 @@ final class ImportModel {
 
     @discardableResult
     func pauseCameraIfNeeded() -> Bool {
+        #if DEBUG || MUFFLY_EVIDENCE_CANARY
+        detailCandidate = nil
+        #endif
         guard input != .sample, reader != nil || usb != nil || cameraFolder.name != nil else { return false }
         if copying && !copy.safeToUnplug {
             cardHint = "Copy interrupted. Reopen Muffly and reconnect the same card to continue."
@@ -1409,7 +1425,6 @@ final class ImportModel {
         cancelResume()
         stopReader()
         #if DEBUG || MUFFLY_EVIDENCE_CANARY
-        detailCandidate = nil
         detailAccess?.finishImport()
         #endif
         setPaused(true)
