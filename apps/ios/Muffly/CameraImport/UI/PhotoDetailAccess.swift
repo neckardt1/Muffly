@@ -6,6 +6,8 @@ import SwiftUI
 @MainActor @Observable
 final class PhotoDetailAccess {
     enum Phase { case available, requesting, allowed, stopping, retryStop, stopped, closed }
+    enum StopIssue { case server, unreadable, changedServer }
+    private(set) var stopIssue = StopIssue.server
     let batch: UUID
     let filename: String
     private(set) var phase = Phase.available
@@ -16,6 +18,7 @@ final class PhotoDetailAccess {
     private var offer: SupabasePhotoService.EvidenceOffer?
     private var trial: PhotoEvidenceTrial?
     var sample: Bool { client == nil }
+    var confirmedStop: Bool { phase == .stopped && offer != nil }
 
     init(batch: UUID, filename: String, client: SupabasePhotoService, pipeline: CameraImport,
          history: ImportHistory, current: @escaping () -> Bool) {
@@ -27,9 +30,18 @@ final class PhotoDetailAccess {
         self.current = current
     }
 
-    init(recovering pending: SupabasePhotoService.EvidenceOffer, client: SupabasePhotoService,
-         journal: EvidenceStopJournal) {
-        batch = pending.batch
+    init?(recovering journal: EvidenceStopJournal, client: SupabasePhotoService) {
+        guard journal.owner == client.userID else { return nil }
+        let pending: SupabasePhotoService.EvidenceOffer?
+        do {
+            pending = try journal.pending()
+            if pending == nil { return nil }
+        } catch {
+            pending = nil
+            stopIssue = .unreadable
+        }
+        // A placeholder view identity is never used in a request.
+        batch = pending?.batch ?? UUID()
         filename = ""
         self.client = client
         self.journal = journal
@@ -46,6 +58,11 @@ final class PhotoDetailAccess {
         client = nil
         journal = nil
         current = { true }
+        phase = .allowed
+        if ProcessInfo.processInfo.arguments.contains("-SampleUnreadableStop") {
+            stopIssue = .unreadable
+            phase = .retryStop
+        }
     }
     #endif
 
@@ -75,8 +92,12 @@ final class PhotoDetailAccess {
         phase = .requesting
         guard let client else { phase = .allowed; return }
         do {
-            guard let journal, journal.owner == client.userID, try journal.pending() == nil else {
-                phase = .closed
+            guard let journal, journal.owner == client.userID else { phase = .closed; return }
+            do {
+                guard try journal.pending() == nil else { phase = .retryStop; return }
+            } catch {
+                stopIssue = .unreadable
+                phase = .retryStop
                 return
             }
             let pending = try await client.prepareEvidence(batch: batch)
@@ -108,26 +129,44 @@ final class PhotoDetailAccess {
     }
 
     func stop() async {
-        guard phase == .allowed || phase == .retryStop else { return }
+        if phase == .available || (phase == .requesting && offer == nil) {
+            // A prepare response may still arrive. It cannot trigger approval.
+            phase = .stopped
+            return
+        }
+        guard phase == .allowed || phase == .requesting || phase == .retryStop else { return }
         phase = .stopping
         trial?.retire()
         trial = nil
-        guard let client, let offer else { phase = .stopped; return }
+        guard let client, let journal else {
+            phase = stopIssue == .unreadable ? .retryStop : .stopped
+            return
+        }
+        // A retry may follow a device unlock. Never interpret a missing,
+        // undecodable or foreign marker as a confirmed server stop.
+        func retry(_ issue: StopIssue) {
+            guard phase == .stopping else { return }
+            stopIssue = issue
+            phase = .retryStop
+        }
         do {
-            try await client.withdrawEvidence(offer)
-            try journal?.confirmed(offer)
+            guard let pending = try offer ?? journal.pending(), pending.owner == client.userID else {
+                return retry(.unreadable)
+            }
+            guard pending.origin == client.evidenceOrigin else { return retry(.changedServer) }
+            offer = pending
+            do { try await client.withdrawEvidence(pending) }
+            catch { return retry(.server) }
+            try journal.confirmed(pending)
             if phase == .stopping { phase = .stopped }
         } catch {
-            if phase == .stopping { phase = .retryStop }
+            retry(.unreadable)
         }
     }
 }
 
 struct PhotoDetailRow: View {
     let access: PhotoDetailAccess
-    @State private var confirming = false
-    @Environment(\.scenePhase) private var scene
-
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -135,45 +174,36 @@ struct PhotoDetailRow: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 switch access.phase {
-                case .available:
-                    Button("Allow…") { confirming = true }
-                        .accessibilityIdentifier("photo.detail.offer")
-                case .requesting, .stopping: ProgressView()
-                case .allowed:
+                case .stopping: ProgressView()
+                case .available, .requesting, .allowed:
                     Button("Stop") { Task { await access.stop() } }
                         .accessibilityIdentifier("photo.detail.stop")
                 case .retryStop:
                     Button("Retry stop") { Task { await access.stop() } }
-                case .stopped: Text(access.sample ? "Stopped" : "Stop confirmed")
+                case .stopped: Text(access.confirmedStop ? "Stop confirmed" : "Stopped")
                 case .closed: Text("Unavailable")
                 }
             }
             .buttonStyle(.bordered)
             .font(.subheadline)
             if access.phase == .retryStop {
-                Text("Stopped on this iPhone. Server confirmation pending.")
-                    .font(.caption).foregroundStyle(.secondary)
-            } else if access.sample {
-                Text("Sample only. Nothing leaves this iPhone.")
-                    .font(.caption).foregroundStyle(.secondary)
-            } else if access.phase == .available {
-                Text("Import including \(access.filename)").lineLimit(1).truncationMode(.middle)
-                    .font(.caption).foregroundStyle(.secondary)
-            } else if access.phase == .allowed {
-                Text("On for this import for up to 10 minutes. Dot can compare focus and small crops.")
+                Group {
+                    switch access.stopIssue {
+                    case .server:
+                        Text("Stopped on this iPhone. Server confirmation pending.")
+                    case .changedServer:
+                        Text("Stop unconfirmed. Connect to the original test server with this account and retry.")
+                    case .unreadable:
+                        Text("Stop unconfirmed. Unlock this iPhone and retry. If it still fails, ask Dot to check the original server before allowing more detail checks.")
+                    }
+                }
+                .font(.caption).foregroundStyle(.secondary)
+            } else if [.available, .requesting, .allowed].contains(access.phase) {
+                Text(access.sample
+                     ? "Sample only. Dot can check focus and compare small crops. Nothing leaves this iPhone."
+                     : "Dot can check focus and compare small crops for this import for up to 10 minutes.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-        }
-        .alert("Allow detail checks for this import?", isPresented: $confirming) {
-            Button("Allow for this import") {
-                guard scene == .active else { return }
-                Task { await access.allow() }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text(access.sample
-                 ? "Practice sharing focus scores and small crops with Dot. This sample stays on this iPhone."
-                 : "For up to 10 minutes, Dot can request composition, face quality and focus scores, file sizes, upload speed and small crops from the import including \(access.filename). Original uploads are separate.")
         }
     }
 }

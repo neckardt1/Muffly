@@ -119,7 +119,7 @@ final class PhotoEvidenceTrial {
     func revoke(client: SupabasePhotoService) async throws {
         retire()
         guard client.userID == grant.owner else { throw CancellationError() }
-        try await client.withdrawEvidence(.init(owner: grant.owner, batch: grant.batch, nonce: grant.offerID))
+        try await client.withdrawEvidence(grant.offer)
     }
 
     private func check(_ owner: UUID, _ batch: UUID, detail: Bool) throws {
@@ -159,6 +159,7 @@ final class PhotoEvidenceTrial {
     /// The existing preview handoff can continue irrespective of trial support.
     func respond(client: SupabasePhotoService, batch: UUID, history: ImportHistory,
                  processor: PhotoProcessor, measured: ConfirmedUploads) async throws {
+        guard client.evidenceOrigin == grant.offer.origin else { retire(); throw CancellationError() }
         let owner = client.userID
         guard owner == history.owner else { retire(); throw CancellationError() }
         guard !busy else { return }

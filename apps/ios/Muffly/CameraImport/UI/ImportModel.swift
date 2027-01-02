@@ -24,6 +24,7 @@ final class ImportModel {
     private var consumer: CameraImport?
     #if DEBUG || MUFFLY_EVIDENCE_CANARY
     private(set) var detailAccess: PhotoDetailAccess?
+    private var detailCandidate: (owner: UUID, batch: UUID)?
     #endif
     private(set) var processing = false
     var isRunning: Bool { processing || copying || queuingRetries }
@@ -144,6 +145,7 @@ final class ImportModel {
         committingSelection = nil
         selectionBatches = []
         #if DEBUG || MUFFLY_EVIDENCE_CANARY
+        detailCandidate = nil
         detailAccess?.invalidate()
         detailAccess = nil
         consumer?.evidenceTrial = nil
@@ -235,9 +237,7 @@ final class ImportModel {
             if access.phase == .retryStop { Task { await access.stop() } }
             if [.requesting, .allowed, .retryStop, .stopping].contains(access.phase) { return }
         }
-        let journal = EvidenceStopJournal(history)
-        guard let pending = try? journal.pending() else { return }
-        let access = PhotoDetailAccess(recovering: pending, client: client, journal: journal)
+        guard let access = PhotoDetailAccess(recovering: EvidenceStopJournal(history), client: client) else { return }
         detailAccess = access
         Task { await access.stop() }
     }
@@ -1168,6 +1168,17 @@ final class ImportModel {
                     guard let model else { return false }
                     return id == model.readerID && model.owns(db) && !model.stopped
                 }
+                #if DEBUG || MUFFLY_EVIDENCE_CANARY
+                // Only a new foreground camera import in this signed-in session.
+                // No authorization is reconstructed from old jobs on wake.
+                if let client = service as? SupabasePhotoService, client.canExchangeEvidence {
+                    capture.newCameraBatch = { [weak model = self] batch in
+                        guard let model, model.readerID == id, model.owns(db), !model.stopped,
+                              UIApplication.shared.applicationState == .active else { return }
+                        model.detailCandidate = (db.owner, batch)
+                    }
+                }
+                #endif
                 capture.requireSelection = requireCameraSelection && rerun == nil
                 capture.savePolicy = { [weak model = self] in rerun?.policy ?? model?.savePolicy ?? .reviewFirst }
                 var claimed: String?
@@ -1312,14 +1323,20 @@ final class ImportModel {
                             if !open { model.detailAccess?.windowClosed() }
                             return
                         }
-                        guard open, model.detailAccess == nil else { return }
-                        model.detailAccess = PhotoDetailAccess(batch: batch, filename: filename, client: client,
-                                                               pipeline: pipeline, history: db) {
+                        guard let candidate = model.detailCandidate, candidate.batch == batch,
+                              candidate.owner == client.userID else { return }
+                        model.detailCandidate = nil
+                        guard open, model.detailAccess == nil, model.owns(db), !model.stopped,
+                              UIApplication.shared.applicationState == .active else { return }
+                        let access = PhotoDetailAccess(batch: batch, filename: filename, client: client,
+                                                       pipeline: pipeline, history: db) {
                             [weak model, weak pipeline] in
                             guard let model, let pipeline else { return false }
-                            return model.runID == id && model.consumer === pipeline &&
+                            return model.runID == id && model.consumer === pipeline && !model.stopped &&
                                 (model.testService?.userID ?? model.account.userID) == client.userID
                         }
+                        model.detailAccess = access
+                        Task { await access.allow() }
                     }
                 }
                 #endif
@@ -1391,6 +1408,10 @@ final class ImportModel {
         guard isRunning || reader != nil || resumeWake != nil else { return }
         cancelResume()
         stopReader()
+        #if DEBUG || MUFFLY_EVIDENCE_CANARY
+        detailCandidate = nil
+        detailAccess?.finishImport()
+        #endif
         setPaused(true)
         isStopping = processing
         if input != .sample && testService == nil { PhotoBackground.cancel() }

@@ -329,18 +329,18 @@ final class SupabasePhotoService: PhotoService {
     }
 
     #if DEBUG || MUFFLY_EVIDENCE_CANARY
-    var canExchangeEvidence: Bool {
+    var canExchangeEvidence: Bool { evidenceOrigin != nil }
+
+    var evidenceOrigin: String? {
         #if DEBUG
         let interceptors = session.configuration.protocolClasses
         if interceptors?.count == 1, let first = interceptors?.first,
-           first is SyntheticEvidenceTransport.Type { return true }
+           first is SyntheticEvidenceTransport.Type { return "https://synthetic.invalid" }
         #endif
         #if MUFFLY_EVIDENCE_CANARY
-        guard let target = PhotoProject.isolated, target.url.scheme == "https",
-              target.url.host != nil, !target.key.isEmpty else { return false }
-        return target.url == PhotoProject.url
+        return PhotoProject.isolated?.origin(for: userID)
         #else
-        return false
+        return nil
         #endif
     }
 

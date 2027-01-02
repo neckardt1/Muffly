@@ -4,10 +4,11 @@ import Foundation
 import ImageIO
 import os
 import Testing
+import UIKit
 @testable import Muffly
 
 // Intercept the entire ephemeral session, including unexpected destinations.
-private final class EvidenceWire: URLProtocol, SyntheticEvidenceTransport {
+private final class EvidenceWire: URLProtocol, SyntheticEvidenceTransport, @unchecked Sendable {
     struct State: Sendable {
         var page: Data
         var sent = [Data]()
@@ -16,6 +17,7 @@ private final class EvidenceWire: URLProtocol, SyntheticEvidenceTransport {
         var permissions = [String]()
         var code = 200
         var transfer = false, uploaded = false
+        var held: EvidenceWire?
         var ttl = 600
         var lose: String?
         var nonce = EvidenceWire.nonce
@@ -27,17 +29,27 @@ private final class EvidenceWire: URLProtocol, SyntheticEvidenceTransport {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
 
-    override func startLoading() {
-        func respond(_ code: Int, _ data: Data) {
-            let response = HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: nil,
-                                           headerFields: ["Content-Type": "application/json"])!
-            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            client?.urlProtocol(self, didLoad: data)
-            client?.urlProtocolDidFinishLoading(self)
+    static func releasePreview() {
+        let held = state.withLock { state in
+            defer { state.held = nil }
+            if state.held != nil { state.uploaded = true }
+            return state.held
         }
+        held?.respond(200, Data("{}".utf8))
+    }
+
+    private func respond(_ code: Int, _ data: Data) {
+        let response = HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: nil,
+                                       headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func startLoading() {
         guard request.value(forHTTPHeaderField: "Authorization") == "Bearer synthetic",
               request.httpMethod == "POST", !request.allowsCellularAccess else { return respond(403, Data()) }
-        if request.url?.path == "/rest/v1/rpc/photo_status" {
+        if ["/rest/v1/rpc/photo_status", "/rest/v1/rpc/photo_begin_with_policy"].contains(request.url?.path ?? "") {
             let waiting = Self.state.withLock { state in
                 state.status += 1
                 return state.transfer && !state.uploaded
@@ -46,8 +58,8 @@ private final class EvidenceWire: URLProtocol, SyntheticEvidenceTransport {
             return respond(200, Data(#"{"stage":"selecting","missing":[],"directed":true,"waiting":"previews_ready"}"#.utf8))
         }
         if request.url?.path.hasSuffix("/preview/0.jpg") == true {
-            Self.state.withLock { $0.uploaded = true }
-            return respond(200, Data("{}".utf8))
+            Self.state.withLock { $0.held = self }
+            return
         }
         var body = request.httpBody ?? Data()
         if let stream = request.httpBodyStream {
@@ -101,65 +113,74 @@ private final class EvidenceWire: URLProtocol, SyntheticEvidenceTransport {
 struct PhotoEvidenceTrialTests {
     typealias Page = PhotoEvidenceTrial.Page
 
-    @Test func foregroundOfferDuringTransfer() async throws {
+    @MainActor private final class TestCamera: CameraSource {
+        let bytes: Data
+        let file: CameraFile
+        init(_ bytes: Data, _ file: CameraFile) { self.bytes = bytes; self.file = file }
+        func connect(skippingMetadataFor _: Set<String>) async throws -> CameraCatalog {
+            CameraCatalog(name: "Test camera", files: [file])
+        }
+        func download(_ file: CameraFile, to directory: URL) async throws -> URL {
+            let url = directory.appendingPathComponent(file.name)
+            try bytes.write(to: url)
+            return url
+        }
+        func disconnect() {}
+    }
+
+    @Test(arguments: [true, false])
+    func foregroundOfferDuringTransfer(newImport: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let owner = UUID(), batch = UUID()
-        let history = try ImportHistory(root: root, owner: owner)
         let preview = BurstFixtures.jpeg(BurstFixtures.render(.focus, 0, 0))
         let data = BurstFixtures.embedded(preview)
         let file = CameraFile(id: "usb|synthetic|DCIM|test.arw|\(data.count)|10",
                               name: "test.arw", folder: "DCIM", byteCount: Int64(data.count), capturedAt: nil)
-        let job = PhotoJob(shots: [Shot(original: file, companion: nil)], started: true,
-                           batch: batch, part: .init(index: 0, count: 1), directed: true)
-        try await history.enqueue([job], source: "synthetic")
-        let copy = root.appendingPathComponent(file.name)
-        try data.write(to: copy)
-        _ = try await history.stage(copy, from: root, job: job, index: 0)
-        let folder = history.directory.appendingPathComponent(job.id.uuidString.lowercased())
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        try preview.write(to: folder.appendingPathComponent("0.jpg"))
-
+        if !newImport {
+            let history = try ImportHistory(root: root, owner: owner)
+            let job = PhotoJob(shots: [Shot(original: file, companion: nil)], started: true,
+                               batch: batch, part: .init(index: 0, count: 1), directed: true)
+            try await history.enqueue([job], source: "synthetic")
+            let copy = root.appendingPathComponent(file.name)
+            try data.write(to: copy)
+            _ = try await history.stage(copy, from: root, job: job, index: 0)
+            let folder = history.directory.appendingPathComponent(job.id.uuidString.lowercased())
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try preview.write(to: folder.appendingPathComponent("0.jpg"))
+        }
         let wire = EvidenceWire.state
         wire.withLock { $0 = .init(page: Data("{}".utf8), transfer: true, ttl: 1) }
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [EvidenceWire.self]
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
-        // Hold only the first transfer. The separate permission exchange
-        // and expiry must work while the ordinary preview is outstanding.
-        var held = false, release = false
-        let client = SupabasePhotoService(userID: owner, session: session) { _ in
-            if !held && wire.withLock({ $0.status > 0 }) {
-                held = true
-                while !release { try await Task.sleep(for: .milliseconds(10)) }
-            }
-            return "synthetic"
-        }
+        let client = SupabasePhotoService(userID: owner, session: session) { _ in "synthetic" }
         let model = ImportModel(service: client, root: root)
-        defer { release = true; model.stop() }
-        await model.resumeSaved()
-        for _ in 0..<200 where !held || model.detailAccess == nil { try await Task.sleep(for: .milliseconds(15)) }
-        let access = try #require(model.detailAccess)
-        #expect(held && access.batch == batch && access.filename == file.name)
-        #expect(access.phase == .available && wire.withLock { $0.permissions.isEmpty && $0.polls == 0 })
-        await access.allow()
-        await access.allow()
-        #expect(access.phase == .allowed)
-        #expect(wire.withLock { $0.permissions == ["prepare", "approve"] })
-        for _ in 0..<150 where access.phase == .allowed { try await Task.sleep(for: .milliseconds(15)) }
-        for _ in 0..<100 where access.phase != .stopped { try await Task.sleep(for: .milliseconds(15)) }
-        #expect(access.phase == .stopped)
-        release = true
+        defer { EvidenceWire.releasePreview(); model.stop() }
+        if newImport { model.read(.camera, source: TestCamera(data, file)) }
+        else { await model.resumeSaved() }
+        for _ in 0..<300 where wire.withLock({ $0.held == nil }) { try await Task.sleep(for: .milliseconds(15)) }
+        try #require(wire.withLock { $0.held != nil })
+        if newImport {
+            for _ in 0..<100 where model.detailAccess?.phase != .allowed { try await Task.sleep(for: .milliseconds(10)) }
+            let access = try #require(model.detailAccess)
+            #expect(access.filename == file.name && access.phase == .allowed)
+            #expect(wire.withLock { $0.permissions == ["prepare", "approve"] })
+            for _ in 0..<150 where access.phase != .stopped { try await Task.sleep(for: .milliseconds(15)) }
+            #expect(access.confirmedStop)
+        } else {
+            #expect(model.detailAccess == nil && wire.withLock { $0.permissions.isEmpty })
+        }
+        EvidenceWire.releasePreview()
         for _ in 0..<200 where wire.withLock({ $0.status < 2 }) { try await Task.sleep(for: .milliseconds(15)) }
-        await access.allow()
-        #expect(wire.withLock { $0.uploaded && $0.status >= 2 && $0.polls == 0 && $0.permissions == ["prepare","approve","revoke"] })
+        let expected = newImport ? ["prepare","approve","revoke"] : []
+        #expect(wire.withLock { $0.uploaded && $0.status >= 2 && $0.polls == 0 && $0.permissions == expected })
         model.stop()
         for _ in 0..<100 where model.processing { try await Task.sleep(for: .milliseconds(15)) }
         #expect(!model.processing)
     }
-
     @Test func approvalOrWithdrawalReplyLost() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -177,6 +198,12 @@ struct PhotoEvidenceTrialTests {
         }
         let wire = EvidenceWire.state
         wire.withLock { $0 = .init(page: Data("{}".utf8), lose: "approve") }
+        let stopped = control()
+        await stopped.stop()
+        current = true
+        await stopped.allow()
+        #expect(stopped.phase == .stopped && !stopped.confirmedStop)
+        current = false
         let closed = control()
         await closed.allow()
         current = true
@@ -213,6 +240,86 @@ struct PhotoEvidenceTrialTests {
         }
         try #require(!plain.canExchangeEvidence)
         await #expect(throws: CancellationError.self) { _ = try await plain.prepareEvidence(batch: UUID()) }
+    }
+
+    @Test func onlyCanonicalRehearsalProjects() throws {
+        let origin = "https://" + String(repeating: "a", count: 20) + ".supabase.co"
+        let key = "sb_publishable_" + String(repeating: "x", count: 31)
+        let owner = UUID()
+        func projectFor(_ origin: String, _ key: String) -> PhotoProject.Rehearsal? {
+            PhotoProject.Rehearsal(origin: origin, key: key, owner: owner)
+        }
+        let project = try #require(projectFor(origin, key))
+        #expect(project.url.absoluteString == origin && project.key == key)
+        #expect(project.origin(for: owner) == origin)
+        #expect(project.origin(for: UUID()) == nil)
+        for value in [origin + "/", origin + ".", origin + ":443", origin + "?foo", origin + "#id",
+                      origin.uppercased(), origin + ".example", "http" + origin.dropFirst(5),
+                      origin.replacingOccurrences(of: "://", with: "://user@")] {
+            #expect(projectFor(value, key) == nil)
+        }
+        for value in ["", "invalid", key + " ", key + "\n", "sb_secret_" + String(key.suffix(31))] {
+            #expect(projectFor(origin, value) == nil)
+        }
+        #if !MUFFLY_EVIDENCE_CANARY
+        // A rotation must not silently invalidate either shipping exclusion.
+        let shippingOriginBlocked = projectFor(PhotoProject.url.absoluteString, key) == nil
+        let shippingKeyBlocked = projectFor(origin, PhotoProject.key) == nil
+        #expect(shippingOriginBlocked && shippingKeyBlocked)
+        #endif
+    }
+
+    @Test func unknownStopSurvivesUntilTheOriginalServerCanConfirm() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let owner = UUID(), batch = UUID()
+        let history = try ImportHistory(root: root, owner: owner)
+        let journal = EvidenceStopJournal(history)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [EvidenceWire.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        var tokenCalls = 0
+        let client = SupabasePhotoService(userID: owner, session: session) { _ in
+            tokenCalls += 1
+            return "synthetic"
+        }
+        let wire = EvidenceWire.state
+        wire.withLock { $0 = .init(page: Data(), committed: true) }
+        let foreign = SupabasePhotoService.EvidenceOffer(owner: owner, batch: batch, nonce: EvidenceWire.nonce,
+                                                         origin: "https://other.invalid")
+        try journal.remember(foreign)
+        let model = ImportModel(service: client, root: root)
+        await model.resumeSaved()
+        let retry = try #require(model.detailAccess)
+        await retry.stop()
+        #expect(retry.phase == .retryStop && retry.stopIssue == .changedServer)
+        await #expect(throws: CancellationError.self) { try await client.withdrawEvidence(foreign) }
+        await #expect(throws: CancellationError.self) { _ = try await client.approveEvidence(foreign) { true } }
+        #expect(try journal.pending() == foreign)
+
+        let pending = SupabasePhotoService.EvidenceOffer(owner: owner, batch: batch, nonce: EvidenceWire.nonce,
+                                                         origin: try #require(client.evidenceOrigin))
+        let old = try JSONEncoder().encode(["owner":owner, "batch":batch, "nonce":pending.nonce])
+        for data in [old, Data("broken".utf8)] {
+            try data.write(to: journal.path, options: .atomic)
+            let wake = ImportModel(service: client, root: root)
+            await wake.resumeSaved()
+            let control = try #require(wake.detailAccess)
+            await control.allow()
+            await control.stop()
+            #expect(control.phase == .retryStop && control.stopIssue == .unreadable)
+            #expect(throws: (any Error).self) { try journal.remember(pending) }
+            #expect(try Data(contentsOf: journal.path) == data)
+            #expect(tokenCalls == 0 && wire.withLock { $0.committed && $0.permissions.isEmpty })
+            control.invalidate()
+        }
+        // Model a protected record becoming readable after an unlock.
+        let restored = try #require(PhotoDetailAccess(recovering: journal, client: client))
+        try JSONEncoder().encode(pending).write(to: journal.path, options: .atomic)
+        await restored.stop()
+        #expect(restored.phase == .stopped && wire.withLock { !$0.committed && $0.permissions == ["revoke"] })
+        #expect(try journal.pending() == nil)
     }
 
     @Test func withdrawalSurvivesAccountAndQueueChanges() async throws {
@@ -274,7 +381,7 @@ struct PhotoEvidenceTrialTests {
             $0.permissions == ["prepare", "approve", "revoke", "revoke"]
         })
         #expect(try journal.pending() == nil)
-        let newer = SupabasePhotoService.EvidenceOffer(owner: owner, batch: batch, nonce: UUID())
+        let newer = SupabasePhotoService.EvidenceOffer(owner: owner, batch: batch, nonce: UUID(), origin: pending.origin)
         try journal.remember(newer)
         try journal.confirmed(pending)
         #expect(try journal.pending() == newer)
@@ -345,7 +452,9 @@ struct PhotoEvidenceTrialTests {
 
     #if !targetEnvironment(simulator)
     @Test func repeatedNativePagesOnDevice() async throws {
-        try await exercise(frames: 6, nativePages: 10)
+        let pages = ProcessInfo.processInfo.environment["MUFFLY_NATIVE_PAGES"].flatMap(Int.init) ?? 10
+        try #require((1...120).contains(pages))
+        try await exercise(frames: 6, nativePages: pages)
     }
     #endif
 
@@ -441,7 +550,11 @@ struct PhotoEvidenceTrialTests {
         func respond() async throws {
             var meter = ConfirmedUploads()
             let route = PhotoConnectivity.shared.revision, end = ProcessInfo.processInfo.systemUptime
-            meter.received(5_000_000, start: end-2, end: end, startedOn: route, finishedOn: route)
+            // Stress measures decode and hashing with no network evidence.
+            // A simulated rate on a changing live route would invalidate a page.
+            if nativePages == 0 {
+                meter.received(5_000_000, start: end-2, end: end, startedOn: route, finishedOn: route)
+            }
             try await trial.respond(client: client, batch: batch, history: history,
                                     processor: processor, measured: meter)
         }
@@ -455,16 +568,25 @@ struct PhotoEvidenceTrialTests {
             var low = os_proc_available_memory(), total = 0, worst = 0.0
             for round in 1...nativePages {
                 let page = try prepare("texture", crops: true)
-                let began = info.systemUptime
-                try await respond()
-                worst = max(worst, info.systemUptime - began)
+                let began = info.systemUptime, route = PhotoConnectivity.shared.revision
+                do { try await respond() }
+                catch {
+                    print("Native interruption", round, info.systemUptime - began,
+                          "foreground", UIApplication.shared.applicationState == .active,
+                          "thermal", info.thermalState.rawValue, "low power", info.isLowPowerModeEnabled,
+                          "available", os_proc_available_memory(), "route changed", route != PhotoConnectivity.shared.revision,
+                          "retired", trial.retired, "sent", wire.withLock { !$0.sent.isEmpty })
+                    throw error
+                }
+                let duration = info.systemUptime - began
+                worst = max(worst, duration)
                 let rows = try answer(page)
                 try #require(rows.count == frames)
                 #expect(rows.allSatisfy { $0["width"] as? Int == 6000 && $0["jpeg"] != nil })
                 low = min(low, os_proc_available_memory())
                 total += wire.withLock { $0.sent.first?.count ?? 0 }
                 getrusage(RUSAGE_SELF, &stats)
-                print("Native page", round, stats.ru_maxrss, info.thermalState.rawValue)
+                print("Native page", round, stats.ru_maxrss, info.thermalState.rawValue, duration)
             }
             let seconds = info.systemUptime - start
             print("Native repeated", frames * nativePages, "wall", seconds, "slowest", worst,
@@ -590,7 +712,7 @@ struct PhotoEvidenceTrialTests {
         try await client.withdrawEvidence(missingReply)
         let freshOffer = try await client.prepareEvidence(batch: batch)
         let renewed = try await client.approveEvidence(freshOffer) { active }
-        let expiring = SupabasePhotoService.EvidenceGrant(owner: owner, batch: batch, epoch: renewed.epoch, offerID: freshOffer.nonce,
+        let expiring = SupabasePhotoService.EvidenceGrant(offer: freshOffer, epoch: renewed.epoch,
                                                          until: .now.advanced(by: .milliseconds(25)))
         trial = PhotoEvidenceTrial(grant: expiring) { _,_ in true }
         try await Task.sleep(for: .milliseconds(100))
