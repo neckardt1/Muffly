@@ -1203,17 +1203,23 @@ final class CameraImport {
             }
             if let batch = job.batch, let waiting = status.waiting,
                status.stage == .selecting || status.stage == .developing {
+                let now = ContinuousClock.now
+                let due = now.advanced(by: pollInterval * 10)
+                handoffs[batch] = due
                 #if DEBUG || MUFFLY_EVIDENCE_CANARY
                 if waiting == "previews_ready", status.stage == .selecting, status.directed == true,
                    let trial = evidenceTrial, let client = service as? SupabasePhotoService {
-                    trial.start(client: client, batch: batch, history: history, processor: processor) { [weak self] in
+                    trial.start(client: client, batch: batch, history: history, processor: processor, expedite: { [weak self] in
+                        // A late response must not change a subsequent handoff.
+                        guard let self, handoffs[batch] == due else { return }
+                        handoffs[batch] = now.advanced(by: pollInterval)
+                    }) { [weak self] in
                         guard let self else { return false }
                         return state.rawUploadsInFlight == 0 && state.previewBurstsInFlight == 0 &&
                             state.editDownloadsInFlight == 0 && pendingOriginals.isEmpty
                     }
                 }
                 #endif
-                handoffs[batch] = .now.advanced(by: pollInterval * 10)
                 announce(.queued, detail: waiting == "edits_ready" ? "Waiting for Dot’s final picks" : "Waiting for Dot’s shortlist")
                 return .submitted
             }
