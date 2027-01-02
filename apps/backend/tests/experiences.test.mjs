@@ -286,6 +286,27 @@ test("launcher tiers keep private direct links and built-in positions independen
   assert.equal((await rpc(a,"screen","private-link")).revision,revision);
   await assert.rejects(sql("update muffly_private.apps set tier='bad' where owner_id=$1",a),{code:"23514"});
 });
+test("morning brief feedback: private, stable across retry, distinct from camera decisions", async t => {
+  const {a,b,sql,asUser,rpc} = await fixture(t);
+  const detail = {decision:"home.brief",revision:"ten-minutes-v1",build:"8",action:"pick",
+    variant:"lineup",comment_on:"focus",comment:"Synthetic comparison",live:false};
+  const id=randomUUID();
+  const send=(changes={},key=id)=>rpc(a,"prototype_feedback",key,{...detail,...changes});
+  await assert.rejects(asUser(b,"select public.muffly_prototype_feedback($1,$2,$3)",[a,id,detail]),{code:"42501"});
+  for (const change of [{variant:"iris"},{comment_on:"A"},{variant:"lineup2"},{variant:null}])
+    await assert.rejects(send(change),{code:"22023"});
+  assert.deepEqual(await send(),{id,sent:false});
+  assert.deepEqual(await send(),{id,sent:false});
+  await assert.rejects(send({variant:"focus"}),{code:"PT409"});
+  const [work]=await sql("select id from muffly_private.work where owner_id=$1 and reference=$2",a,id);
+  const read=async owner=>(await sql("select muffly_private.read_outcome($1,$2) v",owner,work.id))[0].v;
+  assert.deepEqual(await read(a),{app:"prototype-lab",kind:"prototype.feedback",detail,reference:id,resolved_at:null,reply:null});
+  assert.equal(await read(b),null);
+  assert.equal((await sql("select * from muffly_private.work")).length,1);
+  await send({action:"comment",variant:"focus"},randomUUID());
+  await send({action:"neither",variant:null,comment_on:null},randomUUID());
+});
+
 test("pipeline feedback preserves stable variant IDs and keeps legacy decisions strict", async t => {
   const {a,b,sql,asUser,rpc} = await fixture(t);
   const detail = {decision:"photos.pipeline",revision:"flow-123",build:"8",action:"pick",

@@ -4,7 +4,7 @@ import SwiftUI
 /// (photos.pipeline for Photos) and a new revision when the comparison changes.
 /// The content owns its sample state and reports the current screen with .labScreen(...).
 struct LabExperiment {
-    static let catalog: [Self] = [.photoPipeline]
+    static let catalog: [Self] = [.morningBrief, .photoPipeline]
 
     struct Variant: Identifiable {
         let id: String
