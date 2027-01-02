@@ -1609,6 +1609,7 @@ extension ImportHistory {
         guard owner == plan.owner, frame > 0, frame <= plan.slots.count else { throw HistoryError() }
         let slot = plan.slots[frame-1]
         guard slot.frame == frame, CameraFile.rawExtensions.contains(slot.format) else { throw HistoryError() }
+        if try recovered(plan, only: frame).contains(frame) { return }
         // The caller has reserved the entire manifest. This path is deterministic
         // across restarts. A crash after move needs no second pointer commit.
         let base = slot.path(directory, batch:plan.batch)
@@ -1616,7 +1617,6 @@ extension ImportHistory {
               file.deletingLastPathComponent().standardizedFileURL.path == scratch.standardizedFileURL.path,
               try RAWFingerprint.read(file, file:slot.file).sha256 == slot.sha256
         else { throw CameraSelection.Failure.recover }
-        if verification.verified(base, slot.file, slot.sha256) != nil { return }
         let copies = base.appendingPathExtension("repairs")
         try FileManager.default.createDirectory(at: copies, withIntermediateDirectories: true)
         guard RAWVerification.safeDirectory(copies) else { throw HistoryError() }
