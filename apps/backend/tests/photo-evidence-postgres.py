@@ -60,9 +60,9 @@ def exercise(bin_dir, temp):
             sql(f"insert into auth.users(id) values ('{user}'); "
                 f"insert into auth.sessions(id,user_id) values ('{user}','{user}')")
 
-        def session(user=owner):
+        def session(user=owner, *, expiry=None):
             claims = json.dumps(dict(sub=user, session_id=user, role="authenticated",
-                                     aud="authenticated", is_anonymous=False))
+                                     aud="authenticated", is_anonymous=False, exp=expiry or int(time.time()) + 600))
             return f"""begin; set local role authenticated; set local "request.jwt.claims" = '{claims}'; """
 
         def consent(action, offer=None):
@@ -72,19 +72,22 @@ def exercise(bin_dir, temp):
         def request(action, offer=None):
             return json.loads(sql(session() + consent(action, offer) + "commit;"))
 
-        def race(first, second, *, error=None, expected=None, first_private=False, second_private=False):
+        def race(first, second, *, error=None, expected=None, first_private=False, second_private=False, expire=False):
             # Hold the first transaction open. Confirm the second client is
             # actually blocked on the row lock before releasing the first.
             with sp.Popen(psql, env=env, stdin=sp.PIPE, stdout=sp.PIPE, text=True) as a:
                 a.stdin.write(("begin; " if first_private else session()) + first + "\n")
                 a.stdin.flush()
                 result = json.loads(a.stdout.readline())
-                start = "begin; " if second_private else session()
+                deadline = time.time() + 1 if expire else None
+                start = "begin; " if second_private else session(expiry=deadline)
                 with sp.Popen([*psql, "-c", start + second + "commit;"], stdout=sp.PIPE,
                               stderr=sp.PIPE, text=True, env=dict(env, PGAPPNAME="waiting")) as b:
                     try:
                         wait_for(lambda: sql("select count(*) from pg_stat_activity where "
                                              "application_name='waiting' and wait_event_type='Lock'") == "1")
+                        if deadline:
+                            time.sleep(max(0, deadline - time.time() + 0.2))
                     finally:
                         a.stdin.write("commit;\n")
                         a.stdin.close()
@@ -98,6 +101,11 @@ def exercise(bin_dir, temp):
             return result
 
         sql(session() + f"select public.photo_begin_directed('{job}',array['arw'],'{batch}',0,1); commit;")
+        # A token valid when the request starts can expire behind the batch lock.
+        lock = f"select 'true' from photos.batches where owner_id='{owner}' and id='{batch}' for update;"
+        race(lock, consent("prepare"), first_private=True, expire=True, error="Expired evidence session")
+        assert sql("select count(*) from photos.evidence_scope") == "0"
+        print("PASS JWT expired behind batch lock, no offer created")
         offer = request("prepare")["nonce"]
         try:
             sql(session(other) + consent("approve", offer) + "commit;")

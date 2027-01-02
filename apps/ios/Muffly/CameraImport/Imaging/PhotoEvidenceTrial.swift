@@ -122,6 +122,30 @@ final class PhotoEvidenceTrial {
         try await client.withdrawEvidence(grant.offer)
     }
 
+    private var availableMemory: Int {
+        let bytes = os_proc_available_memory()
+        #if DEBUG && MUFFLY_EVIDENCE_CANARY && targetEnvironment(simulator)
+        // iOS Simulator reports no per-process allowance. Only the isolated,
+        // intercepted simulator rehearsal may budget against reclaimable Mac
+        // memory. Keep 512 MiB in reserve and fail closed on a missing sample.
+        if bytes == 0, PhotoProject.isolated == nil, grant.offer.origin == "https://synthetic.invalid" {
+            let host = mach_host_self()
+            defer { mach_port_deallocate(mach_task_self_, host) }
+            var stats = vm_statistics64_data_t()
+            var count = mach_msg_type_number_t(MemoryLayout.size(ofValue: stats) / MemoryLayout<integer_t>.size)
+            let status = withUnsafeMutablePointer(to: &stats) {
+                $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                    host_statistics64(host, HOST_VM_INFO64, $0, &count)
+                }
+            }
+            guard status == KERN_SUCCESS else { return 0 }
+            let pages = Int(stats.free_count) + Int(stats.inactive_count)
+            return max(0, pages * Int(getpagesize()) - 512 * 1024 * 1024)
+        }
+        #endif
+        return bytes
+    }
+
     private func check(_ owner: UUID, _ batch: UUID, detail: Bool) throws {
         try Task.checkCancellation()
         let info = ProcessInfo.processInfo
@@ -131,7 +155,7 @@ final class PhotoEvidenceTrial {
               UIApplication.shared.applicationState == .active,
               !info.isLowPowerModeEnabled,
               [.nominal, .fair].contains(info.thermalState),
-              os_proc_available_memory() > (detail ? 900 : 128) * 1024 * 1024
+              availableMemory > (detail ? 900 : 128) * 1024 * 1024
         else { throw CancellationError() }
     }
 

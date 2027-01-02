@@ -37,10 +37,11 @@ test('optional evidence on the active directed preview catalog', async t => {
     await db.query('insert into auth.users(id) values ($1)',[user]);
     await db.query('insert into auth.sessions(id,user_id) values ($1,$1)',[user]);
   }
-  const auth = (user,sql,args=[]) => db.transaction(async tx=>{
+  const auth = (user,sql,args=[],claims={}) => db.transaction(async tx=>{
     await tx.exec('set local role authenticated');
     await tx.query("select set_config('request.jwt.claims',$1,true)",[JSON.stringify({
-      sub:user,session_id:user,role:'authenticated',aud:'authenticated',is_anonymous:false
+      sub:user,session_id:user,role:'authenticated',aud:'authenticated',is_anonymous:false,
+      exp:Math.floor(Date.now()/1000)+600,...claims
     })]);
     return (await tx.query(sql,args)).rows[0]?.data;
   });
@@ -62,6 +63,16 @@ test('optional evidence on the active directed preview catalog', async t => {
   assert.deepEqual(await consent('revoke',uuid(),owner,uuid()),{revoked:true});
   await assert.rejects(consent('approve',uuid()),/consent/);
   await assert.rejects(auth(owner,'select photos.bind_evidence(null,null,null)'),/permission/);
+  await assert.rejects(auth(owner,'select photos.check_evidence_session($1)',[owner]),/permission/);
+  // A valid auth.sessions record does not extend the signed JWT. Test both
+  // RPCs even when the Data API accepts a recently expired token.
+  for (const exp of [undefined,null,Math.floor(Date.now()/1000)-3,'9999999999']) {
+    await assert.rejects(auth(owner,"select public.photo_evidence_consent_v1($1,$2,'prepare')",
+      [owner,batch],{exp}),/Expired evidence session/);
+    await assert.rejects(auth(owner,'select public.photo_evidence_v1($1,$2)',
+      [owner,batch],{exp}),/Expired evidence session/);
+  }
+  assert.equal((await db.query('select * from photos.evidence_scope')).rows.length,0);
   const first=(await consent('prepare')).nonce;
   assert.deepEqual(await exchange(),{});
   await assert.rejects(consent('approve',first,other),/owner/);
