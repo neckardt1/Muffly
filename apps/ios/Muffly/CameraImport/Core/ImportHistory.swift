@@ -1549,19 +1549,104 @@ actor ImportHistory {
 // Only the intercepted custody trial uses this outbox. Opening a normal
 // account does not install a table or mutate any historical import.
 extension ImportHistory {
+    private func observation(_ batch: UUID) throws -> RetainedObservation? {
+        try query("CREATE TABLE IF NOT EXISTS retained_observations(batch TEXT PRIMARY KEY, payload BLOB NOT NULL)")
+        var result: RetainedObservation?
+        try query("SELECT payload FROM retained_observations WHERE batch=?", [batch.uuidString]) { row in
+            guard let bytes = sqlite3_column_blob(row, 0) else { throw HistoryError() }
+            result = try JSONDecoder().decode(RetainedObservation.self,
+                from: Data(bytes: bytes, count: Int(sqlite3_column_bytes(row, 0))))
+        }
+        return result
+    }
+
+    func remember(_ snapshot: RetainedSnapshot) throws {
+        guard snapshot.owner == owner else { throw HistoryError() }
+        let next = RetainedObservation(snapshot)
+        try transaction {
+            // Never pin a contradictory reply over a surviving local callback.
+            // A bad reply must leave the last good observation usable.
+            let records = try retainedWrites(snapshot.batch)
+            for (frame, record) in records {
+                guard frame > 0, frame <= snapshot.frames.count, record.lock == snapshot.lock
+                else { throw CameraSelection.Failure.conflict }
+                let row = snapshot.frames[frame-1]
+                guard record.identity == row.identity, row.decision == .save,
+                      record.attempt == row.attempt || record.phase == .requesting,
+                      row.write != .saved || (record.phase == .saved && record.receipt == row.receipt),
+                      row.write != .failed || [.requesting,.failed].contains(record.phase)
+                else { throw CameraSelection.Failure.conflict }
+            }
+            if let previous = try observation(snapshot.batch) {
+                guard next.follows(previous) else { throw CameraSelection.Failure.conflict }
+                if previous == next { return }
+            }
+            try query("INSERT OR REPLACE INTO retained_observations VALUES (?,?)",
+                      [snapshot.batch.uuidString], try JSONEncoder().encode(next))
+        }
+    }
+
+    // Reinstall recovery is separate from pending. No reconstructed row
+    // may cause a legacy upload, write, skip or acknowledgement on launch.
+    func recovered(_ plan: RetainedRecovery, only frame: Int? = nil) throws -> Set<Int> {
+        guard plan.owner == owner, try !requiresSelection(plan.batch),
+              try !pending().contains(where: { $0.batch == plan.batch }) else { throw HistoryError() }
+        let key = plan.batch.uuidString
+        try query("SELECT 1 FROM import_batches WHERE id=? UNION ALL SELECT 1 FROM camera_frames WHERE batch=?",
+                  [key,key]) { _ in throw HistoryError() }
+        guard try observation(plan.batch)?.originals == plan else { throw CameraSelection.Failure.conflict }
+        var verified = Set<Int>()
+        for slot in plan.slots where frame == nil || frame == slot.frame {
+            try Task.checkCancellation()
+            if verification.verified(slot.path(directory,batch:plan.batch), slot.file, slot.sha256) != nil {
+                verified.insert(slot.frame)
+            }
+        }
+        return verified
+    }
+
+    func publishRecovered(_ plan: RetainedRecovery, frame: Int, from file: URL, in scratch: URL) throws {
+        guard owner == plan.owner, frame > 0, frame <= plan.slots.count else { throw HistoryError() }
+        let slot = plan.slots[frame-1]
+        guard slot.frame == frame, CameraFile.rawExtensions.contains(slot.format) else { throw HistoryError() }
+        // The caller has reserved the entire manifest. This path is deterministic
+        // across restarts. A crash after move needs no second pointer commit.
+        let base = slot.path(directory, batch:plan.batch)
+        guard RAWVerification.safeDirectory(directory), RAWVerification.safeDirectory(scratch), file.isFileURL,
+              file.deletingLastPathComponent().standardizedFileURL.path == scratch.standardizedFileURL.path,
+              try RAWFingerprint.read(file, file:slot.file).sha256 == slot.sha256
+        else { throw CameraSelection.Failure.recover }
+        if verification.verified(base, slot.file, slot.sha256) != nil { return }
+        let copies = base.appendingPathExtension("repairs")
+        try FileManager.default.createDirectory(at: copies, withIntermediateDirectories: true)
+        guard RAWVerification.safeDirectory(copies) else { throw HistoryError() }
+        let target = copies.appendingPathComponent(UUID().uuidString).appendingPathExtension(slot.format)
+        try Task.checkCancellation()
+        try FileManager.default.moveItem(at:file,to:target)
+        guard verification.matches(target,slot.file,slot.sha256) else { throw HistoryError() }
+    }
+
     func retainedWrite(_ batch: UUID, _ frame: Int) throws -> RetainedWrite? {
+        try retainedWrites(batch, only: frame)[frame]
+    }
+
+    func retainedWrites(_ batch: UUID, only frame: Int? = nil) throws -> [Int:RetainedWrite] {
         try query("""
             CREATE TABLE IF NOT EXISTS retained_trial(
                 batch TEXT, frame INTEGER, payload BLOB NOT NULL, PRIMARY KEY(batch,frame))
             """)
-        var result: RetainedWrite?
-        try query("SELECT payload FROM retained_trial WHERE batch=? AND frame=?",
-                  [batch.uuidString, String(frame)]) { row in
-            guard let bytes = sqlite3_column_blob(row, 0) else { throw HistoryError() }
-            result = try JSONDecoder().decode(RetainedWrite.self,
-                from: Data(bytes: bytes, count: Int(sqlite3_column_bytes(row, 0))))
+        var records = [Int:RetainedWrite]()
+        let suffix = frame == nil ? "" : " AND frame=?"
+        let args = [batch.uuidString] + (frame.map { [String($0)] } ?? [])
+        try query("SELECT frame,payload FROM retained_trial WHERE batch=?" + suffix, args) { row in
+            guard let bytes = sqlite3_column_blob(row, 1) else { throw HistoryError() }
+            let entry = try JSONDecoder().decode(RetainedWrite.self,
+                from: Data(bytes: bytes, count: Int(sqlite3_column_bytes(row, 1))))
+            guard entry.owner == owner, entry.batch == batch, entry.frame == sqlite3_column_int64(row, 0),
+                  (entry.phase == .saved) == (entry.receipt != nil) else { throw HistoryError() }
+            records[entry.frame] = entry
         }
-        return result
+        return records
     }
 
     func checkpointRetained(_ next: RetainedWrite, replacing prior: RetainedWrite?) throws {

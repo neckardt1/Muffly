@@ -76,6 +76,14 @@ test('retained camera imports across restart, curation, lock and PhotoKit outbox
     const legacy=uuid(), parent=uuid();
     await rpc(owner,'begin_with_policy',parent,['arw'],legacy,0,1,0);
     await assert.rejects(begin([{job:parent,frames:[first]}],legacy),/already exists/);
+    // A maintenance UPDATE must not adopt an existing legacy batch member,
+    // even when it chooses an otherwise unused part or strips the part index.
+    for (const part of [2,null]) {
+      await assert.rejects(db.query('update photos.jobs set batch_id=$3,part=$4 where owner_id=$1 and id=$2',
+        [owner,parent,batch,part]),/Retained member changed/);
+    }
+    assert.equal((await db.query('select batch_id from photos.jobs where owner_id=$1 and id=$2',
+      [owner,parent])).rows[0].batch_id,legacy);
     await assert.rejects(snapshot(batch,other),/unavailable/);
     assert.deepEqual(await history(other,[first.sha256]),[]);
     await assert.rejects(session(owner,'select * from photos.originals'),/permission denied/);

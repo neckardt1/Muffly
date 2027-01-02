@@ -55,11 +55,20 @@ begin
   if tg_op='UPDATE' and old.batch_id is not null
       and (new.owner_id,new.batch_id,new.id,new.part,new.source_job,new.formats) is distinct from
           (old.owner_id,old.batch_id,old.id,old.part,old.source_job,old.formats)
-      and exists(select from photos.retained_batches where owner_id=old.owner_id and batch_id=old.batch_id) then
+      and exists(select from photos.retained_batches
+        where (owner_id=old.owner_id and batch_id=old.batch_id)
+           or (owner_id=new.owner_id and batch_id=new.batch_id)) then
     raise exception 'Retained member changed';
   end if;
   if new.batch_id is null or not exists(select from photos.retained_batches
       where owner_id=new.owner_id and batch_id=new.batch_id) then return new; end if;
+  -- photo_begin_batch creates an unbound shortlist then attaches it in
+  -- this transaction. Only that declared parent can enter via UPDATE.
+  if tg_op='UPDATE' and old.batch_id is null and
+      (new.source_job is not null or old.source_job is not null or old.stage<>'previews'
+       or (old.owner_id,old.id,old.formats) is distinct from (new.owner_id,new.id,new.formats)) then
+    raise exception 'Retained member changed';
+  end if;
   if new.cleaned or new.available_at is not null or new.choice is not null or new.receipt is not null
       or new.confirmed_at is not null or new.stage in ('saved','cancelled') then
     raise exception 'Retained import requires owner lock and export receipt';
