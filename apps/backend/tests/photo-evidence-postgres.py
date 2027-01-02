@@ -72,7 +72,8 @@ def exercise(bin_dir, temp):
         def request(action, offer=None):
             return json.loads(sql(session() + consent(action, offer) + "commit;"))
 
-        def race(first, second, *, error=None, expected=None, first_private=False, second_private=False, expire=False):
+        def race(first, second, *, error=None, expected=None, first_private=False, second_private=False,
+                 expire=False, sign_out=False):
             # Hold the first transaction open. Confirm the second client is
             # actually blocked on the row lock before releasing the first.
             with sp.Popen(psql, env=env, stdin=sp.PIPE, stdout=sp.PIPE, text=True) as a:
@@ -86,6 +87,8 @@ def exercise(bin_dir, temp):
                     try:
                         wait_for(lambda: sql("select count(*) from pg_stat_activity where "
                                              "application_name='waiting' and wait_event_type='Lock'") == "1")
+                        if sign_out:
+                            sql(f"delete from auth.sessions where id='{owner}'")
                         if deadline:
                             time.sleep(max(0, deadline - time.time() + 0.2))
                     finally:
@@ -185,6 +188,20 @@ def exercise(bin_dir, temp):
                 items = [dict(frame=1, bytes=24000000, source="preview", orientation=1)]
                 payload = json.dumps(dict(page=page, items=items))
                 reply = f"select public.photo_evidence_v1('{owner}','{batch}','{payload}','{epoch}');"
+                if action == "reply" and not revoke_first:
+                    poll = f"select public.photo_evidence_v1('{owner}','{batch}',null,'{epoch}');"
+                    for table, call in (("evidence_scope", poll), ("evidence_page", reply)):
+                        hold = (f"select 'true' from photos.{table} where owner_id='{owner}' "
+                                f"and batch_id='{batch}' for update;")
+                        for logout in (False, True):
+                            race(hold, call, first_private=True, expire=not logout, sign_out=logout,
+                                 error="Expired evidence session")
+                            assert sql("select count(answer) from photos.evidence_page") == "0"
+                            if logout:
+                                # Restore the synthetic fixture only after the blocked RPC fails.
+                                sql(f"insert into auth.sessions(id,user_id) values ('{owner}','{owner}')")
+                        assert json.loads(sql(session() + poll + "commit;")) == {"page": page}
+                        print("PASS expiration and session removal behind", table, "lock, page unanswered")
                 if action == "reply":
                     statement, accepted, error = reply, {"accepted": True}, "Stale or invalid evidence"
                 else:

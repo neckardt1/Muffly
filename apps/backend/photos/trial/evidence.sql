@@ -177,7 +177,10 @@ begin
   if p_reply is null and p_epoch is not null then
     perform 1 from photos.evidence_scope where owner_id=actor and batch_id=p_batch
       and approved and epoch=p_epoch and expires>clock_timestamp() for share;
-    if not found then return '{"inactive":true}'; end if;
+    if not found then
+      perform photos.check_evidence_session(actor);
+      return '{"inactive":true}';
+    end if;
   end if;
   p := photos.current_evidence(actor,p_batch);
   perform photos.check_evidence_session(actor);
@@ -186,6 +189,8 @@ begin
   end if;
   if p_reply is null then
     if p.page is null or p.answer is not null then return '{}'; end if;
+    if p.expires<=clock_timestamp() then return '{"inactive":true}'; end if;
+    perform photos.check_evidence_session(actor);
     return jsonb_build_object('page',p.page);
   end if;
   if p.page is null or p_reply->'page' is distinct from p.page or octet_length(p_reply::text)>560000
@@ -243,7 +248,12 @@ begin
   end loop;
   update photos.evidence_page set answer=p_reply->'items'
     where owner_id=actor and batch_id=p_batch and page=p.page and epoch=p.epoch and answer is null and expires>clock_timestamp();
-  if not found and p.answer is null then raise exception 'Evidence expired'; end if;
+  if (not found and p.answer is null) or p.expires<=clock_timestamp() then
+    raise exception 'Evidence expired';
+  end if;
+  -- Waiting on the answer row can outlive the signed session. Raising
+  -- here also rolls back an answer that was written after sign-out.
+  perform photos.check_evidence_session(actor);
   return '{"accepted":true}';
 end $$;
 
